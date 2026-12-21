@@ -426,6 +426,9 @@ instruction trap.
 | `42` | CALLS | | Pop a word or far pointer and call that procedure ([section 6](#calls)) |
 | `43` | JMP | | Pop a word or far pointer and jump there |
 | `49`-`4F` | LDA | mode, disp | Push the address an ST-format operand names, as a far pointer |
+| `50` | BR | disp | Branch (relative, in syllables) |
+| `51` | | | Reserved |
+| `52`-`5D` | Bcc | disp | Conditional branches ([below](#branches)) |
 | `80` | CPY | | Push a copy of the top item |
 | `81` | CPYP | | Push copies of the top two items, keeping their order |
 | `82` | DLT | | Delete the top item |
@@ -548,6 +551,33 @@ are word-aligned). As for CALLS, a word is a PC in the current CSEL and a
 double word a far address. Flags and privilege are not changed. Any other
 type is a type error, with the stack unchanged.
 
+### Branches
+
+A branch is its opcode followed by a displacement in the same encoding as
+a memory displacement (one or two syllables, signed), but counting
+**syllables** rather than words. The target is the syllable after the
+branch plus the displacement, and carries into CSEL. Branches can target
+any syllable. Flags are not changed; a branch can only trap while fetching
+its displacement.
+
+The conditions are named for a preceding CMP *destination*, *source*. Each
+pair differs only in its lowest opcode bit, which inverts the condition:
+
+| Opcode | Branch | Taken when | Opcode | Branch | Taken when |
+|---|---|---|---|---|---|
+| `50` | BR | always | `51` | | reserved |
+| `52` | BEQL | Z | `53` | BNEQ | ¬Z |
+| `54` | BLSS | N ≠ V | `55` | BGEQ | N = V |
+| `56` | BLEQ | Z or N ≠ V | `57` | BGTR | ¬Z and N = V |
+| `58` | BLSSU | ¬C | `59` | BGEQU | C |
+| `5A` | BLEQU | ¬C or Z | `5B` | BGTRU | C and ¬Z |
+| `5C` | BVS | V | `5D` | BVC | ¬V |
+
+- The unsigned branches rely on C meaning "no borrow" after SUB and CMP.
+- After a **float** CMP, V means unordered (a NaN). Then BLSS and BLEQ are
+  taken and BGEQ and BGTR are not; code that must treat NaNs specially
+  tests BVS first.
+
 ### Stack operations (CPY, CPYP, DLT, SWP)
 
 These work on whole values: each item's tag gives its size. A reserved or
@@ -620,8 +650,6 @@ unchanged.
 ## 11. Not yet defined
 
 - Instructions for:
-  - relative branches, conditional or not (branch targets carry into
-    CSEL; the offset encoding is open)
   - register access (PSW, MCR, PDP, CGTR, IX/ISEL, SP/FP/SSEL)
   - TLB flushing
   - compare-and-swap

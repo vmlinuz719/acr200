@@ -16,6 +16,9 @@
  *   42     CALLS   call the procedure whose address is popped off the stack
  *   43     JMP     jump to the address popped off the stack
  *   49-4F  LDA     push the address an ST-format operand names, as a far pointer
+ *   50     BR      branch (relative, displacement in syllables)
+ *   52-5D  Bcc     conditional branches: BEQL BNEQ BLSS BGEQ BLEQ BGTR BLSSU
+ *                  BGEQU BLEQU BGTRU BVS BVC (51 is reserved)
  *   80     CPY     push a copy of the top stack item
  *   81     CPYP    push copies of the top two stack items, keeping their order
  *   82     DLT     delete the top stack item
@@ -1047,6 +1050,77 @@ static cpu_step_result_t execute_jump(cpu_t *cpu, uint8_t opcode)
     return STEP_CONTINUE;
 }
 
+/* ---- Relative branches (50, 52-5D) --------------------------------------------
+ *
+ * A branch is the opcode followed by a displacement in the same encoding as
+ * a memory displacement (one or two syllables, see fetch_displacement), but
+ * counting syllables. It is relative to the syllable after the branch, and
+ * the target carries into CSEL. Opcodes come in pairs whose lowest bit
+ * inverts the condition. Conditions refer to CMP destination, source
+ * (C means "no borrow"); after a float CMP, V means unordered, and BLSS and
+ * BLEQ are taken for a NaN, so test BVS first if that matters. Flags are
+ * not changed.
+ */
+
+#define OPCODE_BR    0x50
+#define OPCODE_BEQL  0x52
+#define OPCODE_BNEQ  0x53
+#define OPCODE_BLSS  0x54
+#define OPCODE_BGEQ  0x55
+#define OPCODE_BLEQ  0x56
+#define OPCODE_BGTR  0x57
+#define OPCODE_BLSSU 0x58
+#define OPCODE_BGEQU 0x59
+#define OPCODE_BLEQU 0x5A
+#define OPCODE_BGTRU 0x5B
+#define OPCODE_BVS   0x5C
+#define OPCODE_BVC   0x5D
+
+/* Code addresses count syllables: 24 bits of word address and the CB bit. */
+#define CODE_ADDRESS_MASK 0x1FFFFFFu
+
+static bool branch_condition_holds(cpu_t *cpu, uint8_t opcode)
+{
+    bool negative = cpu_psw_flag(cpu, PSW_NEGATIVE);
+    bool zero = cpu_psw_flag(cpu, PSW_ZERO);
+    bool overflow = cpu_psw_flag(cpu, PSW_OVERFLOW);
+    bool carry = cpu_psw_flag(cpu, PSW_CARRY);
+    bool signed_less = negative != overflow;
+
+    switch (opcode) {
+    case OPCODE_BR:    return true;
+    case OPCODE_BEQL:  return zero;
+    case OPCODE_BNEQ:  return !zero;
+    case OPCODE_BLSS:  return signed_less;
+    case OPCODE_BGEQ:  return !signed_less;
+    case OPCODE_BLEQ:  return zero || signed_less;
+    case OPCODE_BGTR:  return !zero && !signed_less;
+    case OPCODE_BLSSU: return !carry;
+    case OPCODE_BGEQU: return carry;
+    case OPCODE_BLEQU: return !carry || zero;
+    case OPCODE_BGTRU: return carry && !zero;
+    case OPCODE_BVS:   return overflow;
+    case OPCODE_BVC:   return !overflow;
+    }
+    return false;
+}
+
+static cpu_step_result_t execute_branch(cpu_t *cpu, uint8_t opcode)
+{
+    trap_t trap;
+    int32_t displacement;
+    if (!fetch_displacement(cpu, &displacement, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+
+    if (branch_condition_holds(cpu, opcode)) {
+        /* The code address now names the syllable after the branch. */
+        int64_t target = (int64_t)cpu_get_code_address(cpu) + displacement;
+        cpu_set_code_address(cpu, (code_address_t)(target & CODE_ADDRESS_MASK));
+    }
+    return STEP_CONTINUE;
+}
+
 /* ---- Load Effective Address (49-4F) ------------------------------------------
  *
  * LDA uses the ST format (mode 1-7 in the low 3 bits, a displacement for
@@ -1216,6 +1290,10 @@ void isa_initialize(void)
     }
     for (int opcode = 0x49; opcode <= 0x4F; opcode++) {
         opcode_table[opcode] = execute_load_address;
+    }
+    opcode_table[OPCODE_BR] = execute_branch;
+    for (int opcode = OPCODE_BEQL; opcode <= OPCODE_BVC; opcode++) {
+        opcode_table[opcode] = execute_branch;
     }
 
     opcode_table[OPCODE_CPY] = execute_copy;
