@@ -424,6 +424,7 @@ instruction trap.
 | `40` | RET | | Return through the activation record at FP ([section 6](#ret-and-retdl-imm8)) |
 | `41` | RETDL | imm8 | RET, then remove imm8 + 1 more words |
 | `42` | CALLS | | Pop a word or far pointer and call that procedure ([section 6](#calls)) |
+| `43` | JMP | | Pop a word or far pointer and jump there |
 | `49`-`4F` | LDA | mode, disp | Push the address an ST-format operand names, as a far pointer |
 | `80` | CPY | | Push a copy of the top item |
 | `81` | CPYP | | Push copies of the top two items, keeping their order |
@@ -540,6 +541,13 @@ is popped and replaced by the far pointer, so mode 3 turns a near pointer
 into a far one. LDA reads no memory except the stack, and flags are not
 changed. `48` is not an instruction.
 
+### JMP
+
+JMP pops a code address and continues there, at syllable 0 (absolute jumps
+are word-aligned). As for CALLS, a word is a PC in the current CSEL and a
+double word a far address. Flags and privilege are not changed. Any other
+type is a type error, with the stack unchanged.
+
 ### Stack operations (CPY, CPYP, DLT, SWP)
 
 These work on whole values: each item's tag gives its size. A reserved or
@@ -612,8 +620,8 @@ unchanged.
 ## 11. Not yet defined
 
 - Instructions for:
-  - branches and jumps (branch targets carry into CSEL; the offset
-    encoding is open)
+  - relative branches, conditional or not (branch targets carry into
+    CSEL; the offset encoding is open)
   - register access (PSW, MCR, PDP, CGTR, IX/ISEL, SP/FP/SSEL)
   - TLB flushing
   - compare-and-swap

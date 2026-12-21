@@ -14,6 +14,7 @@
  *   40     RET     return: SP = FP, then pop the activation record there
  *   41     RETDL   RET, then remove imm8 + 1 more words (the arguments)
  *   42     CALLS   call the procedure whose address is popped off the stack
+ *   43     JMP     jump to the address popped off the stack
  *   49-4F  LDA     push the address an ST-format operand names, as a far pointer
  *   80     CPY     push a copy of the top stack item
  *   81     CPYP    push copies of the top two stack items, keeping their order
@@ -52,6 +53,7 @@
 #define OPCODE_RET   0x40
 #define OPCODE_RETDL 0x41
 #define OPCODE_CALLS 0x42
+#define OPCODE_JMP   0x43
 #define OPCODE_CPY   0x80
 #define OPCODE_CPYP  0x81
 #define OPCODE_DLT   0x82
@@ -968,7 +970,7 @@ static cpu_step_result_t execute_store(cpu_t *cpu, uint8_t opcode)
     return STEP_CONTINUE;
 }
 
-/* ---- Call through the stack (42) ----------------------------------------------
+/* ---- Call and jump through the stack (42-43) -----------------------------------
  *
  * CALLS pops the call target and calls it: a word is the PC of a procedure
  * in the current CSEL, a double word a far address (its low 24 bits). The
@@ -977,28 +979,71 @@ static cpu_step_result_t execute_store(cpu_t *cpu, uint8_t opcode)
  * not changed, so SR is never set. Any other type as the target is a type
  * error. Flags are not changed; on any trap nothing is changed.
  */
+/*
+ * Read a code address from the top of the stack, without popping it: a word
+ * is a PC in the current CSEL, a double word a far address. Returns
+ * STEP_CONTINUE if all went well; otherwise the trap (a type error for any
+ * other type) has been taken and its result is returned.
+ */
+static cpu_step_result_t read_code_target(cpu_t *cpu, stack_value_t *target,
+                                          uint8_t *target_selector, word_t *target_counter)
+{
+    trap_t trap;
+    if (!cpu_read_stack_value(cpu, 0, target->words, &target->word_count, &target->tag, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    if (!is_integer_type(target->tag)) {
+        return raise_type_error(cpu);
+    }
+
+    *target_selector = cpu->code_selector;
+    *target_counter = target->words[0];
+    if (target->word_count == 2) {
+        *target_selector = (uint8_t)(target->words[1] & 0xFFu);
+    }
+    return STEP_CONTINUE;
+}
+
 static cpu_step_result_t execute_call_stack(cpu_t *cpu, uint8_t opcode)
 {
     (void)opcode;
     stack_value_t target;
+    uint8_t procedure_selector = 0;
+    word_t procedure_counter = 0;
     trap_t trap;
 
-    if (!cpu_read_stack_value(cpu, 0, target.words, &target.word_count, &target.tag, &trap)) {
-        return isa_take_trap(cpu, trap);
+    cpu_step_result_t target_result = read_code_target(cpu, &target, &procedure_selector, &procedure_counter);
+    if (target_result != STEP_CONTINUE) {
+        return target_result;
     }
-    if (!is_integer_type(target.tag)) {
-        return raise_type_error(cpu);
-    }
-
-    uint8_t procedure_selector = cpu->code_selector;
-    word_t procedure_counter = target.words[0];
-    if (target.word_count == 2) {
-        procedure_selector = (uint8_t)(target.words[1] & 0xFFu);
-    }
-
     if (!call_procedure(cpu, target.word_count, procedure_selector, procedure_counter, false, &trap)) {
         return isa_take_trap(cpu, trap);
     }
+    return STEP_CONTINUE;
+}
+
+/*
+ * JMP (43): pop a code address (a word in the current CSEL, or a far
+ * address) and continue there, at syllable 0. Flags and privilege are not
+ * changed; any other type is a type error, with the stack unchanged.
+ */
+static cpu_step_result_t execute_jump(cpu_t *cpu, uint8_t opcode)
+{
+    (void)opcode;
+    stack_value_t target;
+    uint8_t target_selector = 0;
+    word_t target_counter = 0;
+
+    cpu_step_result_t target_result = read_code_target(cpu, &target, &target_selector, &target_counter);
+    if (target_result != STEP_CONTINUE) {
+        return target_result;
+    }
+
+    /* Nothing below can trap. */
+    cpu->stack_pointer = (word_t)(cpu->stack_pointer + target.word_count);
+    cpu->code_selector = target_selector;
+    cpu->program_counter = target_counter;
+    cpu_set_psw_flag(cpu, PSW_CODE_BYTE, false);
     return STEP_CONTINUE;
 }
 
@@ -1161,6 +1206,7 @@ void isa_initialize(void)
     opcode_table[OPCODE_RET] = execute_return;
     opcode_table[OPCODE_RETDL] = execute_return_and_delete;
     opcode_table[OPCODE_CALLS] = execute_call_stack;
+    opcode_table[OPCODE_JMP] = execute_jump;
 
     for (int opcode = 0x01; opcode <= 0x07; opcode++) {
         opcode_table[opcode] = execute_store;
