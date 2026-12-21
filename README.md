@@ -72,3 +72,9 @@ Register layouts are documented at the top of each file in `src/devices/`.
 To add a device: write a `*_create()` function that fills in a
 `device_operations_t` and calls `device_allocate()`, then register it in
 `create_standard_devices()` in `src/machine.c`.
+
+## License
+
+The ACR 200 emulator is released under the MIT License (see [LICENSE](LICENSE)).
+Berkeley SoftFloat, in `third_party/berkeley-softfloat-3`, keeps its own
+BSD 3-clause license.
