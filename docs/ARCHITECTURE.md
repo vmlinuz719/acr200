@@ -445,6 +445,7 @@ instruction trap.
 | `C5`-`C7` | | | Reserved |
 | `C8` | CVTW | | Convert the top item to a signed word; V if it doesn't fit |
 | `C9` | CVTWU | | Convert the top item to an unsigned word; C if it doesn't fit |
+| `CA` | CVTL | | Convert the top item to a signed double word; V if it doesn't fit |
 | `E0` | NOP | | Do nothing |
 | `F0`-`FF` | CALLF | imm12 | Far call through call gate imm12 (the opcode's low 4 bits are imm12's top 4 bits) |
 
@@ -580,19 +581,19 @@ pair differs only in its lowest opcode bit, which inverts the condition:
   taken and BGEQ and BGTR are not; code that must treat NaNs specially
   tests BVS first.
 
-### CVTW and CVTWU
+### Integer conversions (CVTW, CVTWU, CVTL)
 
-Both replace the top item with a word:
+Each replaces the top item with an integer of its target type:
 
-| Source | CVTW (signed: −32768 to 32767) | CVTWU (unsigned: 0 to 65535) |
-|---|---|---|
-| word | unchanged | unchanged |
-| double word | low 16 bits; out of range unless the value is in −32768 to 32767 | low 16 bits; out of range unless the high word is 0 |
-| float | truncated toward zero (whatever the MCR rounding mode), then saturated to the range; a NaN gives 0 and is out of range | the same, saturating to 0 or FFFF |
+| Source | CVTW (signed word: −32768 to 32767) | CVTWU (unsigned word: 0 to 65535) | CVTL (double word: −2³¹ to 2³¹−1) |
+|---|---|---|---|
+| word | unchanged | unchanged | sign-extended |
+| double word | low 16 bits; out of range unless the value is in −32768 to 32767 | low 16 bits; out of range unless the high word is 0 | unchanged |
+| float | truncated toward zero (whatever the MCR rounding mode), then saturated to the range; a NaN gives 0 and is out of range | the same, saturating to 0 or FFFF | the same, saturating to 7FFFFFFF or 80000000 |
 
-- CVTW sets **V** if the value was out of range and clears C. CVTWU sets
-  **C** if it was out of range and clears V.
-- Both set N and Z from the resulting word.
+- CVTW and CVTL set **V** if the value was out of range and clear C.
+  CVTWU sets **C** if it was out of range and clears V.
+- All set N and Z from the result.
 - No floating-point exception is raised; V or C is the only report.
 - Any other type is a type error. On a trap the stack is unchanged.
 

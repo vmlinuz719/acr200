@@ -35,6 +35,7 @@
  *   C5-C7          reserved
  *   C8     CVTW    convert the top item to a signed word (V if it doesn't fit)
  *   C9     CVTWU   convert the top item to an unsigned word (C if it doesn't fit)
+ *   CA     CVTL    convert the top item to a signed double word (V if it doesn't fit)
  *   E0     NOP     do nothing
  *   F0-FF  CALLF   far call through the call gate table (imm12)
  * Every other opcode is an illegal instruction.
@@ -74,6 +75,7 @@
 #define OPCODE_LDCEF 0xC4
 #define OPCODE_CVTW  0xC8
 #define OPCODE_CVTWU 0xC9
+#define OPCODE_CVTL  0xCA
 
 /* Longest inline constant: an 80-bit float, 5 words. */
 #define MAXIMUM_CONSTANT_WORDS MAXIMUM_STACK_VALUE_WORDS
@@ -1240,23 +1242,31 @@ static cpu_step_result_t execute_load(cpu_t *cpu, uint8_t opcode)
     return STEP_CONTINUE;
 }
 
-/* ---- Conversions (C8-C9) -------------------------------------------------------
+/* ---- Conversions (C8-CA) -------------------------------------------------------
  *
- * CVTW and CVTWU replace the top item with a word.
+ * Each replaces the top item with an integer of the target type.
  *
- *   Source        CVTW (signed, -32768..32767)     CVTWU (unsigned, 0..65535)
- *   word          unchanged                        unchanged
- *   double word   low 16 bits; out of range if     low 16 bits; out of range if
- *                 not in -32768..32767             the high word is not 0
- *   float         truncated toward zero (whatever the MCR says), then
- *                 saturated to the range; a NaN gives 0 and is out of range
+ *   Source       CVTW (signed word)   CVTWU (unsigned word)   CVTL (signed double word)
+ *   word         unchanged            unchanged               sign-extended
+ *   double word  low 16 bits          low 16 bits             unchanged
+ *   float        truncated toward zero (whatever the MCR says), then saturated
+ *                to the target's range; a NaN gives 0 and is out of range
  *
- * CVTW sets V if the value was out of range and clears C; CVTWU sets C if it
- * was out of range and clears V. Both set N and Z from the result. No
- * floating-point exception is raised. Any other type is a type error. On a
- * trap the stack is unchanged.
+ * Out of range means the value is not in the target's range: -32768..32767
+ * for CVTW, 0..65535 for CVTWU (for a double word: its high word is not 0),
+ * -2^31..2^31-1 for CVTL. The signed conversions set V if the value was out
+ * of range and clear C; CVTWU sets C and clears V. All set N and Z from the
+ * result. No floating-point exception is raised. Any other type is a type
+ * error. On a trap the stack is unchanged.
  */
-static cpu_step_result_t convert_to_word(cpu_t *cpu, bool unsigned_result)
+
+typedef enum {
+    CONVERT_TO_WORD,
+    CONVERT_TO_UNSIGNED_WORD,
+    CONVERT_TO_DOUBLE_WORD,
+} conversion_t;
+
+static cpu_step_result_t convert_to_integer(cpu_t *cpu, conversion_t conversion)
 {
     stack_value_t value;
     trap_t trap;
@@ -1264,22 +1274,33 @@ static cpu_step_result_t convert_to_word(cpu_t *cpu, bool unsigned_result)
         return isa_take_trap(cpu, trap);
     }
 
-    int64_t minimum = unsigned_result ? 0 : -32768;
-    int64_t maximum = unsigned_result ? 65535 : 32767;
-    word_t result = 0;
+    unsigned result_words = 1;
+    word_tag_t result_tag = TAG_WORD;
+    int64_t minimum = -32768;
+    int64_t maximum = 32767;
+    if (conversion == CONVERT_TO_UNSIGNED_WORD) {
+        minimum = 0;
+        maximum = 65535;
+    } else if (conversion == CONVERT_TO_DOUBLE_WORD) {
+        result_words = 2;
+        result_tag = TAG_DOUBLE_WORD;
+        minimum = INT32_MIN;
+        maximum = INT32_MAX;
+    }
+
+    uint32_t result = 0;
     bool out_of_range = false;
 
-    if (value.tag == TAG_WORD) {
-        result = value.words[0];
-    } else if (value.tag == TAG_DOUBLE_WORD) {
-        uint32_t number = integer_value_of(&value);
-        result = low_word_of(number);
-        if (unsigned_result) {
-            out_of_range = high_word_of(number) != 0;
+    if (is_integer_type(value.tag)) {
+        /* Sign-extend a word; a double word is taken as it is. */
+        int64_t number = (int32_t)sign_extend_to(&value, 32);
+        if (conversion == CONVERT_TO_UNSIGNED_WORD) {
+            /* For CVTWU a word passes unchanged; a double word must have a zero high word. */
+            out_of_range = value.word_count == 2 && high_word_of((uint32_t)number) != 0;
         } else {
-            int32_t signed_number = (int32_t)number;
-            out_of_range = signed_number < minimum || signed_number > maximum;
+            out_of_range = number < minimum || number > maximum;
         }
+        result = (uint32_t)number; /* the low bits are kept */
     } else if (is_float_type(value.tag)) {
         int64_t number;
         if (!float_truncate_to_integer(value.tag, value.words, &number)) {
@@ -1292,22 +1313,30 @@ static cpu_step_result_t convert_to_word(cpu_t *cpu, bool unsigned_result)
             number = maximum;
             out_of_range = true;
         }
-        result = (word_t)(number & 0xFFFF);
+        result = (uint32_t)number;
     } else {
         return raise_type_error(cpu);
     }
 
-    /* Replace the value with the word: write it first, then move SP. */
-    word_t new_stack_pointer = (word_t)(cpu->stack_pointer + value.word_count - 1);
+    word_t result_value[2];
+    result_value[0] = low_word_of(result);
+    result_value[1] = high_word_of(result);
+    if (result_words == 1) {
+        result &= 0xFFFFu;
+    }
+
+    /* Replace the value with the result: write it first, then move SP. */
+    word_t new_stack_pointer = (word_t)(cpu->stack_pointer + value.word_count - result_words);
     virtual_address_t new_top = ((virtual_address_t)cpu->stack_selector << 16) | new_stack_pointer;
-    if (!cpu_store_value(cpu, new_top, WRAP_AT_16_BITS, &result, 1, TAG_WORD, &trap)) {
+    if (!cpu_store_value(cpu, new_top, WRAP_AT_16_BITS, result_value, result_words, result_tag, &trap)) {
         return isa_take_trap(cpu, trap);
     }
     cpu->stack_pointer = new_stack_pointer;
 
-    bool negative = (result & 0x8000u) != 0;
+    uint32_t sign_bit = result_words == 1 ? 0x8000u : 0x80000000u;
+    bool negative = (result & sign_bit) != 0;
     bool zero = result == 0;
-    if (unsigned_result) {
+    if (conversion == CONVERT_TO_UNSIGNED_WORD) {
         set_arithmetic_flags(cpu, negative, zero, false, out_of_range);
     } else {
         set_arithmetic_flags(cpu, negative, zero, out_of_range, false);
@@ -1318,13 +1347,19 @@ static cpu_step_result_t convert_to_word(cpu_t *cpu, bool unsigned_result)
 static cpu_step_result_t execute_convert_word(cpu_t *cpu, uint8_t opcode)
 {
     (void)opcode;
-    return convert_to_word(cpu, false);
+    return convert_to_integer(cpu, CONVERT_TO_WORD);
 }
 
 static cpu_step_result_t execute_convert_word_unsigned(cpu_t *cpu, uint8_t opcode)
 {
     (void)opcode;
-    return convert_to_word(cpu, true);
+    return convert_to_integer(cpu, CONVERT_TO_UNSIGNED_WORD);
+}
+
+static cpu_step_result_t execute_convert_long(cpu_t *cpu, uint8_t opcode)
+{
+    (void)opcode;
+    return convert_to_integer(cpu, CONVERT_TO_DOUBLE_WORD);
 }
 
 /* ---- Load Constant (C0-C4) ----------------------------------------------- */
@@ -1403,6 +1438,7 @@ void isa_initialize(void)
     opcode_table[OPCODE_LDCEF] = execute_load_constant;
     opcode_table[OPCODE_CVTW] = execute_convert_word;
     opcode_table[OPCODE_CVTWU] = execute_convert_word_unsigned;
+    opcode_table[OPCODE_CVTL] = execute_convert_long;
 
     /* CALLF takes all of F0-FF: the low 4 bits are part of its operand. */
     for (int opcode = 0xF0; opcode <= 0xFF; opcode++) {
