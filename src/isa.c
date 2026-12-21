@@ -18,7 +18,8 @@
  *   83     SWP     swap the two top stack items
  *   84     ADD     pop the top item and add it to the next one down
  *   85     SUB     pop the top item and subtract it from the next one down
- *   86     CMP     like SUB, but keep only the flags: both operands are popped
+ *   86     TST     pop a number and set N if negative, Z if zero
+ *   87     CMP     like SUB, but keep only the flags: both operands are popped
  *   C0     LDCW    push an inline word constant             tag word
  *   C1     LDCL    push an inline double word constant      tag double word
  *   C2     LDCSF   push an inline IEEE binary32 constant    tag float32
@@ -52,7 +53,8 @@
 #define OPCODE_SWP   0x83
 #define OPCODE_ADD   0x84
 #define OPCODE_SUB   0x85
-#define OPCODE_CMP   0x86
+#define OPCODE_TST   0x86
+#define OPCODE_CMP   0x87
 #define OPCODE_LDCW  0xC0
 #define OPCODE_LDCL  0xC1
 #define OPCODE_LDCSF 0xC2
@@ -399,7 +401,7 @@ static cpu_step_result_t execute_swap(cpu_t *cpu, uint8_t opcode)
     return STEP_CONTINUE;
 }
 
-/* ---- Two-operand arithmetic (84-86) ---------------------------------------
+/* ---- Arithmetic (84-87): ADD, SUB, CMP, and TST further down -------------
  *
  * The popped top item is the source and the next item down is the
  * destination. The result replaces the destination and keeps its type; SP
@@ -691,6 +693,54 @@ static cpu_step_result_t execute_compare(cpu_t *cpu, uint8_t opcode)
     return two_operand_instruction(cpu, OPERATION_COMPARE);
 }
 
+/*
+ * TST: pop a number and set the flags from it. Integers: N if negative, Z if
+ * zero, V and C cleared. Floats are compared with zero as CMP compares
+ * floats: N if negative, Z if +0 or -0, V if a NaN, C cleared; a signalling
+ * NaN raises invalid (trap 10 if unmasked, with the stack unchanged). Any
+ * other type is a type error.
+ */
+static cpu_step_result_t execute_test(cpu_t *cpu, uint8_t opcode)
+{
+    (void)opcode;
+    stack_value_t value;
+    trap_t trap;
+
+    if (!cpu_read_stack_value(cpu, 0, value.words, &value.word_count, &value.tag, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+
+    bool negative;
+    bool zero;
+    bool unordered = false;
+
+    if (is_integer_type(value.tag)) {
+        uint32_t number = integer_value_of(&value);
+        uint32_t sign_bit = 1u << (value.word_count * 16 - 1);
+        negative = (number & sign_bit) != 0;
+        zero = number == 0;
+    } else if (is_float_type(value.tag)) {
+        word_t zero_value[MAXIMUM_STACK_VALUE_WORDS] = { 0 };
+        bool greater;
+        bool trap_needed;
+        float_operation_begin(cpu->math_control);
+        float_compare(value.tag, value.words, zero_value, &negative, &zero, &greater, &unordered);
+        cpu->math_control = float_operation_end(cpu->math_control, &trap_needed);
+        if (trap_needed) {
+            trap.reason = TRAP_FLOATING_POINT;
+            trap.faulting_address = cpu_stack_address(cpu, 0);
+            trap.instruction_address = cpu->instruction_address;
+            return isa_take_trap(cpu, trap);
+        }
+    } else {
+        return raise_type_error(cpu);
+    }
+
+    cpu->stack_pointer = (word_t)(cpu->stack_pointer + value.word_count);
+    set_arithmetic_flags(cpu, negative, zero, unordered, false);
+    return STEP_CONTINUE;
+}
+
 /* ---- Load Constant (C0-C4) ----------------------------------------------- */
 
 /* The type each Load Constant opcode pushes; its size comes from the tag. */
@@ -747,6 +797,7 @@ void isa_initialize(void)
     opcode_table[OPCODE_SWP] = execute_swap;
     opcode_table[OPCODE_ADD] = execute_add;
     opcode_table[OPCODE_SUB] = execute_subtract;
+    opcode_table[OPCODE_TST] = execute_test;
     opcode_table[OPCODE_CMP] = execute_compare;
 
     opcode_table[OPCODE_LDCW] = execute_load_constant;

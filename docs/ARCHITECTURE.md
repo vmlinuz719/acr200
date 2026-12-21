@@ -202,7 +202,7 @@ the following words of a multi-word value are tagged 15 (invalid).
   is a type error, and so, for now, is popping a slice (their sizes are
   not defined yet).
 - Only call and return instructions may handle **activation records**:
-  CPY, CPYP, DLT, SWP, ADD, SUB and CMP give a type error on one.
+  CPY, CPYP, DLT, SWP, ADD, SUB, TST and CMP give a type error on one.
 
 ## 6. Procedure calls
 
@@ -401,7 +401,8 @@ instruction trap.
 | `83` | SWP | | Swap the top two items (they may differ in size; SP is unchanged) |
 | `84` | ADD | | Pop the source and add it to the next item down |
 | `85` | SUB | | Pop the source and subtract it from the next item down |
-| `86` | CMP | | Compare the next item down with the source; pop both, keep only the flags |
+| `86` | TST | | Pop a number and set N if negative, Z if zero |
+| `87` | CMP | | Compare the next item down with the source; pop both, keep only the flags |
 | `C0` | LDCW | imm16 | Push a word constant |
 | `C1` | LDCL | imm32 | Push a double word constant |
 | `C2` | LDCSF | immF32 | Push a float32 constant |
@@ -467,6 +468,17 @@ a trap the stack is unchanged.
   - V: unordered (either operand is a NaN). C: cleared.
   - Only a signalling NaN raises an exception (invalid), which takes trap
     10 if unmasked.
+
+### TST
+
+TST pops one number and sets the flags from it. On a trap the stack is
+unchanged.
+
+- Integers (word, double word): N if negative, Z if zero; V and C cleared.
+- Floats: compared with zero as CMP compares floats: N if negative, Z if
+  +0 or −0, V if a NaN, C cleared. A signalling NaN raises invalid (trap 10
+  if unmasked).
+- Any other type (an activation record, a slice) is a type error.
 
 ## 11. Not yet defined
 
