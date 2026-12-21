@@ -16,6 +16,7 @@
  *   81     DLT     delete the top stack item
  *   82     SWP     swap the two top stack items
  *   83     ADD     pop the top item and add it to the next one down
+ *   84     SUB     pop the top item, negate it, and add it to the next one down
  *   C0     LDCW    push an inline word constant             tag word
  *   C1     LDCL    push an inline double word constant      tag double word
  *   C2     LDCSF   push an inline IEEE binary32 constant    tag float32
@@ -47,6 +48,7 @@
 #define OPCODE_DLT   0x81
 #define OPCODE_SWP   0x82
 #define OPCODE_ADD   0x83
+#define OPCODE_SUB   0x84
 #define OPCODE_LDCW  0xC0
 #define OPCODE_LDCL  0xC1
 #define OPCODE_LDCSF 0xC2
@@ -368,7 +370,7 @@ static cpu_step_result_t execute_swap(cpu_t *cpu, uint8_t opcode)
     return STEP_CONTINUE;
 }
 
-/* ---- Two-operand arithmetic (83) ------------------------------------------
+/* ---- Two-operand arithmetic (83-84) ---------------------------------------
  *
  * The popped top item is the source and the next item down is the
  * destination. The result replaces the destination and keeps its type; SP
@@ -379,7 +381,17 @@ static cpu_step_result_t execute_swap(cpu_t *cpu, uint8_t opcode)
  * word source with a double word destination is sign-extended; a double
  * word source with a word destination is narrowing, so a type error. Mixing
  * integers and floats is a type error. Floats: see float_arithmetic_instruction().
+ *
+ * SUB subtracts the source from the destination. For integers, C is set
+ * when there is no borrow (the destination is at least the source, as
+ * unsigned numbers) and V on signed overflow of the true difference. For
+ * floats, the source's sign is flipped and the result is added.
  */
+
+typedef enum {
+    OPERATION_ADD,
+    OPERATION_SUBTRACT, /* add the negated source */
+} two_operand_operation_t;
 
 typedef struct {
     word_t words[MAXIMUM_STACK_VALUE_WORDS];
@@ -460,8 +472,9 @@ static void set_arithmetic_flags(cpu_t *cpu, bool negative, bool zero, bool over
     cpu_set_psw(cpu, psw);
 }
 
-static cpu_step_result_t add_integers(cpu_t *cpu, const stack_value_t *source,
-                                      const stack_value_t *destination)
+static cpu_step_result_t integer_arithmetic_instruction(cpu_t *cpu, two_operand_operation_t operation,
+                                                        const stack_value_t *source,
+                                                        const stack_value_t *destination)
 {
     if (source->word_count > destination->word_count) {
         return raise_type_error(cpu); /* narrowing */
@@ -473,15 +486,28 @@ static cpu_step_result_t add_integers(cpu_t *cpu, const stack_value_t *source,
 
     uint64_t destination_number = integer_value_of(destination);
     uint64_t source_number = sign_extend_to(source, bit_count);
-    uint64_t full_sum = destination_number + source_number;
+
+    /*
+     * Subtraction is done as destination + (NOT source) + 1. That gives the
+     * difference, and the carry out of that addition is "no borrow". Doing it
+     * this way, rather than adding the negated source, keeps C and V right
+     * for a source of 0 and for the most negative source.
+     */
+    uint64_t addend = source_number;
+    uint64_t carry_in = 0;
+    if (operation == OPERATION_SUBTRACT) {
+        addend = ~source_number & width_mask;
+        carry_in = 1;
+    }
+    uint64_t full_sum = destination_number + addend + carry_in;
     uint64_t result_number = full_sum & width_mask;
 
     bool carry = (full_sum >> bit_count) != 0;
     bool negative = (result_number & sign_bit) != 0;
     bool zero = result_number == 0;
-    /* Signed overflow: both operands have the same sign and the result's sign differs. */
-    bool operands_same_sign = (destination_number & sign_bit) == (source_number & sign_bit);
-    bool overflow = operands_same_sign && ((result_number & sign_bit) != (destination_number & sign_bit));
+    /* Signed overflow: both addends have the same sign and the result's sign differs. */
+    bool addends_same_sign = (destination_number & sign_bit) == (addend & sign_bit);
+    bool overflow = addends_same_sign && ((result_number & sign_bit) != (destination_number & sign_bit));
 
     stack_value_t result;
     result.tag = destination->tag;
@@ -505,7 +531,7 @@ static cpu_step_result_t add_integers(cpu_t *cpu, const stack_value_t *source,
  * written, so the stack is unchanged. Otherwise N and Z come from the result
  * and V and C are cleared.
  */
-static cpu_step_result_t float_arithmetic_instruction(cpu_t *cpu, float_operation_t operation,
+static cpu_step_result_t float_arithmetic_instruction(cpu_t *cpu, two_operand_operation_t operation,
                                                       const stack_value_t *source,
                                                       const stack_value_t *destination)
 {
@@ -520,7 +546,10 @@ static cpu_step_result_t float_arithmetic_instruction(cpu_t *cpu, float_operatio
     float_operation_begin(cpu->math_control);
     word_t promoted_source[MAXIMUM_STACK_VALUE_WORDS];
     float_promote(source->tag, source->words, destination->tag, promoted_source);
-    float_arithmetic(operation, destination->tag, destination->words, promoted_source, result.words);
+    if (operation == OPERATION_SUBTRACT) {
+        float_negate(destination->tag, promoted_source);
+    }
+    float_arithmetic(FLOAT_ADD, destination->tag, destination->words, promoted_source, result.words);
     bool trap_needed;
     cpu->math_control = float_operation_end(cpu->math_control, &trap_needed);
 
@@ -543,10 +572,9 @@ static cpu_step_result_t float_arithmetic_instruction(cpu_t *cpu, float_operatio
     return STEP_CONTINUE;
 }
 
-/* ADD: pop the source and add it to the destination. */
-static cpu_step_result_t execute_add(cpu_t *cpu, uint8_t opcode)
+/* Pop the source and combine it with the destination. */
+static cpu_step_result_t two_operand_instruction(cpu_t *cpu, two_operand_operation_t operation)
 {
-    (void)opcode;
     stack_value_t source;
     stack_value_t destination;
     trap_t trap;
@@ -556,12 +584,26 @@ static cpu_step_result_t execute_add(cpu_t *cpu, uint8_t opcode)
     }
 
     if (is_integer_type(source.tag) && is_integer_type(destination.tag)) {
-        return add_integers(cpu, &source, &destination);
+        return integer_arithmetic_instruction(cpu, operation, &source, &destination);
     }
     if (is_float_type(source.tag) && is_float_type(destination.tag)) {
-        return float_arithmetic_instruction(cpu, FLOAT_ADD, &source, &destination);
+        return float_arithmetic_instruction(cpu, operation, &source, &destination);
     }
     return raise_type_error(cpu);
+}
+
+/* ADD: pop the source and add it to the destination. */
+static cpu_step_result_t execute_add(cpu_t *cpu, uint8_t opcode)
+{
+    (void)opcode;
+    return two_operand_instruction(cpu, OPERATION_ADD);
+}
+
+/* SUB: pop the source, negate it, and add it to the destination. */
+static cpu_step_result_t execute_subtract(cpu_t *cpu, uint8_t opcode)
+{
+    (void)opcode;
+    return two_operand_instruction(cpu, OPERATION_SUBTRACT);
 }
 
 /* ---- Load Constant (C0-C4) ----------------------------------------------- */
@@ -618,6 +660,7 @@ void isa_initialize(void)
     opcode_table[OPCODE_DLT] = execute_delete;
     opcode_table[OPCODE_SWP] = execute_swap;
     opcode_table[OPCODE_ADD] = execute_add;
+    opcode_table[OPCODE_SUB] = execute_subtract;
 
     opcode_table[OPCODE_LDCW] = execute_load_constant;
     opcode_table[OPCODE_LDCL] = execute_load_constant;

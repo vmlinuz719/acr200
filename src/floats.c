@@ -161,6 +161,13 @@ void float_arithmetic(float_operation_t operation, word_tag_t tag,
     }
 }
 
+void float_negate(word_tag_t tag, word_t *words)
+{
+    /* The sign is the top bit of the value's last (most significant) word. */
+    unsigned last_word = tag_value_size_in_words(tag) - 1;
+    words[last_word] ^= 0x8000u;
+}
+
 void float_classify(word_tag_t tag, const word_t *words, bool *negative, bool *zero)
 {
     bool sign = false;

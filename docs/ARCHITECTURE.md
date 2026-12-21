@@ -202,7 +202,7 @@ the following words of a multi-word value are tagged 15 (invalid).
   is a type error, and so, for now, is popping a slice (their sizes are
   not defined yet).
 - Only call and return instructions may handle **activation records**:
-  CPY, DLT, SWP and ADD give a type error on one.
+  CPY, DLT, SWP, ADD and SUB give a type error on one.
 
 ## 6. Procedure calls
 
@@ -399,6 +399,7 @@ instruction trap.
 | `81` | DLT | | Delete the top item |
 | `82` | SWP | | Swap the top two items (they may differ in size; SP is unchanged) |
 | `83` | ADD | | Pop the source and add it to the next item down |
+| `84` | SUB | | Pop the source and subtract it from the next item down |
 | `C0` | LDCW | imm16 | Push a word constant |
 | `C1` | LDCL | imm32 | Push a double word constant |
 | `C2` | LDCSF | immF32 | Push a float32 constant |
@@ -434,6 +435,19 @@ a type error, the stack is unchanged.
     extension).
 - **Floats**: see [section 8](#8-floating-point).
 - An integer and a float together, or any other type, is a type error.
+
+### SUB
+
+SUB subtracts the popped source from the next item down; operands,
+types, results and traps work as for ADD.
+
+- Integers: computed as destination + (NOT source) + 1 at the
+  destination's width, after sign extension. N and Z come from the result;
+  C is set when there is **no borrow** (the destination is at least the
+  source as unsigned numbers, so x − 0 sets C); V is set on signed overflow
+  of the true difference (so 0 − 8000 sets V).
+- Floats: the source's sign bit is flipped (also for a NaN), then the
+  float add is done under the MCR rules.
 
 ## 11. Not yet defined
 

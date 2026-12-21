@@ -58,6 +58,9 @@ void float_promote(word_tag_t from_tag, const word_t *from_words, word_tag_t to_
 void float_arithmetic(float_operation_t operation, word_tag_t tag,
                       const word_t *first, const word_t *second, word_t *result);
 
+/* Flip the sign bit of a float (also of a NaN); raises no exception. */
+void float_negate(word_tag_t tag, word_t *words);
+
 /* Sign and zero tests for the N and Z flags. A NaN is never negative. */
 void float_classify(word_tag_t tag, const word_t *words, bool *negative, bool *zero);
 
