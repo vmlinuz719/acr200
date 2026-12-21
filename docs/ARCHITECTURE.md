@@ -292,6 +292,48 @@ and CSEL), FP points at it, and execution continues at the target, syllable
 the target is a type error. Flags are not changed; on any trap nothing is
 changed.
 
+### Calling convention
+
+Procedures return a value through a slot the caller reserves below the
+arguments, as on the HP 3000:
+
+1. The caller **reserves space for the result** by pushing a zero of the
+   result's type (LDZW, LDZL, LDZSF, LDZDF or LDZEF).
+2. The caller **pushes the arguments**.
+3. The caller **calls** the procedure (CALLF or CALLS). FP then points at
+   the activation record, the arguments are just above it in memory, and
+   the result slot is above them:
+
+   ```
+   FP+0 .. FP+2      activation record
+   FP+3 ..           arguments (the last one pushed is nearest FP)
+   FP+3+argwords ..  the result slot
+   ```
+
+4. The procedure **stores its result** at SSEL:(FP + 3 + the number of
+   argument words), for example with ST frame mode (opcode `04`).
+5. It **returns with RETDL** imm8 = argument words − 1, which removes the
+   arguments. The result is left on top of the stack, with the type the
+   procedure stored.
+
+For example, a procedure taking two word arguments and returning a float64:
+
+```
+caller:   D3          LDZDF       reserve the float64 result
+          C0 00 07    LDCW 7      argument a
+          C0 00 09    LDCW 9      argument b
+          ...         CALLF/CALLS
+                                  -> the float64 result is on top
+callee:   20 04       LD word at FP+4 (a)
+          CD          CVTDF
+          04 05       ST at FP+5 (FP + 3 + 2 argument words)
+          41 01       RETDL 1     remove the 2 argument words
+```
+
+A procedure without a result skips step 1, and one without arguments
+returns with plain RET. Trap handlers follow the same layout: the faulting
+address sits where an argument would, and the handler returns with RETDL 1.
+
 ### RET and RETDL imm8
 
 1. Set SP to FP, discarding anything above the current frame.
@@ -458,6 +500,12 @@ instruction trap.
 | `CC` | CVTSF | | Convert the top item to float32 |
 | `CD` | CVTDF | | Convert the top item to float64 |
 | `CE` | CVTEF | | Convert the top item to float80 |
+| `D0` | LDZW | | Push a zero word |
+| `D1` | LDZL | | Push a zero double word |
+| `D2` | LDZSF | | Push a float32 zero |
+| `D3` | LDZDF | | Push a float64 zero |
+| `D4` | LDZEF | | Push a float80 zero |
+| `D5`-`D7` | | | Reserved |
 | `E0` | NOP | | Do nothing |
 | `F0`-`FF` | CALLF | imm12 | Far call through call gate imm12 (the opcode's low 4 bits are imm12's top 4 bits) |
 
@@ -662,6 +710,13 @@ invalid tag, or an activation record, is a type error. DLT reads only the
 top item's first word. CPYP turns [*a*, *b*, ...] (top first) into
 [*a*, *b*, *a*, *b*, ...]; the two items may differ in size. CPYP and SWP
 are all or nothing: if anything faults, the stack is unchanged.
+
+### Load Zero (LDZW to LDZEF)
+
+Push a zero of the type in the low 3 bits (coded as for LD and Load
+Constant), tagged with that type. Each is a single syllable; the main use is
+reserving a typed slot for a procedure's result (see
+[the calling convention](#calling-convention)). Flags are not changed.
 
 ### Load Constant (LDCW to LDCEF)
 

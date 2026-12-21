@@ -40,6 +40,8 @@
  *   CC     CVTSF   convert the top item to float32
  *   CD     CVTDF   convert the top item to float64
  *   CE     CVTEF   convert the top item to float80
+ *   D0-D4  LDZ     push a zero of the type in the low 3 bits: LDZW LDZL LDZSF
+ *                  LDZDF LDZEF (D5-D7 reserved)
  *   E0     NOP     do nothing
  *   F0-FF  CALLF   far call through the call gate table (imm12)
  * Every other opcode is an illegal instruction.
@@ -1487,6 +1489,26 @@ static cpu_step_result_t execute_load_constant(cpu_t *cpu, uint8_t opcode)
     return STEP_CONTINUE;
 }
 
+/* ---- Load Zero (D0-D4) --------------------------------------------------------
+ *
+ * LDZW, LDZL, LDZSF, LDZDF and LDZEF push a zero of the type in the low 3
+ * bits (coded as for LD and Load Constant), tagged with that type: one
+ * syllable, used for example to reserve a typed slot for a procedure's
+ * result. Flags are not changed.
+ */
+static cpu_step_result_t execute_load_zero(cpu_t *cpu, uint8_t opcode)
+{
+    word_tag_t type_tag = type_for_type_code(opcode & LOAD_TYPE_MASK);
+    unsigned word_count = tag_value_size_in_words(type_tag);
+    word_t zero[MAXIMUM_STACK_VALUE_WORDS] = { 0 };
+    trap_t trap;
+
+    if (!cpu_push_value(cpu, zero, word_count, type_tag, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    return STEP_CONTINUE;
+}
+
 /* ---- Dispatch ------------------------------------------------------------------ */
 
 void isa_initialize(void)
@@ -1536,6 +1558,9 @@ void isa_initialize(void)
     opcode_table[OPCODE_CVTSF] = execute_convert_float;
     opcode_table[OPCODE_CVTDF] = execute_convert_float;
     opcode_table[OPCODE_CVTEF] = execute_convert_float;
+    for (int opcode = 0xD0; opcode <= 0xD4; opcode++) {
+        opcode_table[opcode] = execute_load_zero;
+    }
 
     /* CALLF takes all of F0-FF: the low 4 bits are part of its operand. */
     for (int opcode = 0xF0; opcode <= 0xFF; opcode++) {
