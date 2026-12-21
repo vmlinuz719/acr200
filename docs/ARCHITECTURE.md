@@ -219,11 +219,14 @@ Return control word:
 
 | Bits | Name | Meaning |
 |---|---|---|
-| 0-4 | | Reserved |
-| 5 | SR | Supervisor return: returning leaves supervisor mode |
-| 6 | FR | Far return: returning loads the return CSEL |
+| 0-5 | | Reserved |
+| 6 | SR | Supervisor return: returning leaves supervisor mode |
 | 7 | CB | Code byte to return to |
-| 8-15 | | Return CSEL (ignored unless FR is set) |
+| 8-15 | | Return CSEL |
+
+Every call records the caller's CSEL and every return restores it, so a
+return comes back to the right place even if the procedure ran across a
+64K boundary (PC carries into CSEL).
 
 FP always points at the current activation record, so a procedure's
 arguments are just below it (at FP + 3 and up) and its locals above it.
@@ -255,7 +258,7 @@ entry *n* is at CGTR's page address + 2*n*.
 1. Read gate entry imm12. A page fault occurs if the entry is not paged
    in; the **call gate not present** trap if its Present bit is clear.
 2. Push an activation record: return to the syllable after the CALLF, the
-   caller's FP and CSEL, FR set, and SR set only if this call switches
+   caller's FP and CSEL, and SR set only if this call switches
    from user to supervisor mode.
 3. Set FP to point at the new record.
 4. Jump to the gate's CSEL:PC at syllable 0. For a privileged entry, set
@@ -268,8 +271,8 @@ nothing is changed.
 
 1. Set SP to FP, discarding anything above the current frame.
 2. Pop the activation record at FP (anything else there is a type error).
-3. Load PC, CB and FP from the record; load CSEL too if FR is set; leave
-   supervisor mode if SR is set.
+3. Load CSEL, PC, CB and FP from the record; leave supervisor mode if SR
+   is set.
 4. RETDL only: remove imm8 + 1 more words (1 to 256), normally the caller's
    arguments. They are removed as raw words, without being read or
    tag-checked.
@@ -311,7 +314,7 @@ Stack on entry to a handler (lower addresses at the top):
 ```
 FP ->  FP+0  return PC                 (tag 7: activation record)
        FP+1  return FP
-       FP+2  return control (SR, FR, CB, CSEL)
+       FP+2  return control (SR, CB, CSEL)
        FP+3  faulting address, low     (tag 1: double word)
        FP+4  faulting address, high
        ...   the interrupted program's stack

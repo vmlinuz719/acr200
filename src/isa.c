@@ -133,8 +133,8 @@ static cpu_step_result_t raise_type_error(cpu_t *cpu)
  *
  * RET first discards anything above the current frame by setting SP to FP,
  * which points at the activation record. It then pops that record and
- * returns through it: PC, CB and FP are loaded from the record, and CSEL too
- * if it is a far return (FR set). Flags are not changed.
+ * returns through it: CSEL, PC, CB and FP are loaded from the record. Flags
+ * are not changed.
  *
  * If the record's SR bit is set and the CPU is in supervisor mode, the
  * return also leaves supervisor mode (undoing a CALLF that entered it).
@@ -172,9 +172,7 @@ static cpu_step_result_t return_through_frame(cpu_t *cpu, unsigned argument_word
 
     cpu->stack_pointer = (word_t)(cpu->frame_pointer + word_count + argument_words);
     cpu->frame_pointer = record.return_frame_pointer;
-    if (record.far_return) {
-        cpu->code_selector = record.return_code_selector;
-    }
+    cpu->code_selector = record.return_code_selector;
     cpu->program_counter = record.return_program_counter;
     cpu_set_psw_flag(cpu, PSW_CODE_BYTE, record.return_code_byte);
     if (record.supervisor_return) {
@@ -223,7 +221,7 @@ static cpu_step_result_t execute_return_and_delete(cpu_t *cpu, uint8_t opcode)
  * if its Present bit is clear.
  *
  * CALLF pushes an activation record (return to the syllable after the CALLF,
- * the caller's FP and CSEL, FR set, SR set only when this call switches from
+ * the caller's FP and CSEL, SR set only when this call switches from
  * user to supervisor mode), sets FP to point at it, and jumps to the
  * procedure at byte 0 of its CSEL:PC. The stack is not switched. Flags are
  * not changed. On any trap nothing is changed.
@@ -268,7 +266,6 @@ static bool enter_call_gate(cpu_t *cpu, unsigned gate_index, trap_t *trap)
     record.return_program_counter = cpu->program_counter;
     record.return_frame_pointer = cpu->frame_pointer;
     record.supervisor_return = entering_supervisor;
-    record.far_return = true;
     record.return_code_byte = cpu_psw_flag(cpu, PSW_CODE_BYTE);
     record.return_code_selector = cpu->code_selector;
 
