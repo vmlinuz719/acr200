@@ -212,7 +212,7 @@ the following words of a multi-word value are tagged 15 (invalid).
   is a type error, and so, for now, is popping a slice (their sizes are
   not defined yet).
 - Only call and return instructions may handle **activation records**:
-  ST, CPY, CPYP, DLT, SWP, ADD, SUB, TST and CMP give a type error on one.
+  ST and every instruction in `80`-`8F` give a type error on one.
 
 ## 6. Procedure calls
 
@@ -482,13 +482,21 @@ instruction trap.
 | `5E` | SOBGTR | dispA, dispB | Subtract 1 from the counter at FP + dispA; branch dispB if the result > 0 |
 | `5F` | AOBLEQ | dispA, dispB | Add 1 to the counter at FP + dispA; branch dispB if the result ≤ 0 |
 | `80` | CPY | | Push a copy of the top item |
-| `81` | CPYP | | Push copies of the top two items, keeping their order |
-| `82` | DLT | | Delete the top item |
-| `83` | SWP | | Swap the top two items (they may differ in size; SP is unchanged) |
-| `84` | ADD | | Pop the source and add it to the next item down |
-| `85` | SUB | | Pop the source and subtract it from the next item down |
+| `81` | DLT | | Delete the top item |
+| `82` | INC | | Add 1 to the top item |
+| `83` | DEC | | Subtract 1 from the top item |
+| `84` | COM | | One's complement of the top item (float: negate and subtract 1) |
+| `85` | NEG | | Negate the top item |
 | `86` | TST | | Pop a number and set N if negative, Z if zero |
-| `87` | CMP | | Compare the next item down with the source; pop both, keep only the flags |
+| `87` | CPYP | | Push copies of the top two items, keeping their order |
+| `88` | DLTP | | Delete the top two items |
+| `89` | SWP | | Swap the top two items (they may differ in size; SP is unchanged) |
+| `8A` | ADD | | Pop the source and add it to the next item down |
+| `8B` | SUB | | Pop the source and subtract it from the next item down |
+| `8C` | AND | | Pop the source and AND it into the next item down |
+| `8D` | OR | | Pop the source and OR it into the next item down |
+| `8E` | XOR | | Pop the source and XOR it into the next item down |
+| `8F` | CMP | | Compare the next item down with the source; pop both, keep only the flags |
 | `C0` | LDCW | imm16 | Push a word constant |
 | `C1` | LDCL | imm32 | Push a double word constant |
 | `C2` | LDCSF | immF32 | Push a float32 constant |
@@ -726,13 +734,14 @@ Each replaces the top item with a float of its target type:
 - N and Z come from the result; V and C are cleared.
 - Any other type is a type error.
 
-### Stack operations (CPY, CPYP, DLT, SWP)
+### Stack operations (CPY, DLT, CPYP, DLTP, SWP)
 
 These work on whole values: each item's tag gives its size. A reserved or
 invalid tag, or an activation record, is a type error. DLT reads only the
 top item's first word. CPYP turns [*a*, *b*, ...] (top first) into
-[*a*, *b*, *a*, *b*, ...]; the two items may differ in size. CPYP and SWP
-are all or nothing: if anything faults, the stack is unchanged.
+[*a*, *b*, *a*, *b*, ...]; the two items may differ in size. CPYP, DLTP
+and SWP are all or nothing: if anything faults, the stack is unchanged.
+None of these changes the flags.
 
 ### Load Zero (LDZW to LDZEF)
 
@@ -776,6 +785,34 @@ types, results and traps work as for ADD.
 - Floats: the source's sign bit is flipped (also for a NaN), then the
   float add is done under the MCR rules.
 
+### AND, OR, XOR
+
+Bitwise logic on integers, with ADD's operands and width rules: a word
+source is sign-extended into a double word destination, and a double word
+source into a word destination is a type error. N and Z come from the
+result; V and C are cleared. A float operand is a type error. On a trap the
+stack is unchanged.
+
+### INC, DEC, COM, NEG
+
+Each replaces the top item with a result of the same type:
+
+| | Integer (word, double word) | Float |
+|---|---|---|
+| INC | value + 1; flags as ADD | value + 1.0 |
+| DEC | value − 1; flags as SUB | value − 1.0 |
+| COM | bitwise NOT; V and C cleared | −value − 1.0 |
+| NEG | 0 − value; flags as SUB | sign flipped |
+
+- N and Z always come from the result. For floats V and C are cleared.
+- NEG sets V for the most negative integer (which is its own negative), and
+  sets C only for 0.
+- INC, DEC and COM on a float round and raise exceptions as a float ADD
+  does ([section 8](#8-floating-point)). NEG only flips the sign bit, also of
+  a NaN, and raises no exception.
+- The float form of COM keeps the integer identity NOT x = −x − 1.
+- Any other type is a type error. On a trap the stack is unchanged.
+
 ### CMP
 
 CMP compares the next item down (the destination) with the popped source,
@@ -808,7 +845,7 @@ unchanged.
   - register access (PSW, MCR, PDP, CGTR, IX/ISEL, SP/FP/SSEL)
   - TLB flushing
   - compare-and-swap
-  - other arithmetic and logic
+  - multiplication, division and shifts
 - Formats of the character and BCD slices.
 - Hardware interrupt entry.
 - Starting secondary CPUs; inter-processor interrupts.

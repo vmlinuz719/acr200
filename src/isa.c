@@ -22,13 +22,21 @@
  *   5E     SOBGTR  subtract 1 from the word at FP + dispA, branch dispB if > 0
  *   5F     AOBLEQ  add 1 to the word at FP + dispA, branch dispB if <= 0
  *   80     CPY     push a copy of the top stack item
- *   81     CPYP    push copies of the top two stack items, keeping their order
- *   82     DLT     delete the top stack item
- *   83     SWP     swap the two top stack items
- *   84     ADD     pop the top item and add it to the next one down
- *   85     SUB     pop the top item and subtract it from the next one down
+ *   81     DLT     delete the top stack item
+ *   82     INC     add 1 to the top item
+ *   83     DEC     subtract 1 from the top item
+ *   84     COM     one's complement of the top item (float: negate, subtract 1)
+ *   85     NEG     negate the top item
  *   86     TST     pop a number and set N if negative, Z if zero
- *   87     CMP     like SUB, but keep only the flags: both operands are popped
+ *   87     CPYP    push copies of the top two stack items, keeping their order
+ *   88     DLTP    delete the top two stack items
+ *   89     SWP     swap the two top stack items
+ *   8A     ADD     pop the top item and add it to the next one down
+ *   8B     SUB     pop the top item and subtract it from the next one down
+ *   8C     AND     pop the top item and AND it into the next one down
+ *   8D     OR      pop the top item and OR it into the next one down
+ *   8E     XOR     pop the top item and XOR it into the next one down
+ *   8F     CMP     like SUB, but keep only the flags: both operands are popped
  *   C0     LDCW    push an inline word constant             tag word
  *   C1     LDCL    push an inline double word constant      tag double word
  *   C2     LDCSF   push an inline IEEE binary32 constant    tag float32
@@ -69,13 +77,21 @@
 #define OPCODE_CALLS 0x42
 #define OPCODE_JMP   0x43
 #define OPCODE_CPY   0x80
-#define OPCODE_CPYP  0x81
-#define OPCODE_DLT   0x82
-#define OPCODE_SWP   0x83
-#define OPCODE_ADD   0x84
-#define OPCODE_SUB   0x85
+#define OPCODE_DLT   0x81
+#define OPCODE_INC   0x82
+#define OPCODE_DEC   0x83
+#define OPCODE_COM   0x84
+#define OPCODE_NEG   0x85
 #define OPCODE_TST   0x86
-#define OPCODE_CMP   0x87
+#define OPCODE_CPYP  0x87
+#define OPCODE_DLTP  0x88
+#define OPCODE_SWP   0x89
+#define OPCODE_ADD   0x8A
+#define OPCODE_SUB   0x8B
+#define OPCODE_AND   0x8C
+#define OPCODE_OR    0x8D
+#define OPCODE_XOR   0x8E
+#define OPCODE_CMP   0x8F
 #define OPCODE_LDCW  0xC0
 #define OPCODE_LDCL  0xC1
 #define OPCODE_LDCSF 0xC2
@@ -349,7 +365,7 @@ static cpu_step_result_t execute_call_far(cpu_t *cpu, uint8_t opcode)
     return STEP_CONTINUE;
 }
 
-/* ---- Stack operations (80-83) ---------------------------------------------
+/* ---- Stack operations (80, 81, 87-89) -------------------------------------
  *
  * These work on whole values: each item's tag gives its type and size.
  * None of them changes the flags. A reserved or invalid tag on an item they
@@ -423,6 +439,29 @@ static cpu_step_result_t execute_delete(cpu_t *cpu, uint8_t opcode)
     return STEP_CONTINUE;
 }
 
+/* DLTP: remove the top two items, or neither if anything traps. */
+static cpu_step_result_t execute_delete_pair(cpu_t *cpu, uint8_t opcode)
+{
+    (void)opcode;
+    word_tag_t top_tag;
+    word_tag_t second_tag;
+    unsigned top_size;
+    unsigned second_size;
+    trap_t trap;
+
+    if (!cpu_stack_value_type(cpu, 0, &top_tag, &top_size, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    if (!cpu_stack_value_type(cpu, top_size, &second_tag, &second_size, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    if (top_tag == TAG_ACTIVATION_RECORD || second_tag == TAG_ACTIVATION_RECORD) {
+        return raise_type_error(cpu);
+    }
+    cpu->stack_pointer = (word_t)(cpu->stack_pointer + top_size + second_size);
+    return STEP_CONTINUE;
+}
+
 /* SWP: exchange the top two items. */
 static cpu_step_result_t execute_swap(cpu_t *cpu, uint8_t opcode)
 {
@@ -448,7 +487,10 @@ static cpu_step_result_t execute_swap(cpu_t *cpu, uint8_t opcode)
     return STEP_CONTINUE;
 }
 
-/* ---- Arithmetic (84-87): ADD, SUB, CMP, and TST further down -------------
+/* ---- Arithmetic and logic (82-86, 8A-8F) ----------------------------------
+ *
+ * Two-operand instructions (ADD, SUB, AND, OR, XOR, CMP); the one-operand
+ * ones (INC, DEC, COM, NEG, TST) are further down.
  *
  * The popped top item is the source and the next item down is the
  * destination. The result replaces the destination and keeps its type; SP
@@ -465,6 +507,10 @@ static cpu_step_result_t execute_swap(cpu_t *cpu, uint8_t opcode)
  * unsigned numbers) and V on signed overflow of the true difference. For
  * floats, the source's sign is flipped and the result is added.
  *
+ * AND, OR and XOR are bitwise and take integers only (a float is a type
+ * error), with the same width rules as ADD. N and Z come from the result; V
+ * and C are cleared.
+ *
  * CMP compares the destination with the source and pops both, keeping only
  * the flags. Integers: the flags are exactly SUB's. Floats: an IEEE
  * comparison, not a subtraction: N if destination < source, Z if equal
@@ -476,6 +522,9 @@ typedef enum {
     OPERATION_ADD,
     OPERATION_SUBTRACT,
     OPERATION_COMPARE,  /* subtract, keep only the flags */
+    OPERATION_AND,
+    OPERATION_OR,
+    OPERATION_XOR,
 } two_operand_operation_t;
 
 typedef struct {
@@ -505,18 +554,18 @@ static bool read_two_operands(cpu_t *cpu, stack_value_t *source, stack_value_t *
 }
 
 /*
- * Write the result over the destination, then pop the source. The store
- * comes first so that a fault leaves the stack unchanged.
+ * Write a result over the operand that starts `words_to_pop` words above SP,
+ * then pop the words before it (none for a one-operand instruction). The
+ * store comes first so that a fault leaves the stack unchanged.
  */
-static bool replace_destination_and_pop(cpu_t *cpu, const stack_value_t *source,
-                                        const stack_value_t *result, trap_t *trap)
+static bool pop_and_store_result(cpu_t *cpu, unsigned words_to_pop, const stack_value_t *result, trap_t *trap)
 {
-    virtual_address_t destination_address = cpu_stack_address(cpu, source->word_count);
-    if (!cpu_store_value(cpu, destination_address, WRAP_AT_16_BITS, result->words,
+    virtual_address_t result_address = cpu_stack_address(cpu, words_to_pop);
+    if (!cpu_store_value(cpu, result_address, WRAP_AT_16_BITS, result->words,
                          result->word_count, result->tag, trap)) {
         return false;
     }
-    cpu->stack_pointer = (word_t)(cpu->stack_pointer + source->word_count);
+    cpu->stack_pointer = (word_t)(cpu->stack_pointer + words_to_pop);
     return true;
 }
 
@@ -557,6 +606,74 @@ static void set_arithmetic_flags(cpu_t *cpu, bool negative, bool zero, bool over
     cpu_set_psw(cpu, psw);
 }
 
+typedef struct {
+    uint32_t number;
+    bool negative;
+    bool zero;
+    bool overflow;
+    bool carry;
+} integer_result_t;
+
+/* A result whose V and C are clear. */
+static integer_result_t make_integer_result(uint32_t number, unsigned bit_count)
+{
+    integer_result_t result;
+    result.number = number;
+    result.negative = ((number >> (bit_count - 1)) & 1u) != 0;
+    result.zero = number == 0;
+    result.overflow = false;
+    result.carry = false;
+    return result;
+}
+
+static uint32_t width_mask_for(unsigned bit_count)
+{
+    return bit_count == 32 ? 0xFFFFFFFFu : 0xFFFFu;
+}
+
+/* first + second + carry_in at the given width (16 or 32 bits), with all flags. */
+static integer_result_t add_integers(uint32_t first, uint32_t second, unsigned carry_in, unsigned bit_count)
+{
+    uint64_t full_sum = (uint64_t)first + second + carry_in;
+    integer_result_t result = make_integer_result((uint32_t)full_sum & width_mask_for(bit_count), bit_count);
+    result.carry = (full_sum >> bit_count) != 0;
+
+    /* Signed overflow: both addends have the same sign and the result's sign differs. */
+    uint32_t sign_bit = 1u << (bit_count - 1);
+    bool addends_same_sign = (first & sign_bit) == (second & sign_bit);
+    result.overflow = addends_same_sign && (result.number & sign_bit) != (first & sign_bit);
+    return result;
+}
+
+/*
+ * first - second, done as first + (NOT second) + 1. The carry out of that
+ * addition is "no borrow". Doing it this way, rather than adding the negated
+ * second operand, keeps C and V right when it is 0 or the most negative value.
+ */
+static integer_result_t subtract_integers(uint32_t first, uint32_t second, unsigned bit_count)
+{
+    return add_integers(first, ~second & width_mask_for(bit_count), 1, bit_count);
+}
+
+/* Store an integer result (see pop_and_store_result) and set the flags from it. */
+static cpu_step_result_t finish_integer_result(cpu_t *cpu, unsigned words_to_pop, const stack_value_t *operand,
+                                               const integer_result_t *integer_result)
+{
+    stack_value_t result;
+    result.tag = operand->tag;
+    result.word_count = operand->word_count;
+    result.words[0] = low_word_of(integer_result->number);
+    result.words[1] = high_word_of(integer_result->number);
+
+    trap_t trap;
+    if (!pop_and_store_result(cpu, words_to_pop, &result, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    set_arithmetic_flags(cpu, integer_result->negative, integer_result->zero,
+                         integer_result->overflow, integer_result->carry);
+    return STEP_CONTINUE;
+}
+
 static cpu_step_result_t integer_arithmetic_instruction(cpu_t *cpu, two_operand_operation_t operation,
                                                         const stack_value_t *source,
                                                         const stack_value_t *destination)
@@ -566,52 +683,64 @@ static cpu_step_result_t integer_arithmetic_instruction(cpu_t *cpu, two_operand_
     }
 
     unsigned bit_count = destination->word_count * 16;
-    uint64_t width_mask = (1ull << bit_count) - 1;
-    uint64_t sign_bit = 1ull << (bit_count - 1);
+    uint32_t destination_number = integer_value_of(destination);
+    uint32_t source_number = sign_extend_to(source, bit_count);
+    integer_result_t result = { 0 };
 
-    uint64_t destination_number = integer_value_of(destination);
-    uint64_t source_number = sign_extend_to(source, bit_count);
-
-    /*
-     * Subtraction is done as destination + (NOT source) + 1. That gives the
-     * difference, and the carry out of that addition is "no borrow". Doing it
-     * this way, rather than adding the negated source, keeps C and V right
-     * for a source of 0 and for the most negative source.
-     */
-    uint64_t addend = source_number;
-    uint64_t carry_in = 0;
-    if (operation == OPERATION_SUBTRACT || operation == OPERATION_COMPARE) {
-        addend = ~source_number & width_mask;
-        carry_in = 1;
+    switch (operation) {
+    case OPERATION_ADD:
+        result = add_integers(destination_number, source_number, 0, bit_count);
+        break;
+    case OPERATION_SUBTRACT:
+    case OPERATION_COMPARE:
+        result = subtract_integers(destination_number, source_number, bit_count);
+        break;
+    case OPERATION_AND:
+        result = make_integer_result(destination_number & source_number, bit_count);
+        break;
+    case OPERATION_OR:
+        result = make_integer_result(destination_number | source_number, bit_count);
+        break;
+    case OPERATION_XOR:
+        result = make_integer_result(destination_number ^ source_number, bit_count);
+        break;
     }
-    uint64_t full_sum = destination_number + addend + carry_in;
-    uint64_t result_number = full_sum & width_mask;
-
-    bool carry = (full_sum >> bit_count) != 0;
-    bool negative = (result_number & sign_bit) != 0;
-    bool zero = result_number == 0;
-    /* Signed overflow: both addends have the same sign and the result's sign differs. */
-    bool addends_same_sign = (destination_number & sign_bit) == (addend & sign_bit);
-    bool overflow = addends_same_sign && ((result_number & sign_bit) != (destination_number & sign_bit));
 
     if (operation == OPERATION_COMPARE) {
         /* Keep only the flags: pop both operands. Nothing is written, so nothing can trap. */
         cpu->stack_pointer = (word_t)(cpu->stack_pointer + source->word_count + destination->word_count);
-        set_arithmetic_flags(cpu, negative, zero, overflow, carry);
+        set_arithmetic_flags(cpu, result.negative, result.zero, result.overflow, result.carry);
         return STEP_CONTINUE;
     }
+    return finish_integer_result(cpu, source->word_count, destination, &result);
+}
 
-    stack_value_t result;
-    result.tag = destination->tag;
-    result.word_count = destination->word_count;
-    result.words[0] = low_word_of((uint32_t)result_number);
-    result.words[1] = high_word_of((uint32_t)result_number);
-
+/*
+ * Finish a float operation begun with float_operation_begin(): record its
+ * exceptions in MCR, take the floating-point trap if one is unmasked (before
+ * anything is written), otherwise store the result (see
+ * pop_and_store_result) and set N and Z from it, clearing V and C.
+ */
+static cpu_step_result_t finish_float_result(cpu_t *cpu, unsigned words_to_pop, const stack_value_t *result)
+{
     trap_t trap;
-    if (!replace_destination_and_pop(cpu, source, &result, &trap)) {
+    bool trap_needed;
+    cpu->math_control = float_operation_end(cpu->math_control, &trap_needed);
+    if (trap_needed) {
+        trap.reason = TRAP_FLOATING_POINT;
+        trap.faulting_address = cpu_stack_address(cpu, words_to_pop);
+        trap.instruction_address = cpu->instruction_address;
         return isa_take_trap(cpu, trap);
     }
-    set_arithmetic_flags(cpu, negative, zero, overflow, carry);
+
+    if (!pop_and_store_result(cpu, words_to_pop, result, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+
+    bool negative;
+    bool zero;
+    float_classify(result->tag, result->words, &negative, &zero);
+    set_arithmetic_flags(cpu, negative, zero, false, false);
     return STEP_CONTINUE;
 }
 
@@ -642,26 +771,7 @@ static cpu_step_result_t float_arithmetic_instruction(cpu_t *cpu, two_operand_op
         float_negate(destination->tag, promoted_source);
     }
     float_arithmetic(FLOAT_ADD, destination->tag, destination->words, promoted_source, result.words);
-    bool trap_needed;
-    cpu->math_control = float_operation_end(cpu->math_control, &trap_needed);
-
-    trap_t trap;
-    if (trap_needed) {
-        trap.reason = TRAP_FLOATING_POINT;
-        trap.faulting_address = cpu_stack_address(cpu, source->word_count);
-        trap.instruction_address = cpu->instruction_address;
-        return isa_take_trap(cpu, trap);
-    }
-
-    if (!replace_destination_and_pop(cpu, source, &result, &trap)) {
-        return isa_take_trap(cpu, trap);
-    }
-
-    bool negative;
-    bool zero;
-    float_classify(result.tag, result.words, &negative, &zero);
-    set_arithmetic_flags(cpu, negative, zero, false, false);
-    return STEP_CONTINUE;
+    return finish_float_result(cpu, source->word_count, &result);
 }
 
 /* Float CMP: see the comment at the top of this section. */
@@ -714,6 +824,9 @@ static cpu_step_result_t two_operand_instruction(cpu_t *cpu, two_operand_operati
         if (operation == OPERATION_COMPARE) {
             return float_compare_instruction(cpu, &source, &destination);
         }
+        if (operation != OPERATION_ADD && operation != OPERATION_SUBTRACT) {
+            return raise_type_error(cpu); /* no bitwise logic on floats */
+        }
         return float_arithmetic_instruction(cpu, operation, &source, &destination);
     }
     return raise_type_error(cpu);
@@ -731,6 +844,25 @@ static cpu_step_result_t execute_subtract(cpu_t *cpu, uint8_t opcode)
 {
     (void)opcode;
     return two_operand_instruction(cpu, OPERATION_SUBTRACT);
+}
+
+/* AND, OR, XOR: pop the source and combine it bitwise with the destination. */
+static cpu_step_result_t execute_and(cpu_t *cpu, uint8_t opcode)
+{
+    (void)opcode;
+    return two_operand_instruction(cpu, OPERATION_AND);
+}
+
+static cpu_step_result_t execute_or(cpu_t *cpu, uint8_t opcode)
+{
+    (void)opcode;
+    return two_operand_instruction(cpu, OPERATION_OR);
+}
+
+static cpu_step_result_t execute_xor(cpu_t *cpu, uint8_t opcode)
+{
+    (void)opcode;
+    return two_operand_instruction(cpu, OPERATION_XOR);
 }
 
 /* CMP: compare the destination with the source, pop both, keep the flags. */
@@ -786,6 +918,79 @@ static cpu_step_result_t execute_test(cpu_t *cpu, uint8_t opcode)
     cpu->stack_pointer = (word_t)(cpu->stack_pointer + value.word_count);
     set_arithmetic_flags(cpu, negative, zero, unordered, false);
     return STEP_CONTINUE;
+}
+
+/*
+ * INC, DEC, COM and NEG replace the top item, which keeps its type.
+ *
+ *         Integer                           Float
+ *   INC   value + 1, flags as ADD           value + 1.0
+ *   DEC   value - 1, flags as SUB           value - 1.0
+ *   COM   NOT value, V and C cleared        -value - 1.0
+ *   NEG   0 - value, flags as SUB           sign flipped (no exceptions)
+ *
+ * The float forms of INC, DEC and COM round and raise exceptions as float
+ * ADD does. Floats set N and Z from the result and clear V and C. Any other
+ * type is a type error. On a trap the stack is unchanged.
+ */
+static cpu_step_result_t integer_one_operand(cpu_t *cpu, uint8_t opcode, const stack_value_t *value)
+{
+    unsigned bit_count = value->word_count * 16;
+    uint32_t number = integer_value_of(value);
+    integer_result_t result = { 0 };
+
+    switch (opcode) {
+    case OPCODE_INC:
+        result = add_integers(number, 1, 0, bit_count);
+        break;
+    case OPCODE_DEC:
+        result = subtract_integers(number, 1, bit_count);
+        break;
+    case OPCODE_COM:
+        result = make_integer_result(~number & width_mask_for(bit_count), bit_count);
+        break;
+    case OPCODE_NEG:
+        result = subtract_integers(0, number, bit_count);
+        break;
+    }
+    return finish_integer_result(cpu, 0, value, &result);
+}
+
+static cpu_step_result_t float_one_operand(cpu_t *cpu, uint8_t opcode, const stack_value_t *value)
+{
+    stack_value_t result = *value;
+    float_operation_begin(cpu->math_control);
+
+    if (opcode == OPCODE_NEG || opcode == OPCODE_COM) {
+        float_negate(result.tag, result.words);
+    }
+    if (opcode != OPCODE_NEG) {
+        /* INC adds 1.0; DEC and COM add -1.0. */
+        word_t operand[MAXIMUM_STACK_VALUE_WORDS];
+        word_t one[MAXIMUM_STACK_VALUE_WORDS];
+        for (unsigned index = 0; index < result.word_count; index++) {
+            operand[index] = result.words[index];
+        }
+        float_from_integer(opcode == OPCODE_INC ? 1 : -1, result.tag, one);
+        float_arithmetic(FLOAT_ADD, result.tag, operand, one, result.words);
+    }
+    return finish_float_result(cpu, 0, &result);
+}
+
+static cpu_step_result_t execute_one_operand(cpu_t *cpu, uint8_t opcode)
+{
+    stack_value_t value;
+    trap_t trap;
+    if (!cpu_read_stack_value(cpu, 0, value.words, &value.word_count, &value.tag, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    if (is_integer_type(value.tag)) {
+        return integer_one_operand(cpu, opcode, &value);
+    }
+    if (is_float_type(value.tag)) {
+        return float_one_operand(cpu, opcode, &value);
+    }
+    return raise_type_error(cpu);
 }
 
 /* ---- Store (01-07) -----------------------------------------------------------
@@ -1617,12 +1822,20 @@ void isa_initialize(void)
     opcode_table[OPCODE_AOBLEQ] = execute_loop_branch;
 
     opcode_table[OPCODE_CPY] = execute_copy;
-    opcode_table[OPCODE_CPYP] = execute_copy_pair;
     opcode_table[OPCODE_DLT] = execute_delete;
+    opcode_table[OPCODE_INC] = execute_one_operand;
+    opcode_table[OPCODE_DEC] = execute_one_operand;
+    opcode_table[OPCODE_COM] = execute_one_operand;
+    opcode_table[OPCODE_NEG] = execute_one_operand;
+    opcode_table[OPCODE_TST] = execute_test;
+    opcode_table[OPCODE_CPYP] = execute_copy_pair;
+    opcode_table[OPCODE_DLTP] = execute_delete_pair;
     opcode_table[OPCODE_SWP] = execute_swap;
     opcode_table[OPCODE_ADD] = execute_add;
     opcode_table[OPCODE_SUB] = execute_subtract;
-    opcode_table[OPCODE_TST] = execute_test;
+    opcode_table[OPCODE_AND] = execute_and;
+    opcode_table[OPCODE_OR] = execute_or;
+    opcode_table[OPCODE_XOR] = execute_xor;
     opcode_table[OPCODE_CMP] = execute_compare;
 
     opcode_table[OPCODE_LDCW] = execute_load_constant;

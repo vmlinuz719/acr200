@@ -27,13 +27,13 @@ offset  bytes            instruction                  stack (top first)
    8    86               TST
    9    56 08            BLEQ  done       ; +8: return 0 if n <= 0
 loop:
-  11    81               CPYP                         [b, a, b, a]
-  12    84               ADD                          [a+b, b, a]
-  13    83               SWP                          [b, a+b, a]
+  11    87               CPYP                         [b, a, b, a]
+  12    8A               ADD                          [a+b, b, a]
+  13    89               SWP                          [b, a+b, a]
   14    05 04            ST    SP+4       ; b over a  [a+b, b]
   16    5E 03 78         SOBGTR FP+3, loop ; n = n - 1; loop (-8) while n > 0
 done:                                                 [b, a]
-  19    82               DLT                          [a]
+  19    81               DLT                          [a]
   20    04 04            ST    FP+4       ; result slot: FP + 3 + 1 argument word
   22    41 00            RETDL 0          ; return, removing the 1 argument word
 ```
