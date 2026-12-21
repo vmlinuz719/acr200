@@ -19,6 +19,8 @@
  *   50     BR      branch (relative, displacement in syllables)
  *   52-5D  Bcc     conditional branches: BEQL BNEQ BLSS BGEQ BLEQ BGTR BLSSU
  *                  BGEQU BLEQU BGTRU BVS BVC (51 is reserved)
+ *   5E     SOBGTR  subtract 1 from the word at FP + dispA, branch dispB if > 0
+ *   5F     AOBLEQ  add 1 to the word at FP + dispA, branch dispB if <= 0
  *   80     CPY     push a copy of the top stack item
  *   81     CPYP    push copies of the top two stack items, keeping their order
  *   82     DLT     delete the top stack item
@@ -1091,6 +1093,8 @@ static cpu_step_result_t execute_jump(cpu_t *cpu, uint8_t opcode)
 #define OPCODE_BGTRU 0x5B
 #define OPCODE_BVS   0x5C
 #define OPCODE_BVC   0x5D
+#define OPCODE_SOBGTR 0x5E
+#define OPCODE_AOBLEQ 0x5F
 
 /* Code addresses count syllables: 24 bits of word address and the CB bit. */
 #define CODE_ADDRESS_MASK 0x1FFFFFFu
@@ -1132,6 +1136,79 @@ static cpu_step_result_t execute_branch(cpu_t *cpu, uint8_t opcode)
     if (branch_condition_holds(cpu, opcode)) {
         /* The code address now names the syllable after the branch. */
         int64_t target = (int64_t)cpu_get_code_address(cpu) + displacement;
+        cpu_set_code_address(cpu, (code_address_t)(target & CODE_ADDRESS_MASK));
+    }
+    return STEP_CONTINUE;
+}
+
+/* ---- Loop instructions (5E-5F) -------------------------------------------------
+ *
+ * SOBGTR dispA, dispB subtracts 1 from the counter at SSEL:(FP + dispA) and
+ * branches by dispB if the result is greater than 0. AOBLEQ dispA, dispB
+ * adds 1 and branches if the result is less than or equal to 0.
+ *
+ * The counter is a value on the stack, so its tag gives its type: a word or
+ * a double word, compared as a signed number of that width. Any other type
+ * is a type error. It is written back with its tags (all or nothing).
+ *
+ * dispA is a word displacement and dispB a syllable displacement, both in
+ * the ST encoding (one or two syllables); dispB is relative to the syllable
+ * after the instruction. N, Z and V are set from the result (V on signed
+ * overflow); C is not changed. On a trap nothing is changed.
+ */
+static cpu_step_result_t execute_loop_branch(cpu_t *cpu, uint8_t opcode)
+{
+    bool subtract = opcode == OPCODE_SOBGTR;
+    trap_t trap;
+
+    int32_t counter_displacement;
+    int32_t branch_displacement;
+    if (!fetch_displacement(cpu, &counter_displacement, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    if (!fetch_displacement(cpu, &branch_displacement, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+
+    /* The counter is at FP + dispA; read it as a stack value at that offset from SP. */
+    word_t counter_offset = (word_t)(cpu->frame_pointer + counter_displacement - cpu->stack_pointer);
+    stack_value_t counter;
+    if (!cpu_read_stack_value(cpu, counter_offset, counter.words, &counter.word_count, &counter.tag, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    if (!is_integer_type(counter.tag)) {
+        trap.reason = TRAP_TYPE_ERROR;
+        trap.faulting_address = cpu_stack_address(cpu, counter_offset);
+        trap.instruction_address = cpu->instruction_address;
+        return isa_take_trap(cpu, trap);
+    }
+
+    unsigned bit_count = counter.word_count * 16;
+    uint32_t width_mask = bit_count == 32 ? 0xFFFFFFFFu : 0xFFFFu;
+    uint32_t sign_bit = 1u << (bit_count - 1);
+    uint32_t old_value = integer_value_of(&counter);
+    uint32_t result = (subtract ? old_value - 1 : old_value + 1) & width_mask;
+
+    stack_value_t new_counter = counter;
+    new_counter.words[0] = low_word_of(result);
+    new_counter.words[1] = high_word_of(result);
+    if (!cpu_store_value(cpu, cpu_stack_address(cpu, counter_offset), WRAP_AT_16_BITS,
+                         new_counter.words, new_counter.word_count, new_counter.tag, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+
+    /* Nothing below can trap. */
+    bool negative = (result & sign_bit) != 0;
+    bool zero = result == 0;
+    /* Signed overflow: the most negative value minus 1, or the most positive plus 1. */
+    bool overflow = subtract ? old_value == sign_bit : old_value == sign_bit - 1;
+    set_arithmetic_flags(cpu, negative, zero, overflow, cpu_psw_flag(cpu, PSW_CARRY));
+
+    bool greater_than_zero = !negative && !zero;
+    bool take_branch = subtract ? greater_than_zero : !greater_than_zero;
+    if (take_branch) {
+        /* The code address now names the syllable after the instruction. */
+        int64_t target = (int64_t)cpu_get_code_address(cpu) + branch_displacement;
         cpu_set_code_address(cpu, (code_address_t)(target & CODE_ADDRESS_MASK));
     }
     return STEP_CONTINUE;
@@ -1536,6 +1613,8 @@ void isa_initialize(void)
     for (int opcode = OPCODE_BEQL; opcode <= OPCODE_BVC; opcode++) {
         opcode_table[opcode] = execute_branch;
     }
+    opcode_table[OPCODE_SOBGTR] = execute_loop_branch;
+    opcode_table[OPCODE_AOBLEQ] = execute_loop_branch;
 
     opcode_table[OPCODE_CPY] = execute_copy;
     opcode_table[OPCODE_CPYP] = execute_copy_pair;

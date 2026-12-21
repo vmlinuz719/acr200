@@ -12,8 +12,9 @@ which computes fib(24) = 46368 (`B520`).
 
 On entry FP points at the activation record, *n* is at FP+3 and the
 caller's reserved result slot is at FP+4. The procedure keeps *a* and *b*
-on the stack, top first [*b*, *a*], and counts *n* down in its argument
-slot. The update (*a*, *b*) = (*b*, *a* + *b*) is four instructions: CPYP
+on the stack, top first [*b*, *a*], and uses its argument *n* as the loop
+counter: SOBGTR decrements it in place and loops while it is still above
+0. The update (*a*, *b*) = (*b*, *a* + *b*) is four instructions: CPYP
 copies the pair, ADD forms *a* + *b*, SWP brings *b* back on top, and a
 stack-relative ST writes *b* over the old *a*. The procedure does not clean
 up the stack: RETDL resets SP to FP first.
@@ -22,27 +23,40 @@ up the stack: RETDL resets SP to FP first.
 offset  bytes            instruction                  stack (top first)
    0    D1               LDZL             ; a = 0     [a]
    1    C1 00 01 00 00   LDCL 1           ; b = 1     [b, a]
-loop:
    6    20 03            LD.W  FP+3       ; n
    8    86               TST
-   9    56 0F            BLEQ  done       ; +15: stop when n <= 0
+   9    56 08            BLEQ  done       ; +8: return 0 if n <= 0
+loop:
   11    81               CPYP                         [b, a, b, a]
   12    84               ADD                          [a+b, b, a]
   13    83               SWP                          [b, a+b, a]
   14    05 04            ST    SP+4       ; b over a  [a+b, b]
-  16    20 03            LD.W  FP+3       ; n
-  18    C0 00 01         LDCW  1
-  21    85               SUB
-  22    04 03            ST    FP+3       ; n = n - 1
-  24    50 6C            BR    loop       ; -20
+  16    5E 03 78         SOBGTR FP+3, loop ; n = n - 1; loop (-8) while n > 0
 done:                                                 [b, a]
-  26    82               DLT                          [a]
-  27    04 04            ST    FP+4       ; result slot: FP + 3 + 1 argument word
-  29    41 00            RETDL 0          ; return, removing the 1 argument word
+  19    82               DLT                          [a]
+  20    04 04            ST    FP+4       ; result slot: FP + 3 + 1 argument word
+  22    41 00            RETDL 0          ; return, removing the 1 argument word
 ```
 
-The procedure is 31 bytes, with a 20-byte loop. Most of the loop is the
-counter: testing and decrementing *n* in memory takes 13 of its 20 bytes.
+The procedure is 24 bytes, with an 8-byte loop. SOBGTR needs the counter
+to be a word or a double word on the stack; *n* is pushed with LDCW, so it
+is tagged as a word.
+
+## Code density
+
+The same procedure (an iterative Fibonacci of a 16-bit *n*, returning 32
+bits) compiled or written for x86, compared in bytes:
+
+| Version | Procedure | Loop |
+|---|---|---|
+| ACR 200 (this example) | 24 | 8 |
+| x86-64, gcc 16 `-Os` | 24 | |
+| x86-32, gcc 16 `-Os` | 32 | 15 |
+| x86-32, written by hand (`xchg`/`add`/`dec`/`jnz`) | 21 | 6 |
+
+x86 keeps the counter and both values in registers; ACR 200 keeps them on
+the stack and in the frame, but SOBGTR makes the loop control a single
+3-byte instruction.
 
 ## Calling it
 

@@ -479,6 +479,8 @@ instruction trap.
 | `50` | BR | disp | Branch (relative, in syllables) |
 | `51` | | | Reserved |
 | `52`-`5D` | Bcc | disp | Conditional branches ([below](#branches)) |
+| `5E` | SOBGTR | dispA, dispB | Subtract 1 from the counter at FP + dispA; branch dispB if the result > 0 |
+| `5F` | AOBLEQ | dispA, dispB | Add 1 to the counter at FP + dispA; branch dispB if the result ≤ 0 |
 | `80` | CPY | | Push a copy of the top item |
 | `81` | CPYP | | Push copies of the top two items, keeping their order |
 | `82` | DLT | | Delete the top item |
@@ -640,6 +642,27 @@ pair differs only in its lowest opcode bit, which inverts the condition:
 - After a **float** CMP, V means unordered (a NaN). Then BLSS and BLEQ are
   taken and BGEQ and BGTR are not; code that must treat NaNs specially
   tests BVS first.
+
+### Loop instructions (SOBGTR, AOBLEQ)
+
+`5E` SOBGTR *dispA*, *dispB* subtracts 1 from the counter at SSEL:(FP +
+*dispA*) and branches by *dispB* if the result is greater than 0. `5F`
+AOBLEQ adds 1 and branches if the result is less than or equal to 0.
+
+- The counter is a value on the stack, so its **tag gives its type**: a
+  word or a double word, compared as a signed number of that width. Any
+  other type is a type error. It is written back with its tags.
+- *dispA* is a word displacement and *dispB* a syllable displacement, both
+  in the usual one- or two-syllable encoding; *dispB* is relative to the
+  syllable after the instruction.
+- N, Z and V are set from the result (V on signed overflow: the most
+  negative value minus 1, or the most positive plus 1); C is not changed.
+- On a trap (a type error, or a read-only page) nothing is changed.
+
+SOBGTR counts a loop down to 0: with the counter in a frame slot, a loop
+that runs *n* times (for *n* > 0) ends with a single 3-syllable
+instruction, `5E dd bb`. [examples/fib.md](../examples/fib.md) uses it
+that way, with the procedure's argument as the counter.
 
 ### Conversions overview
 
