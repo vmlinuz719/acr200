@@ -1,7 +1,7 @@
 /*
- * main.c - Entry point of the ultramini emulator.
+ * main.c - Entry point of the ACR 200 emulator.
  *
- * Usage: ultramini [configuration-file]
+ * Usage: acr200 [configuration-file]
  *
  * The configuration file, if given, is executed as with "do"; then commands
  * are read from stdin until "exit" or end of file.
@@ -27,7 +27,7 @@ int main(int argument_count, char **arguments)
     }
 
     if (console_is_interactive()) {
-        printf("ultramini emulator. Type help for commands; Ctrl-E stops a running machine.\n");
+        printf("ACR 200 emulator. Type help for commands; Ctrl-E stops a running machine.\n");
     }
 
     if (argument_count == 2) {

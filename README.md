@@ -1,4 +1,4 @@
-# ultramini
+# ACR 200
 
 An emulator for a 16-bit, tagged-memory, stack-oriented minicomputer. The
 architecture defined so far is described in
@@ -10,7 +10,7 @@ architecture defined so far is described in
     git clone --recursive git@github.com:vmlinuz719/acr200.git
     cd acr200
     make
-    ./ultramini [configuration-file]
+    ./acr200 [configuration-file]
 
 Berkeley SoftFloat is a git submodule; in a clone made without
 `--recursive`, fetch it with `git submodule update --init`.
@@ -30,7 +30,7 @@ keystrokes go to the console TTY; **Ctrl-E** returns to the prompt.
 
 | File | Contents |
 |------|----------|
-| `src/ultramini.h` | Basic types, architectural constants, tags, `WORD_BIT()` |
+| `src/acr200.h` | Basic types, architectural constants, tags, `WORD_BIT()` |
 | `src/floats.c` | IEEE float values in memory (x87 layout for float80) to and from SoftFloat types |
 | `src/activation.c` | Activation record layout (pack and unpack) |
 | `src/memory.c` | Physical memory (word + tag in one atomic cell), I/O page dispatch, DMA, compare-and-swap |

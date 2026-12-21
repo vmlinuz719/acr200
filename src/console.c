@@ -19,7 +19,7 @@
 #define MAXIMUM_LINE_LENGTH    1024
 #define MAXIMUM_ARGUMENTS      32
 #define MAXIMUM_DO_FILE_DEPTH  10
-#define PROMPT                 "ultramini> "
+#define PROMPT                 "acr200> "
 
 /* ---- Terminal handling ------------------------------------------------------ */
 

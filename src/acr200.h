@@ -1,9 +1,9 @@
 /*
- * ultramini.h - Basic types and architectural constants shared by the
+ * acr200.h - Basic types and architectural constants shared by the
  * whole emulator.
  */
-#ifndef ULTRAMINI_H
-#define ULTRAMINI_H
+#ifndef ACR200_H
+#define ACR200_H
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -127,4 +127,4 @@ static inline word_t high_word_of(uint32_t value)
 #define MAXIMUM_CPUS          16
 #define INTERRUPT_LEVEL_COUNT 16 /* levels 0 (lowest) to 15 (highest) */
 
-#endif /* ULTRAMINI_H */
+#endif /* ACR200_H */

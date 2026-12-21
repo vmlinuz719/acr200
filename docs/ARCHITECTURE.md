@@ -1,6 +1,6 @@
-# ultramini architecture
+# ACR 200 architecture
 
-This document describes the ultramini architecture as defined so far, and
+This document describes the ACR 200 architecture as defined so far, and
 as implemented by the emulator in this repository. Items marked
 **not yet defined** are open design questions; items marked **placeholder**
 exist only so the emulator can be tested and are not part of the design.

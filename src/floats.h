@@ -14,7 +14,7 @@
 #define FLOATS_H
 
 #include "softfloat.h"
-#include "ultramini.h"
+#include "acr200.h"
 
 #define FLOAT32_WORDS 2
 #define FLOAT64_WORDS 4

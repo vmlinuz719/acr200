@@ -1,4 +1,4 @@
-# ultramini emulator
+# ACR 200 emulator
 
 CC      ?= cc
 CFLAGS  ?= -O2 -g
@@ -28,7 +28,7 @@ SOFTFLOAT_BUILD_OPTIONS = -DSOFTFLOAT_ROUND_ODD -DINLINE_LEVEL=5 -DSOFTFLOAT_FAS
 
 CFLAGS += $(SOFTFLOAT_CFLAGS)
 
-# ---- ultramini -------------------------------------------------------------------
+# ---- ACR 200 --------------------------------------------------------------------
 
 SOURCES = \
 	src/main.c \
@@ -51,7 +51,7 @@ SOURCES = \
 OBJECTS = $(SOURCES:src/%.c=build/%.o)
 DEPENDENCIES = $(OBJECTS:.o=.d)
 
-ultramini: $(OBJECTS) $(SOFTFLOAT_LIBRARY)
+acr200: $(OBJECTS) $(SOFTFLOAT_LIBRARY)
 	$(CC) $(LDFLAGS) -o $@ $(OBJECTS) $(SOFTFLOAT_LIBRARY)
 
 build/%.o: src/%.c
@@ -61,9 +61,9 @@ build/%.o: src/%.c
 $(SOFTFLOAT_LIBRARY):
 	$(MAKE) -C $(SOFTFLOAT_BUILD_DIR) SOFTFLOAT_OPTS="$(SOFTFLOAT_BUILD_OPTIONS)"
 
-# "clean" removes ultramini's own build; "distclean" also removes SoftFloat's.
+# "clean" removes the emulator's own build; "distclean" also removes SoftFloat's.
 clean:
-	rm -rf build ultramini
+	rm -rf build acr200
 
 distclean: clean
 	$(MAKE) -C $(SOFTFLOAT_BUILD_DIR) clean

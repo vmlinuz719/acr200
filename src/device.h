@@ -26,7 +26,7 @@
 #include <stdio.h>
 #include <time.h>
 
-#include "ultramini.h"
+#include "acr200.h"
 
 typedef struct device device_t;
 

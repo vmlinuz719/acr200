@@ -12,7 +12,7 @@
 #ifndef MEMORY_H
 #define MEMORY_H
 
-#include "ultramini.h"
+#include "acr200.h"
 
 typedef enum {
     MEMORY_OK,

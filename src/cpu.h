@@ -34,7 +34,7 @@
 #include <stdatomic.h>
 #include <stddef.h>
 
-#include "ultramini.h"
+#include "acr200.h"
 
 /* ---- Program status word, bits numbered from the MSB ---- */
 #define PSW_PRIORITY_SHIFT     8      /* bits 0-7: interrupt priority */

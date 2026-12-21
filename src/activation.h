@@ -21,7 +21,7 @@
 #ifndef ACTIVATION_H
 #define ACTIVATION_H
 
-#include "ultramini.h"
+#include "acr200.h"
 
 #define ACTIVATION_RECORD_WORDS 3
 

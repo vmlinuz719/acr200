@@ -1,7 +1,7 @@
 /*
  * tags.c - Information about the tag types.
  */
-#include "ultramini.h"
+#include "acr200.h"
 
 const char *tag_name(word_tag_t tag)
 {
