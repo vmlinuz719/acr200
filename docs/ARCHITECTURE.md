@@ -165,10 +165,21 @@ the following words of a multi-word value are tagged 15 (invalid).
 
 - Tags only matter when values are pushed to or popped from the stack.
   Memory, the MMU, devices and DMA never check them.
-- A store overwrites the tags of the words it writes with the stored
+- A store (ST) overwrites the tags of the words it writes with the stored
   value's type (type tag on the first word, 15 on the rest).
-- Words written from outside the CPU (DMA, the console's `deposit` and
-  `load`) are tagged 0.
+- A load (LD) ignores the tags in memory: the instruction says which type
+  to read, and the value is pushed with that type. Memory tags cannot be
+  trusted, because words written from outside the CPU (DMA, the console's
+  `deposit` and `load`) are all tagged 0.
+
+**Pointers**
+
+- A **near pointer** is a word. It is an offset relative to ISEL, so it
+  names ISEL:pointer.
+- A **far pointer** is a double word holding a 24-bit address; its top 8
+  bits are ignored (LDA writes them as 0). Like every double word, it is
+  stored least significant word first, so on the stack the offset is on
+  top, at SP, and the word below holds the selector in its low byte.
 
 **Type rules for arithmetic**
 
@@ -442,6 +453,30 @@ is the low 3 bits of the opcode; in LD it is bits 2-4:
 - For modes 2 and 3 the program pushes the value first, then the index or
   pointer, which is popped first. An index or pointer that is not an
   integer is a type error.
+
+### Stack effects
+
+The stack before and after each instruction, top item first (*v* is the
+value, *i* an index, *p* a pointer, *a* a far pointer):
+
+| Instruction | Modes 1, 4-7 | Modes 2 and 3 |
+|---|---|---|
+| ST | *v* → (nothing) | *i* or *p*, *v* → (nothing) |
+| LD | (nothing) → *v* | *i* or *p* → *v* |
+| LDA | (nothing) → *a* | *i* or *p* → *a* |
+
+### Encoding examples
+
+| Syllables | Instruction |
+|---|---|
+| `04 7E` | ST, frame mode: store the top value at SSEL:(FP − 2) |
+| `0A` | LD mode 1, float32: push the float32 at ISEL:IX, then IX += 2 |
+| `13` | LD mode 2, float64: pop an index *i*, push the float64 at ISEL:IX + 4*i* |
+| `18` | LD mode 3, word: pop a near or far pointer, push the word it points to |
+| `21 03` | LD frame mode, double word: push the double word at SSEL:(FP + 3), the first word below the activation record |
+| `30 81 00` | LD index mode, word: push the word at ISEL:IX + 100 |
+| `3C 10` | LD PC-relative, float80: push the float80 at CSEL:PC + 10 |
+| `4B` | LDA mode 3: pop a pointer and push it as a far pointer |
 
 ### ST
 
