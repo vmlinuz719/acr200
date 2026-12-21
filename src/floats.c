@@ -1,0 +1,195 @@
+/*
+ * floats.c - Conversion between floating-point values in memory and
+ * Berkeley SoftFloat's types.
+ */
+#include "floats.h"
+
+#include "cpu.h"
+
+/* Join `word_count` words, least significant first, into one number. */
+static uint64_t join_word_sequence(const word_t *words, unsigned word_count)
+{
+    uint64_t result = 0;
+    for (unsigned index = word_count; index > 0; index--) {
+        result = (result << 16) | words[index - 1];
+    }
+    return result;
+}
+
+/* Split a number into `word_count` words, least significant first. */
+static void split_into_words(uint64_t value, word_t *words, unsigned word_count)
+{
+    for (unsigned index = 0; index < word_count; index++) {
+        words[index] = (word_t)(value & 0xFFFFu);
+        value >>= 16;
+    }
+}
+
+float32_t float32_from_words(const word_t *words)
+{
+    float32_t value;
+    value.v = (uint32_t)join_word_sequence(words, FLOAT32_WORDS);
+    return value;
+}
+
+void float32_to_words(float32_t value, word_t *words)
+{
+    split_into_words(value.v, words, FLOAT32_WORDS);
+}
+
+float64_t float64_from_words(const word_t *words)
+{
+    float64_t value;
+    value.v = join_word_sequence(words, FLOAT64_WORDS);
+    return value;
+}
+
+void float64_to_words(float64_t value, word_t *words)
+{
+    split_into_words(value.v, words, FLOAT64_WORDS);
+}
+
+/* Significand in words 0-3, then sign and exponent in word 4 (x87 layout). */
+extFloat80_t float80_from_words(const word_t *words)
+{
+    extFloat80_t value;
+    value.signif = join_word_sequence(words, 4);
+    value.signExp = words[4];
+    return value;
+}
+
+void float80_to_words(extFloat80_t value, word_t *words)
+{
+    split_into_words(value.signif, words, 4);
+    words[4] = value.signExp;
+}
+
+/* ---- Arithmetic --------------------------------------------------------- */
+
+static uint_fast8_t softfloat_rounding_mode_for(word_t math_control)
+{
+    unsigned rounding_mode = (math_control & MCR_ROUNDING_MODE_MASK) >> MCR_ROUNDING_MODE_SHIFT;
+    switch (rounding_mode) {
+    case MCR_ROUND_DOWN:        return softfloat_round_min;
+    case MCR_ROUND_UP:          return softfloat_round_max;
+    case MCR_ROUND_TOWARD_ZERO: return softfloat_round_minMag;
+    default:                    return softfloat_round_near_even;
+    }
+}
+
+void float_operation_begin(word_t math_control)
+{
+    /* These SoftFloat settings are thread-local (see the Makefile), so each CPU has its own. */
+    softfloat_roundingMode = softfloat_rounding_mode_for(math_control);
+    softfloat_detectTininess = softfloat_tininess_afterRounding;
+    extF80_roundingPrecision = 80;
+    softfloat_exceptionFlags = 0;
+}
+
+/* One IEEE exception: SoftFloat's flag, the MCR code and the MCR mask bit. */
+typedef struct {
+    uint_fast8_t softfloat_flag;
+    unsigned exception_code;
+    word_t mask_bit;
+} exception_mapping_t;
+
+/* In priority order: the first one raised is the one recorded. */
+static const exception_mapping_t exception_mappings[] = {
+    { softfloat_flag_invalid,   MCR_EXCEPTION_INVALID,        MCR_MASK_INVALID },
+    { softfloat_flag_infinite,  MCR_EXCEPTION_DIVIDE_BY_ZERO, MCR_MASK_DIVIDE_BY_ZERO },
+    { softfloat_flag_overflow,  MCR_EXCEPTION_OVERFLOW,       MCR_MASK_OVERFLOW },
+    { softfloat_flag_underflow, MCR_EXCEPTION_UNDERFLOW,      MCR_MASK_UNDERFLOW },
+    { softfloat_flag_inexact,   MCR_EXCEPTION_INEXACT,        MCR_MASK_INEXACT },
+};
+#define EXCEPTION_MAPPING_COUNT (sizeof exception_mappings / sizeof exception_mappings[0])
+
+word_t float_operation_end(word_t math_control, bool *trap_needed)
+{
+    *trap_needed = false;
+    bool recorded = false;
+
+    for (size_t index = 0; index < EXCEPTION_MAPPING_COUNT; index++) {
+        const exception_mapping_t *mapping = &exception_mappings[index];
+        if ((softfloat_exceptionFlags & mapping->softfloat_flag) == 0) {
+            continue;
+        }
+        if (!recorded) {
+            math_control &= (word_t)~MCR_LAST_EXCEPTION_MASK;
+            math_control |= (word_t)(mapping->exception_code << MCR_LAST_EXCEPTION_SHIFT);
+            recorded = true;
+        }
+        if ((math_control & mapping->mask_bit) == 0) {
+            *trap_needed = true;
+        }
+    }
+    return math_control;
+}
+
+void float_promote(word_tag_t from_tag, const word_t *from_words, word_tag_t to_tag, word_t *to_words)
+{
+    if (from_tag == to_tag) {
+        unsigned word_count = tag_value_size_in_words(to_tag);
+        for (unsigned index = 0; index < word_count; index++) {
+            to_words[index] = from_words[index];
+        }
+        return;
+    }
+
+    if (from_tag == TAG_FLOAT_32 && to_tag == TAG_FLOAT_64) {
+        float64_to_words(f32_to_f64(float32_from_words(from_words)), to_words);
+    } else if (from_tag == TAG_FLOAT_32 && to_tag == TAG_FLOAT_80) {
+        float80_to_words(f32_to_extF80(float32_from_words(from_words)), to_words);
+    } else if (from_tag == TAG_FLOAT_64 && to_tag == TAG_FLOAT_80) {
+        float80_to_words(f64_to_extF80(float64_from_words(from_words)), to_words);
+    }
+}
+
+void float_arithmetic(float_operation_t operation, word_tag_t tag,
+                      const word_t *first, const word_t *second, word_t *result)
+{
+    (void)operation; /* FLOAT_ADD is the only operation so far */
+
+    if (tag == TAG_FLOAT_32) {
+        float32_t sum = f32_add(float32_from_words(first), float32_from_words(second));
+        float32_to_words(sum, result);
+    } else if (tag == TAG_FLOAT_64) {
+        float64_t sum = f64_add(float64_from_words(first), float64_from_words(second));
+        float64_to_words(sum, result);
+    } else if (tag == TAG_FLOAT_80) {
+        extFloat80_t sum = extF80_add(float80_from_words(first), float80_from_words(second));
+        float80_to_words(sum, result);
+    }
+}
+
+void float_classify(word_tag_t tag, const word_t *words, bool *negative, bool *zero)
+{
+    bool sign = false;
+    bool is_nan = false;
+    bool is_zero = false;
+
+    if (tag == TAG_FLOAT_32) {
+        uint32_t bits = float32_from_words(words).v;
+        uint32_t exponent = (bits >> 23) & 0xFFu;
+        uint32_t fraction = bits & 0x7FFFFFu;
+        sign = (bits >> 31) != 0;
+        is_nan = exponent == 0xFFu && fraction != 0;
+        is_zero = exponent == 0 && fraction == 0;
+    } else if (tag == TAG_FLOAT_64) {
+        uint64_t bits = float64_from_words(words).v;
+        uint64_t exponent = (bits >> 52) & 0x7FFu;
+        uint64_t fraction = bits & UINT64_C(0xFFFFFFFFFFFFF);
+        sign = (bits >> 63) != 0;
+        is_nan = exponent == 0x7FFu && fraction != 0;
+        is_zero = exponent == 0 && fraction == 0;
+    } else if (tag == TAG_FLOAT_80) {
+        extFloat80_t value = float80_from_words(words);
+        unsigned exponent = value.signExp & 0x7FFFu;
+        uint64_t fraction = value.signif & UINT64_C(0x7FFFFFFFFFFFFFFF); /* without the explicit integer bit */
+        sign = (value.signExp & 0x8000u) != 0;
+        is_nan = exponent == 0x7FFFu && fraction != 0;
+        is_zero = exponent == 0 && value.signif == 0;
+    }
+
+    *negative = sign && !is_nan;
+    *zero = is_zero;
+}

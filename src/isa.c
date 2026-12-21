@@ -1,0 +1,717 @@
+/*
+ * isa.c - The instruction set.
+ *
+ * Every instruction starts with a one-syllable opcode. Operands that follow
+ * it are fetched with cpu_fetch_syllable(). An inline constant is a sequence
+ * of 16-bit words, least significant word first; each word is two
+ * syllables, high byte first. Constants start at the next syllable, with no
+ * alignment padding.
+ *
+ * Defined so far:
+ *   00     HALT    stop this CPU (supervisor only)          placeholder
+ *   01     NOP     do nothing                               placeholder
+ *   40     RET     return: SP = FP, then pop the activation record there
+ *   41     RETDL   RET, then remove imm8 + 1 more words (the arguments)
+ *   80     CPY     push a copy of the top stack item
+ *   81     DLT     delete the top stack item
+ *   82     SWP     swap the two top stack items
+ *   83     ADD     pop the top item and add it to the next one down
+ *   C0     LDCW    push an inline word constant             tag word
+ *   C1     LDCL    push an inline double word constant      tag double word
+ *   C2     LDCSF   push an inline IEEE binary32 constant    tag float32
+ *   C3     LDCDF   push an inline IEEE binary64 constant    tag float64
+ *   C4     LDCEF   push an inline 80-bit extended constant  tag float80 (x87 layout)
+ *   C5-C7          reserved
+ *   F0-FF  CALLF   far call through the call gate table (imm12)
+ * Every other opcode is an illegal instruction.
+ *
+ * Traps are precise: when an instruction traps, the code address goes back
+ * to its first syllable, so the instruction can be restarted (for example
+ * after the stack has been grown). Trap n enters its handler like CALLF
+ * 2048 + n; see isa_take_trap() below. Hardware interrupts still stop the
+ * machine with a message, because their entry is not defined yet.
+ */
+#include "isa.h"
+
+#include "activation.h"
+#include "floats.h"
+#include "machine.h"
+
+#define OPCODE_COUNT 256
+
+#define OPCODE_HALT  0x00
+#define OPCODE_NOP   0x01
+#define OPCODE_RET   0x40
+#define OPCODE_RETDL 0x41
+#define OPCODE_CPY   0x80
+#define OPCODE_DLT   0x81
+#define OPCODE_SWP   0x82
+#define OPCODE_ADD   0x83
+#define OPCODE_LDCW  0xC0
+#define OPCODE_LDCL  0xC1
+#define OPCODE_LDCSF 0xC2
+#define OPCODE_LDCDF 0xC3
+#define OPCODE_LDCEF 0xC4
+
+/* Longest inline constant: an 80-bit float, 5 words. */
+#define MAXIMUM_CONSTANT_WORDS MAXIMUM_STACK_VALUE_WORDS
+
+typedef cpu_step_result_t (*instruction_handler_t)(cpu_t *cpu, uint8_t opcode);
+
+static instruction_handler_t opcode_table[OPCODE_COUNT];
+
+static cpu_step_result_t raise_trap(cpu_t *cpu, trap_reason_t reason)
+{
+    trap_t trap;
+    trap.reason = reason;
+    trap.faulting_address = (cpu->instruction_address >> 1) & VIRTUAL_ADDRESS_MASK;
+    trap.instruction_address = cpu->instruction_address;
+    return isa_take_trap(cpu, trap);
+}
+
+/* Fetch one 16-bit word of an inline constant: two syllables, high byte first. */
+static bool fetch_constant_word(cpu_t *cpu, word_t *word, trap_t *trap)
+{
+    uint8_t high_byte;
+    uint8_t low_byte;
+    if (!cpu_fetch_syllable(cpu, &high_byte, trap)) {
+        return false;
+    }
+    if (!cpu_fetch_syllable(cpu, &low_byte, trap)) {
+        return false;
+    }
+    *word = (word_t)((high_byte << 8) | low_byte);
+    return true;
+}
+
+/* ---- Placeholder instructions ---------------------------------------------- */
+
+static cpu_step_result_t execute_illegal(cpu_t *cpu, uint8_t opcode)
+{
+    (void)opcode;
+    return raise_trap(cpu, TRAP_ILLEGAL_INSTRUCTION);
+}
+
+static cpu_step_result_t execute_halt(cpu_t *cpu, uint8_t opcode)
+{
+    (void)opcode;
+    if (!cpu_psw_flag(cpu, PSW_SUPERVISOR)) {
+        return raise_trap(cpu, TRAP_PRIVILEGED_INSTRUCTION);
+    }
+    return STEP_HALTED;
+}
+
+static cpu_step_result_t execute_nop(cpu_t *cpu, uint8_t opcode)
+{
+    (void)cpu;
+    (void)opcode;
+    return STEP_CONTINUE;
+}
+
+/* Raise a type error that blames the instruction itself. */
+static cpu_step_result_t raise_type_error(cpu_t *cpu)
+{
+    trap_t trap;
+    trap.reason = TRAP_TYPE_ERROR;
+    trap.faulting_address = cpu_stack_address(cpu, 0);
+    trap.instruction_address = cpu->instruction_address;
+    return isa_take_trap(cpu, trap);
+}
+
+/* ---- Return (40) -----------------------------------------------------------
+ *
+ * RET first discards anything above the current frame by setting SP to FP,
+ * which points at the activation record. It then pops that record and
+ * returns through it: PC, CB and FP are loaded from the record, and CSEL too
+ * if it is a far return (FR set). Flags are not changed.
+ *
+ * If the record's SR bit is set and the CPU is in supervisor mode, the
+ * return also leaves supervisor mode (undoing a CALLF that entered it).
+ *
+ * If anything other than an activation record is at FP, that is a type
+ * error, and SP, FP and the stack are left unchanged. RET does no privilege
+ * check of its own: returning into a supervisor-only page in user mode
+ * faults on the next instruction fetch, like any other user access to a
+ * supervisor page.
+ */
+/*
+ * Return through the activation record at FP, then remove `argument_words`
+ * more words from the stack (0 for RET).
+ */
+static cpu_step_result_t return_through_frame(cpu_t *cpu, unsigned argument_words)
+{
+    word_t words[MAXIMUM_STACK_VALUE_WORDS];
+    unsigned word_count;
+    word_tag_t type_tag;
+    trap_t trap;
+
+    /* The record is at SSEL:FP; read it there, and move SP only once nothing can trap. */
+    unsigned frame_offset = (word_t)(cpu->frame_pointer - cpu->stack_pointer);
+    if (!cpu_read_stack_value(cpu, frame_offset, words, &word_count, &type_tag, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    if (type_tag != TAG_ACTIVATION_RECORD) {
+        trap.reason = TRAP_TYPE_ERROR;
+        trap.faulting_address = cpu_stack_address(cpu, frame_offset);
+        trap.instruction_address = cpu->instruction_address;
+        return isa_take_trap(cpu, trap);
+    }
+
+    activation_record_t record = activation_record_from_words(words);
+
+    cpu->stack_pointer = (word_t)(cpu->frame_pointer + word_count + argument_words);
+    cpu->frame_pointer = record.return_frame_pointer;
+    if (record.far_return) {
+        cpu->code_selector = record.return_code_selector;
+    }
+    cpu->program_counter = record.return_program_counter;
+    cpu_set_psw_flag(cpu, PSW_CODE_BYTE, record.return_code_byte);
+    if (record.supervisor_return) {
+        cpu_set_psw_flag(cpu, PSW_SUPERVISOR, false);
+    }
+    return STEP_CONTINUE;
+}
+
+/* RET */
+static cpu_step_result_t execute_return(cpu_t *cpu, uint8_t opcode)
+{
+    (void)opcode;
+    return return_through_frame(cpu, 0);
+}
+
+/*
+ * RETDL imm8: return like RET, then remove imm8 + 1 words (1 to 256) that
+ * lay below the activation record, normally the caller's arguments. They
+ * are removed as raw words, whatever their tags, and are not read, so this
+ * step cannot trap.
+ */
+static cpu_step_result_t execute_return_and_delete(cpu_t *cpu, uint8_t opcode)
+{
+    (void)opcode;
+    trap_t trap;
+    uint8_t operand;
+    if (!cpu_fetch_syllable(cpu, &operand, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    return return_through_frame(cpu, (unsigned)operand + 1);
+}
+
+/* ---- Far call (F0-FF) -------------------------------------------------------
+ *
+ * CALLF imm12 is two syllables: an opcode F0-FF whose low 4 bits are the top
+ * of imm12, then the low 8 bits. imm12 selects an entry in the call gate
+ * table, which starts at the virtual page in CGTR. Each entry is two words:
+ *   word 0  PC of the procedure
+ *   word 1  bits 0-6 reserved, bit 7 Present, bits 8-15 CSEL of the procedure
+ * Entries 2048-4095 are privileged: calling through one enters supervisor
+ * mode. They should be kept in read-only pages (a software convention).
+ *
+ * The entry is read with the caller's own rights, so user code can update
+ * unprivileged entries, for example to link another code segment on the fly.
+ * A page fault occurs if the entry is not paged in; "call gate not present"
+ * if its Present bit is clear.
+ *
+ * CALLF pushes an activation record (return to the syllable after the CALLF,
+ * the caller's FP and CSEL, FR set, SR set only when this call switches from
+ * user to supervisor mode), sets FP to point at it, and jumps to the
+ * procedure at byte 0 of its CSEL:PC. The stack is not switched. Flags are
+ * not changed. On any trap nothing is changed.
+ */
+
+#define CALL_GATE_ENTRY_WORDS        2
+#define CALL_GATE_FIRST_PRIVILEGED   2048
+#define CALL_GATE_PRESENT            WORD_BIT(7)
+#define CALL_GATE_CODE_SELECTOR_MASK 0x00FFu
+
+/*
+ * Call through gate `gate_index`: the work shared by CALLF and trap entry.
+ * The activation record returns to the current CSEL:PC/CB. Returns false,
+ * with *trap filled in and nothing changed, if the gate cannot be used or
+ * the record cannot be pushed.
+ */
+static bool enter_call_gate(cpu_t *cpu, unsigned gate_index, trap_t *trap)
+{
+    /* Read the gate entry. */
+    virtual_address_t table_address = (virtual_address_t)cpu->call_gate_table_page << PAGE_NUMBER_SHIFT;
+    virtual_address_t entry_address = (table_address + gate_index * CALL_GATE_ENTRY_WORDS) & VIRTUAL_ADDRESS_MASK;
+    tagged_word_t procedure_counter;
+    tagged_word_t procedure_control;
+    if (!cpu_read_memory(cpu, entry_address, ACCESS_READ, &procedure_counter, trap)) {
+        return false;
+    }
+    if (!cpu_read_memory(cpu, (entry_address + 1) & VIRTUAL_ADDRESS_MASK, ACCESS_READ, &procedure_control, trap)) {
+        return false;
+    }
+    if ((procedure_control.value & CALL_GATE_PRESENT) == 0) {
+        trap->reason = TRAP_CALL_GATE_NOT_PRESENT;
+        trap->faulting_address = entry_address;
+        trap->instruction_address = cpu->instruction_address;
+        return false;
+    }
+
+    bool privileged_gate = gate_index >= CALL_GATE_FIRST_PRIVILEGED;
+    bool entering_supervisor = privileged_gate && !cpu_psw_flag(cpu, PSW_SUPERVISOR);
+
+    /* Push the activation record for the return. */
+    activation_record_t record;
+    record.return_program_counter = cpu->program_counter;
+    record.return_frame_pointer = cpu->frame_pointer;
+    record.supervisor_return = entering_supervisor;
+    record.far_return = true;
+    record.return_code_byte = cpu_psw_flag(cpu, PSW_CODE_BYTE);
+    record.return_code_selector = cpu->code_selector;
+
+    word_t record_words[ACTIVATION_RECORD_WORDS];
+    activation_record_to_words(&record, record_words);
+    if (!cpu_push_value(cpu, record_words, ACTIVATION_RECORD_WORDS, TAG_ACTIVATION_RECORD, trap)) {
+        return false;
+    }
+
+    /* Enter the procedure. Nothing below can trap. */
+    cpu->frame_pointer = cpu->stack_pointer;
+    cpu->code_selector = (uint8_t)(procedure_control.value & CALL_GATE_CODE_SELECTOR_MASK);
+    cpu->program_counter = procedure_counter.value;
+    cpu_set_psw_flag(cpu, PSW_CODE_BYTE, false);
+    if (privileged_gate) {
+        cpu_set_psw_flag(cpu, PSW_SUPERVISOR, true);
+    }
+    return true;
+}
+
+static cpu_step_result_t execute_call_far(cpu_t *cpu, uint8_t opcode)
+{
+    trap_t trap;
+
+    uint8_t low_byte;
+    if (!cpu_fetch_syllable(cpu, &low_byte, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    unsigned gate_index = ((opcode & 0x0Fu) << 8) | low_byte;
+
+    if (!enter_call_gate(cpu, gate_index, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    return STEP_CONTINUE;
+}
+
+/* ---- Stack operations (80-82) ---------------------------------------------
+ *
+ * These work on whole values: each item's tag gives its type and size.
+ * None of them changes the flags. A reserved or invalid tag on an item they
+ * read is a type error. So is an activation record: only call and return
+ * instructions may handle those.
+ */
+
+/* CPY: push a copy of the top item, with the same type. */
+static cpu_step_result_t execute_copy(cpu_t *cpu, uint8_t opcode)
+{
+    (void)opcode;
+    word_t value[MAXIMUM_STACK_VALUE_WORDS];
+    unsigned word_count;
+    word_tag_t type_tag;
+    trap_t trap;
+
+    if (!cpu_read_top_value(cpu, value, &word_count, &type_tag, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    if (type_tag == TAG_ACTIVATION_RECORD) {
+        return raise_type_error(cpu);
+    }
+    if (!cpu_push_value(cpu, value, word_count, type_tag, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    return STEP_CONTINUE;
+}
+
+/* DLT: remove the top item. */
+static cpu_step_result_t execute_delete(cpu_t *cpu, uint8_t opcode)
+{
+    (void)opcode;
+    word_tag_t type_tag;
+    unsigned word_count;
+    trap_t trap;
+
+    if (!cpu_stack_value_type(cpu, 0, &type_tag, &word_count, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    if (type_tag == TAG_ACTIVATION_RECORD) {
+        return raise_type_error(cpu);
+    }
+    if (!cpu_drop_value(cpu, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    return STEP_CONTINUE;
+}
+
+/* SWP: exchange the top two items. */
+static cpu_step_result_t execute_swap(cpu_t *cpu, uint8_t opcode)
+{
+    (void)opcode;
+    word_tag_t top_tag;
+    word_tag_t second_tag;
+    unsigned top_size;
+    unsigned second_size;
+    trap_t trap;
+
+    if (!cpu_stack_value_type(cpu, 0, &top_tag, &top_size, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    if (!cpu_stack_value_type(cpu, top_size, &second_tag, &second_size, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    if (top_tag == TAG_ACTIVATION_RECORD || second_tag == TAG_ACTIVATION_RECORD) {
+        return raise_type_error(cpu);
+    }
+    if (!cpu_swap_top_values(cpu, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    return STEP_CONTINUE;
+}
+
+/* ---- Two-operand arithmetic (83) ------------------------------------------
+ *
+ * The popped top item is the source and the next item down is the
+ * destination. The result replaces the destination and keeps its type; SP
+ * moves up past the source. If anything traps, including a type error, the
+ * stack is left unchanged.
+ *
+ * Integer operands (word, double word) work at the destination's width. A
+ * word source with a double word destination is sign-extended; a double
+ * word source with a word destination is narrowing, so a type error. Mixing
+ * integers and floats is a type error. Floats: see float_arithmetic_instruction().
+ */
+
+typedef struct {
+    word_t words[MAXIMUM_STACK_VALUE_WORDS];
+    unsigned word_count;
+    word_tag_t tag;
+} stack_value_t;
+
+static bool is_integer_type(word_tag_t tag)
+{
+    return tag == TAG_WORD || tag == TAG_DOUBLE_WORD;
+}
+
+static bool is_float_type(word_tag_t tag)
+{
+    return tag == TAG_FLOAT_32 || tag == TAG_FLOAT_64 || tag == TAG_FLOAT_80;
+}
+
+/* Read the source (top item) and the destination (the item below it). */
+static bool read_two_operands(cpu_t *cpu, stack_value_t *source, stack_value_t *destination, trap_t *trap)
+{
+    if (!cpu_read_stack_value(cpu, 0, source->words, &source->word_count, &source->tag, trap)) {
+        return false;
+    }
+    return cpu_read_stack_value(cpu, source->word_count, destination->words,
+                                &destination->word_count, &destination->tag, trap);
+}
+
+/*
+ * Write the result over the destination, then pop the source. The store
+ * comes first so that a fault leaves the stack unchanged.
+ */
+static bool replace_destination_and_pop(cpu_t *cpu, const stack_value_t *source,
+                                        const stack_value_t *result, trap_t *trap)
+{
+    virtual_address_t destination_address = cpu_stack_address(cpu, source->word_count);
+    if (!cpu_store_value(cpu, destination_address, WRAP_AT_16_BITS, result->words,
+                         result->word_count, result->tag, trap)) {
+        return false;
+    }
+    cpu->stack_pointer = (word_t)(cpu->stack_pointer + source->word_count);
+    return true;
+}
+
+static uint32_t integer_value_of(const stack_value_t *value)
+{
+    if (value->word_count == 1) {
+        return value->words[0];
+    }
+    return join_words(value->words[0], value->words[1]);
+}
+
+/* The integer value of `value` widened to `bit_count` bits by sign extension. */
+static uint32_t sign_extend_to(const stack_value_t *value, unsigned bit_count)
+{
+    uint32_t number = integer_value_of(value);
+    if (value->word_count == 1 && bit_count == 32 && (number & 0x8000u) != 0) {
+        number |= 0xFFFF0000u;
+    }
+    return number;
+}
+
+static void set_arithmetic_flags(cpu_t *cpu, bool negative, bool zero, bool overflow, bool carry)
+{
+    word_t psw = cpu_get_psw(cpu);
+    psw &= (word_t)~(PSW_NEGATIVE | PSW_ZERO | PSW_OVERFLOW | PSW_CARRY);
+    if (negative) {
+        psw |= PSW_NEGATIVE;
+    }
+    if (zero) {
+        psw |= PSW_ZERO;
+    }
+    if (overflow) {
+        psw |= PSW_OVERFLOW;
+    }
+    if (carry) {
+        psw |= PSW_CARRY;
+    }
+    cpu_set_psw(cpu, psw);
+}
+
+static cpu_step_result_t add_integers(cpu_t *cpu, const stack_value_t *source,
+                                      const stack_value_t *destination)
+{
+    if (source->word_count > destination->word_count) {
+        return raise_type_error(cpu); /* narrowing */
+    }
+
+    unsigned bit_count = destination->word_count * 16;
+    uint64_t width_mask = (1ull << bit_count) - 1;
+    uint64_t sign_bit = 1ull << (bit_count - 1);
+
+    uint64_t destination_number = integer_value_of(destination);
+    uint64_t source_number = sign_extend_to(source, bit_count);
+    uint64_t full_sum = destination_number + source_number;
+    uint64_t result_number = full_sum & width_mask;
+
+    bool carry = (full_sum >> bit_count) != 0;
+    bool negative = (result_number & sign_bit) != 0;
+    bool zero = result_number == 0;
+    /* Signed overflow: both operands have the same sign and the result's sign differs. */
+    bool operands_same_sign = (destination_number & sign_bit) == (source_number & sign_bit);
+    bool overflow = operands_same_sign && ((result_number & sign_bit) != (destination_number & sign_bit));
+
+    stack_value_t result;
+    result.tag = destination->tag;
+    result.word_count = destination->word_count;
+    result.words[0] = low_word_of((uint32_t)result_number);
+    result.words[1] = high_word_of((uint32_t)result_number);
+
+    trap_t trap;
+    if (!replace_destination_and_pop(cpu, source, &result, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    set_arithmetic_flags(cpu, negative, zero, overflow, carry);
+    return STEP_CONTINUE;
+}
+
+/*
+ * Float arithmetic. A smaller float source is promoted to the destination's
+ * type; a larger one would be narrowing, so a type error. The result is
+ * rounded as MCR says. Any exception raised is recorded in MCR; if one is
+ * unmasked, the floating-point exception trap is taken before anything is
+ * written, so the stack is unchanged. Otherwise N and Z come from the result
+ * and V and C are cleared.
+ */
+static cpu_step_result_t float_arithmetic_instruction(cpu_t *cpu, float_operation_t operation,
+                                                      const stack_value_t *source,
+                                                      const stack_value_t *destination)
+{
+    if (source->word_count > destination->word_count) {
+        return raise_type_error(cpu); /* narrowing */
+    }
+
+    stack_value_t result;
+    result.tag = destination->tag;
+    result.word_count = destination->word_count;
+
+    float_operation_begin(cpu->math_control);
+    word_t promoted_source[MAXIMUM_STACK_VALUE_WORDS];
+    float_promote(source->tag, source->words, destination->tag, promoted_source);
+    float_arithmetic(operation, destination->tag, destination->words, promoted_source, result.words);
+    bool trap_needed;
+    cpu->math_control = float_operation_end(cpu->math_control, &trap_needed);
+
+    trap_t trap;
+    if (trap_needed) {
+        trap.reason = TRAP_FLOATING_POINT;
+        trap.faulting_address = cpu_stack_address(cpu, source->word_count);
+        trap.instruction_address = cpu->instruction_address;
+        return isa_take_trap(cpu, trap);
+    }
+
+    if (!replace_destination_and_pop(cpu, source, &result, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+
+    bool negative;
+    bool zero;
+    float_classify(result.tag, result.words, &negative, &zero);
+    set_arithmetic_flags(cpu, negative, zero, false, false);
+    return STEP_CONTINUE;
+}
+
+/* ADD: pop the source and add it to the destination. */
+static cpu_step_result_t execute_add(cpu_t *cpu, uint8_t opcode)
+{
+    (void)opcode;
+    stack_value_t source;
+    stack_value_t destination;
+    trap_t trap;
+
+    if (!read_two_operands(cpu, &source, &destination, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+
+    if (is_integer_type(source.tag) && is_integer_type(destination.tag)) {
+        return add_integers(cpu, &source, &destination);
+    }
+    if (is_float_type(source.tag) && is_float_type(destination.tag)) {
+        return float_arithmetic_instruction(cpu, FLOAT_ADD, &source, &destination);
+    }
+    return raise_type_error(cpu);
+}
+
+/* ---- Load Constant (C0-C4) ----------------------------------------------- */
+
+/* The type each Load Constant opcode pushes; its size comes from the tag. */
+static word_tag_t load_constant_type(uint8_t opcode)
+{
+    switch (opcode) {
+    case OPCODE_LDCW:  return TAG_WORD;
+    case OPCODE_LDCL:  return TAG_DOUBLE_WORD;
+    case OPCODE_LDCSF: return TAG_FLOAT_32;
+    case OPCODE_LDCDF: return TAG_FLOAT_64;
+    case OPCODE_LDCEF: return TAG_FLOAT_80;
+    }
+    return TAG_INVALID;
+}
+
+/*
+ * Push the inline constant that follows the opcode. The bits are pushed
+ * exactly as written (a signalling NaN stays one). Flags are not changed.
+ */
+static cpu_step_result_t execute_load_constant(cpu_t *cpu, uint8_t opcode)
+{
+    word_tag_t type_tag = load_constant_type(opcode);
+    unsigned word_count = tag_value_size_in_words(type_tag);
+    word_t constant[MAXIMUM_CONSTANT_WORDS];
+    trap_t trap;
+
+    for (unsigned word_index = 0; word_index < word_count; word_index++) {
+        if (!fetch_constant_word(cpu, &constant[word_index], &trap)) {
+            return isa_take_trap(cpu, trap);
+        }
+    }
+
+    if (!cpu_push_value(cpu, constant, word_count, type_tag, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    return STEP_CONTINUE;
+}
+
+/* ---- Dispatch ------------------------------------------------------------------ */
+
+void isa_initialize(void)
+{
+    for (int opcode = 0; opcode < OPCODE_COUNT; opcode++) {
+        opcode_table[opcode] = execute_illegal;
+    }
+    opcode_table[OPCODE_HALT] = execute_halt;
+    opcode_table[OPCODE_NOP] = execute_nop;
+    opcode_table[OPCODE_RET] = execute_return;
+    opcode_table[OPCODE_RETDL] = execute_return_and_delete;
+
+    opcode_table[OPCODE_CPY] = execute_copy;
+    opcode_table[OPCODE_DLT] = execute_delete;
+    opcode_table[OPCODE_SWP] = execute_swap;
+    opcode_table[OPCODE_ADD] = execute_add;
+
+    opcode_table[OPCODE_LDCW] = execute_load_constant;
+    opcode_table[OPCODE_LDCL] = execute_load_constant;
+    opcode_table[OPCODE_LDCSF] = execute_load_constant;
+    opcode_table[OPCODE_LDCDF] = execute_load_constant;
+    opcode_table[OPCODE_LDCEF] = execute_load_constant;
+
+    /* CALLF takes all of F0-FF: the low 4 bits are part of its operand. */
+    for (int opcode = 0xF0; opcode <= 0xFF; opcode++) {
+        opcode_table[opcode] = execute_call_far;
+    }
+}
+
+cpu_step_result_t isa_execute(cpu_t *cpu, uint8_t opcode)
+{
+    instruction_handler_t handler = opcode_table[opcode];
+    return handler(cpu, opcode);
+}
+
+/*
+ * Trap entry
+ * ----------
+ * Trap number n is taken like CALLF 2048 + n, a privileged gate, so the
+ * handler runs in supervisor mode (with SR set in the activation record if
+ * the trap came from user mode). Software raises a trap the same way, with
+ * CALLF 2048 + n.
+ *
+ * Traps are precise: the code address first goes back to the first syllable
+ * of the trapping instruction, and that is where the activation record
+ * returns to, so RET re-runs the instruction (after a page fault has been
+ * fixed, for example).
+ *
+ * Before the activation record, the faulting address is pushed as a double
+ * word, so the handler finds it at FP + 3 and returns with RETDL 1 to remove
+ * it. EIE and the interrupt priority are not changed.
+ *
+ * If entering the handler fails (its gate is not present or not mapped, or
+ * the stack overflows), that is a double fault: for now it stops the machine
+ * with a message, and the CPU is left as it was at the original trap.
+ */
+static unsigned trap_number(trap_reason_t reason)
+{
+    switch (reason) {
+    case TRAP_BUS_ERROR:              return 0;
+    case TRAP_DIRECTORY_NOT_PRESENT:  return 1;
+    case TRAP_PAGE_NOT_PRESENT:       return 2;
+    case TRAP_SUPERVISOR_ONLY:        return 3;
+    case TRAP_READ_ONLY:              return 4;
+    case TRAP_NO_EXECUTE:             return 5;
+    case TRAP_ILLEGAL_INSTRUCTION:    return 6;
+    case TRAP_PRIVILEGED_INSTRUCTION: return 7;
+    case TRAP_TYPE_ERROR:             return 8;
+    case TRAP_CALL_GATE_NOT_PRESENT:  return 9;
+    case TRAP_FLOATING_POINT:         return 10;
+    case TRAP_NONE:                   break;
+    }
+    return 0;
+}
+
+cpu_step_result_t isa_take_trap(cpu_t *cpu, trap_t trap)
+{
+    /* Precise traps: back up to the start of the instruction. */
+    cpu_set_code_address(cpu, trap.instruction_address);
+    word_t stack_pointer_at_trap = cpu->stack_pointer;
+
+    word_t faulting_address[2];
+    faulting_address[0] = low_word_of(trap.faulting_address);
+    faulting_address[1] = high_word_of(trap.faulting_address);
+
+    trap_t entry_trap;
+    bool entered = cpu_push_value(cpu, faulting_address, 2, TAG_DOUBLE_WORD, &entry_trap);
+    if (entered) {
+        entered = enter_call_gate(cpu, CALL_GATE_FIRST_PRIVILEGED + trap_number(trap.reason), &entry_trap);
+    }
+    if (entered) {
+        return STEP_CONTINUE;
+    }
+
+    /* Double fault: undo the partial entry and stop. */
+    cpu->stack_pointer = stack_pointer_at_trap;
+    char instruction_text[16];
+    format_code_address(trap.instruction_address, instruction_text, sizeof instruction_text);
+    machine_request_stop("cpu%d: double fault: %s at %06X while entering the handler for trap %u "
+                         "(%s at address %06X, instruction at %s)",
+                         cpu->cpu_id, trap_reason_name(entry_trap.reason), entry_trap.faulting_address,
+                         trap_number(trap.reason), trap_reason_name(trap.reason),
+                         trap.faulting_address, instruction_text);
+    return STEP_STOP;
+}
+
+cpu_step_result_t isa_take_interrupt(cpu_t *cpu, int level, word_t vector)
+{
+    cpu_set_priority(cpu, level);
+    machine_request_stop("cpu%d: interrupt at level %d, vector %04X; interrupt entry is not defined yet",
+                         cpu->cpu_id, level, vector);
+    return STEP_STOP;
+}

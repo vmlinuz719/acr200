@@ -1,0 +1,13 @@
+-xc
+-std=c11
+-Wall
+-Wextra
+-pedantic
+-D_POSIX_C_SOURCE=200809L
+-D_DEFAULT_SOURCE
+-pthread
+-Isrc
+-Ithird_party/berkeley-softfloat-3/source/include
+-DSOFTFLOAT_FAST_INT64
+-DLITTLEENDIAN
+-DTHREAD_LOCAL=_Thread_local

@@ -1,0 +1,454 @@
+# ultramini architecture
+
+This document describes the ultramini architecture as defined so far, and
+as implemented by the emulator in this repository. Items marked
+**not yet defined** are open design questions; items marked **placeholder**
+exist only so the emulator can be tested and are not part of the design.
+
+## Contents
+
+1. [Conventions](#1-conventions)
+2. [Memory](#2-memory)
+3. [Registers](#3-registers)
+4. [Data types and tags](#4-data-types-and-tags)
+5. [The stack](#5-the-stack)
+6. [Procedure calls](#6-procedure-calls)
+7. [Traps](#7-traps)
+8. [Floating point](#8-floating-point)
+9. [Interrupts and multiprocessing](#9-interrupts-and-multiprocessing)
+10. [Instruction set](#10-instruction-set)
+11. [Not yet defined](#11-not-yet-defined)
+
+---
+
+## 1. Conventions
+
+- **Word**: 16 bits. Memory is word-addressed.
+- **Bit numbering**: bits are numbered from the most significant end. Bit 0
+  of a word is the MSB (`8000`) and bit 15 is the LSB (`0001`).
+- **Multi-word values** are little-endian with respect to words: the least
+  significant word is at the lowest address.
+- **Code syllables** are big-endian within a word: the first syllable is
+  bits 0-7 (the high byte), the second is bits 8-15 (the low byte).
+- Numbers in this document are hexadecimal unless stated otherwise.
+
+## 2. Memory
+
+### Physical memory
+
+- 20-bit physical addresses: 1M words.
+- The top 4K words, `FF000`-`FFFFF`, are the **I/O page**: device
+  registers (memory-mapped I/O). RAM can fill everything below it.
+- Every word carries a 4-bit **tag** in addition to its 16-bit value (see
+  [section 4](#4-data-types-and-tags)).
+- Devices access RAM directly by DMA. DMA never reaches the I/O page, and
+  words written by DMA are tagged 0 (word).
+
+### Virtual memory
+
+Virtual addresses are 24 bits. Paging is enabled by the VME bit of the PSW;
+with VME clear, virtual addresses are physical and must fit in 20 bits.
+
+| Bits (from the MSB) | Meaning |
+|---|---|
+| 0-7 | Index into the page directory |
+| 8-15 | Index into the page table |
+| 16-23 | Word within the 256-word page |
+
+Translation has two levels. The **PDP** register holds the physical page
+number of the page directory, which is one page of 256 entries. Each
+present directory entry points to a page table, also one page of 256
+entries.
+
+**Page table entry** (directory entries use only Present and the page
+number):
+
+| Bit | Name | Meaning |
+|---|---|---|
+| 0 | P | Present |
+| 1 | S | Supervisor-only: user-mode access faults |
+| 2 | R | Read-only: writes fault, in supervisor mode too |
+| 3 | X | No-execute: instruction fetches fault |
+| 4-15 | | Physical page number (12 bits) |
+
+Each CPU caches translations in a TLB. The TLB is not kept coherent with
+memory: software must flush it after changing page tables (the flush
+instruction is **not yet defined**).
+
+## 3. Registers
+
+| Register | Width | Description |
+|---|---|---|
+| PC | 16 | Program counter: word offset of the next instruction syllable |
+| CSEL | 8 | Code selector: CSEL:PC is the 24-bit virtual word address |
+| SP | 16 | Stack pointer: address of the top item |
+| FP | 16 | Frame pointer: address of the current activation record |
+| SSEL | 8 | Stack selector: SSEL:SP and SSEL:FP are virtual addresses |
+| IX | 16 | Index register |
+| ISEL | 8 | Index selector: ISEL:IX is one 24-bit register for index arithmetic |
+| PSW | 16 | Program status word |
+| MCR | 16 | Math control register (floating point; unprivileged) |
+| PDP | 12 | Page directory pointer: physical page number of the page directory (privileged) |
+| CGTR | 16 | Call gate table register: virtual page number of the call gate table (privileged) |
+
+**Address arithmetic**
+
+- SP and FP wrap around at 16 bits without changing SSEL.
+- CSEL:PC acts as one 24-bit address: stepping past PC `FFFF` carries into
+  CSEL, and so do relative branch targets. `FF:FFFF` wraps to `00:0000`.
+- ISEL:IX acts as one 24-bit register for index arithmetic. IX and ISEL can
+  also be pushed and popped separately as words, or together as a double
+  word (the instructions are **not yet defined**).
+
+**Code addresses**: CSEL:PC names a word and the PSW's CB bit picks the
+syllable. Relative branches can target any syllable; absolute jumps and
+procedure calls must be word-aligned. The emulator's console writes code
+addresses as `CSEL:PC.CB`, for example `01:0300.1`.
+
+### PSW
+
+| Bits | Name | Meaning |
+|---|---|---|
+| 0-7 | | Interrupt priority (values above 15 act as 15) |
+| 8 | SVE | Supervisor mode |
+| 9 | EIE | External interrupt enable |
+| 10 | VME | Virtual memory enable |
+| 11 | CB | Code byte select |
+| 12 | N | Result negative |
+| 13 | Z | Result zero |
+| 14 | V | Signed overflow |
+| 15 | C | Carry out |
+
+### MCR
+
+| Bits | Name | Meaning |
+|---|---|---|
+| 0-5 | | Reserved |
+| 6 | IV | Invalid operation mask |
+| 7 | DZ | Divide-by-zero mask |
+| 8 | OV | Overflow mask |
+| 9 | UN | Underflow mask |
+| 10 | IN | Inexact mask |
+| 11-12 | | Rounding mode: 0 nearest-even, 1 toward −∞, 2 toward +∞, 3 toward zero |
+| 13-15 | | Last exception detected: 0 none, 1 IV, 2 DZ, 3 OV, 4 UN, 5 IN |
+
+A mask bit set to 1 masks its exception (no trap). See
+[section 8](#8-floating-point).
+
+### Reset state
+
+- PSW = `0080`: supervisor mode, external interrupts disabled, virtual
+  memory off, priority 0.
+- MCR = `03E0`: all floating-point exceptions masked, round to nearest.
+- Every other register is 0, so execution starts at `00:0000` syllable 0.
+- CPU 0 runs; the other CPUs stay halted (starting them is **not yet
+  defined**).
+
+## 4. Data types and tags
+
+Every word has a 4-bit tag. A value's type is the tag of its first word;
+the following words of a multi-word value are tagged 15 (invalid).
+
+| Tag | Type | Words | Format |
+|---|---|---|---|
+| 0 | Word or near pointer | 1 | 16-bit integer |
+| 1 | Double word or far pointer | 2 | 32-bit integer; as a far pointer, a 24-bit address with the top 8 bits ignored |
+| 2 | float32 | 2 | IEEE 754 binary32 |
+| 3 | float64 | 4 | IEEE 754 binary64 |
+| 4 | float80 | 5 | 80-bit extended, x87 layout: words 0-3 the 64-bit significand (explicit integer bit), word 4 sign and exponent |
+| 5 | Character string slice | | 8-bit characters; format **not yet defined** |
+| 6 | Packed BCD slice | | 4-bit digits; format **not yet defined** |
+| 7 | Activation record | 3 | See [section 6](#activation-records) |
+| 8-14 | Reserved | | |
+| 15 | Invalid | | Also marks the later words of a multi-word value |
+
+**When tags matter**
+
+- Tags only matter when values are pushed to or popped from the stack.
+  Memory, the MMU, devices and DMA never check them.
+- A store overwrites the tags of the words it writes with the stored
+  value's type (type tag on the first word, 15 on the rest).
+- Words written from outside the CPU (DMA, the console's `deposit` and
+  `load`) are tagged 0.
+
+**Type rules for arithmetic**
+
+- An instruction given incompatible types raises a **type error** trap.
+- The only implicit conversions are:
+  - In two-operand integer arithmetic, a source shorter than the
+    destination is sign-extended (an unsigned conversion instruction, **not
+    yet defined**, zero-extends). A word added to a far pointer is
+    therefore treated as signed.
+  - A float source is promoted to the destination's float type.
+- Narrowing (a source longer than the destination) is a type error.
+- Mixing integers and floats is a type error; converting between them
+  needs an explicit conversion instruction (**not yet defined**).
+
+## 5. The stack
+
+- The stack lives at SSEL:SP and grows downward (toward lower addresses).
+- SP points at the top item: a push decrements SP, then writes.
+- A multi-word value is pushed so its tagged first word is on top, at SP.
+  A pop reads the top word's tag first to learn the value's type and size.
+- **Stack overflow** is detected only by a page fault (for example from an
+  unmapped guard page); there is no limit register.
+- **All or nothing**: a store or push of a multi-word value checks that
+  every word can be written before writing any. A faulting push writes
+  nothing and leaves SP unchanged.
+- Multi-word stores are **not atomic between CPUs**: another CPU may see
+  some new words and some old ones. Shared data needs a lock built on
+  compare-and-swap.
+- Popping a value whose top word has a reserved (8-14) or invalid (15) tag
+  is a type error, and so, for now, is popping a slice (their sizes are
+  not defined yet).
+- Only call and return instructions may handle **activation records**:
+  CPY, DLT, SWP and ADD give a type error on one.
+
+## 6. Procedure calls
+
+### Activation records
+
+An activation record (tag 7) is three words, tagged word on top:
+
+| Word | Contents |
+|---|---|
+| 0 | Return PC |
+| 1 | Return FP: the base of the stack, or the previous activation record |
+| 2 | Return control (below) |
+
+Return control word:
+
+| Bits | Name | Meaning |
+|---|---|---|
+| 0-4 | | Reserved |
+| 5 | SR | Supervisor return: returning leaves supervisor mode |
+| 6 | FR | Far return: returning loads the return CSEL |
+| 7 | CB | Code byte to return to |
+| 8-15 | | Return CSEL (ignored unless FR is set) |
+
+FP always points at the current activation record, so a procedure's
+arguments are just below it (at FP + 3 and up) and its locals above it.
+
+### Call gate table
+
+Far calls go through the **call gate table**, whose virtual page number is
+in CGTR. It is a sparse table of up to 4096 two-word entries, 128 per page;
+entry *n* is at CGTR's page address + 2*n*.
+
+| Word | Contents |
+|---|---|
+| 0 | PC of the procedure |
+| 1 | Bits 0-6 reserved, bit 7 Present, bits 8-15 CSEL of the procedure |
+
+- Entries **0-2047** are ordinary far calls.
+- Entries **2048-4095** are privileged: calling through one enters
+  supervisor mode. They should be kept in read-only pages (a software
+  convention, not checked by hardware).
+- Entries are read with the caller's own access rights, so user code can
+  update unprivileged entries (for example to link another code segment on
+  the fly). The table pages a user program calls through must therefore be
+  readable in user mode.
+- Supervisor code is protected by the Supervisor-only bit of the page table
+  entries of its pages.
+
+### CALLF imm12
+
+1. Read gate entry imm12. A page fault occurs if the entry is not paged
+   in; the **call gate not present** trap if its Present bit is clear.
+2. Push an activation record: return to the syllable after the CALLF, the
+   caller's FP and CSEL, FR set, and SR set only if this call switches
+   from user to supervisor mode.
+3. Set FP to point at the new record.
+4. Jump to the gate's CSEL:PC at syllable 0. For a privileged entry, set
+   SVE.
+
+The stack is not switched. Flags are not changed. If anything traps,
+nothing is changed.
+
+### RET and RETDL imm8
+
+1. Set SP to FP, discarding anything above the current frame.
+2. Pop the activation record at FP (anything else there is a type error).
+3. Load PC, CB and FP from the record; load CSEL too if FR is set; leave
+   supervisor mode if SR is set.
+4. RETDL only: remove imm8 + 1 more words (1 to 256), normally the caller's
+   arguments. They are removed as raw words, without being read or
+   tag-checked.
+
+RET does no privilege check of its own: returning into a supervisor-only
+page in user mode faults on the next instruction fetch. Flags are not
+changed. On any trap, SP, FP and the stack are unchanged.
+
+## 7. Traps
+
+### Behaviour
+
+- Traps are **precise**: when an instruction traps, the code address goes
+  back to its first syllable, and the instruction has changed nothing
+  (registers, flags, stack and memory are as before it started). The one
+  exception is the MCR's last-exception field, which records why a
+  floating-point operation trapped.
+- Trap *n* is taken like **CALLF 2048 + n**: the handler runs in supervisor
+  mode, with SR set in the activation record if the trap came from user
+  mode.
+- Software raises trap *n* with an ordinary CALLF 2048 + *n*.
+- EIE and the interrupt priority are not changed.
+
+### Trap entry
+
+1. Go back to the first syllable of the trapping instruction.
+2. Push the **faulting address** as a double word.
+3. Enter gate 2048 + *n* as CALLF does. The activation record returns to
+   the trapping instruction.
+
+The handler finds the faulting address just below its activation record, at
+FP + 3. To retry the instruction (after mapping a missing page, for
+example) it returns with **RETDL 1**, which removes the two words. Future
+handlers may instead kill the task, or push a deferred trap handler (**not
+yet defined**).
+
+Stack on entry to a handler (lower addresses at the top):
+
+```
+FP ->  FP+0  return PC                 (tag 7: activation record)
+       FP+1  return FP
+       FP+2  return control (SR, FR, CB, CSEL)
+       FP+3  faulting address, low     (tag 1: double word)
+       FP+4  faulting address, high
+       ...   the interrupted program's stack
+```
+
+### Trap numbers
+
+| n | Gate | Trap | Faulting address |
+|---|---|---|---|
+| 0 | 2048 | Bus error (nonexistent memory or device register) | The address accessed |
+| 1 | 2049 | Page directory entry not present | The address accessed |
+| 2 | 2050 | Page not present | The address accessed |
+| 3 | 2051 | Supervisor-only page accessed in user mode | The address accessed |
+| 4 | 2052 | Write to read-only page | The address accessed |
+| 5 | 2053 | Instruction fetch from no-execute page | The address accessed |
+| 6 | 2054 | Illegal instruction | The instruction's word |
+| 7 | 2055 | Privileged instruction in user mode | The instruction's word |
+| 8 | 2056 | Type error | The stack item at fault |
+| 9 | 2057 | Call gate not present | The gate entry |
+| 10 | 2058 | Floating-point exception (unmasked) | The destination operand |
+
+### Double faults
+
+If entering a handler fails (its gate is not present or not mapped, or the
+stack overflows while pushing the trap frame), that is a double fault. The
+emulator currently stops the machine with a message and leaves the CPU as
+it was at the original trap. A proper double-fault mechanism is **not yet
+defined**.
+
+## 8. Floating point
+
+- Formats: IEEE 754 binary32, binary64 and 80-bit extended (x87 layout).
+  The emulator computes with Berkeley SoftFloat.
+- Results are rounded as the MCR rounding mode says. float80 always rounds
+  to the full 64-bit significand (there is no precision control).
+- NaNs propagate x86-style; a signalling NaN operand is quieted and raises
+  the invalid exception.
+- Denormals are fully supported (no flush to zero). Underflow tininess is
+  detected after rounding.
+- **Exceptions**: when an operation raises exceptions, the first of IV, DZ,
+  OV, UN, IN (in that order) is recorded in the MCR's last-exception field,
+  masked or not; the field is left alone when nothing is raised, so
+  software clears it.
+  - If every raised exception is masked, the IEEE default result is
+    delivered.
+  - If any raised exception is unmasked, trap 10 (floating-point
+    exception) is taken before anything is written.
+- Flags after a float operation: N set if the result is negative (never for
+  a NaN), Z set if it is ±0, V and C cleared.
+
+## 9. Interrupts and multiprocessing
+
+- 16 hardware interrupt priority levels, 0 (lowest) to 15 (highest).
+  Devices request at levels 1-15.
+- A CPU takes a request only while EIE is set, and only if the request's
+  level is above the CPU's priority (PSW bits 0-7).
+- Among the running CPUs that could take a request, it goes to the one with
+  the lowest priority; if several share that priority, to the one with the
+  lowest CPU number.
+- **Interrupt entry is not yet defined**: the emulator currently stops the
+  machine when an interrupt is taken.
+- The atomic primitive for multiprocessor synchronisation is
+  **compare-and-swap** on a word and its tag; its instruction is **not yet
+  defined**.
+
+## 10. Instruction set
+
+Every instruction starts with a one-syllable opcode, and may start at
+either syllable of a word. Inline operands follow the opcode directly, with
+no alignment padding. An inline constant is a sequence of 16-bit words,
+least significant word first, each word high byte first: for example
+LDCL `12345678` is `C1 56 78 12 34`.
+
+Flags are unchanged unless stated. Any undefined opcode raises the illegal
+instruction trap.
+
+| Opcode | Mnemonic | Operand | Operation |
+|---|---|---|---|
+| `00` | HALT | | **Placeholder**: stop this CPU. Privileged |
+| `01` | NOP | | **Placeholder**: do nothing |
+| `40` | RET | | Return through the activation record at FP ([section 6](#ret-and-retdl-imm8)) |
+| `41` | RETDL | imm8 | RET, then remove imm8 + 1 more words |
+| `80` | CPY | | Push a copy of the top item |
+| `81` | DLT | | Delete the top item |
+| `82` | SWP | | Swap the top two items (they may differ in size; SP is unchanged) |
+| `83` | ADD | | Pop the source and add it to the next item down |
+| `C0` | LDCW | imm16 | Push a word constant |
+| `C1` | LDCL | imm32 | Push a double word constant |
+| `C2` | LDCSF | immF32 | Push a float32 constant |
+| `C3` | LDCDF | immF64 | Push a float64 constant |
+| `C4` | LDCEF | immF80 | Push a float80 constant (x87 layout) |
+| `C5`-`C7` | | | Reserved |
+| `F0`-`FF` | CALLF | imm12 | Far call through call gate imm12 (the opcode's low 4 bits are imm12's top 4 bits) |
+
+### Stack operations (CPY, DLT, SWP)
+
+These work on whole values: each item's tag gives its size. A reserved or
+invalid tag, or an activation record, is a type error. DLT reads only the
+top item's first word.
+
+### Load Constant (LDCW to LDCEF)
+
+Push the inline constant with its type's tag. The bits are pushed exactly
+as written: a float constant is not normalised, and a signalling NaN stays
+signalling.
+
+### ADD
+
+The popped top item is the **source**, the next item down the
+**destination**. The result replaces the destination, keeps the
+destination's type, and SP moves up past the source. On any trap, including
+a type error, the stack is unchanged.
+
+- **Integers** (word, double word), at the destination's width (16 or 32
+  bits). A word source is sign-extended into a double word destination; a
+  double word source into a word destination is a type error.
+  - N: the result's top bit. Z: the result is zero.
+  - V: signed overflow. C: carry out of the top bit (after sign
+    extension).
+- **Floats**: see [section 8](#8-floating-point).
+- An integer and a float together, or any other type, is a type error.
+
+## 11. Not yet defined
+
+- Instructions for:
+  - loads and stores, and their addressing modes (and which selector a
+    near pointer uses for data)
+  - branches and jumps (branch targets carry into CSEL; the offset
+    encoding is open)
+  - near calls
+  - register access (PSW, MCR, PDP, CGTR, IX/ISEL, SP/FP/SSEL)
+  - TLB flushing
+  - compare-and-swap
+  - other arithmetic, logic and conversions
+- Formats of the character and BCD slices.
+- Hardware interrupt entry.
+- Starting secondary CPUs; inter-processor interrupts.
+- Hardware multitasking.
+- Double-fault handling and deferred trap handlers.

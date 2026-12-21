@@ -1,0 +1,74 @@
+# ultramini
+
+An emulator for a 16-bit, tagged-memory, stack-oriented minicomputer. The
+architecture defined so far is described in
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); the instruction set is in
+`src/isa.c`.
+
+## Building and running
+
+    git clone --recursive git@github.com:vmlinuz719/acr200.git
+    cd acr200
+    make
+    ./ultramini [configuration-file]
+
+Berkeley SoftFloat is a git submodule; in a clone made without
+`--recursive`, fetch it with `git submodule update --init`.
+
+Requires a C11 compiler and POSIX threads (developed on Linux with gcc).
+`make` also builds Berkeley SoftFloat (`third_party/berkeley-softfloat-3`,
+BSD 3-clause) for IEEE floating point; `make distclean` cleans both. For a
+host other than x86-64 Linux, set `SOFTFLOAT_PLATFORM` to one of the
+directories in `third_party/berkeley-softfloat-3/build` (and drop
+`-DLITTLEENDIAN` from the Makefile on a big-endian host).
+
+The configuration file is executed like `do <file>`, then commands are read
+from the prompt. Type `help` for the command list. While the machine runs,
+keystrokes go to the console TTY; **Ctrl-E** returns to the prompt.
+
+## Source layout
+
+| File | Contents |
+|------|----------|
+| `src/ultramini.h` | Basic types, architectural constants, tags, `WORD_BIT()` |
+| `src/floats.c` | IEEE float values in memory (x87 layout for float80) to and from SoftFloat types |
+| `src/activation.c` | Activation record layout (pack and unpack) |
+| `src/memory.c` | Physical memory (word + tag in one atomic cell), I/O page dispatch, DMA, compare-and-swap |
+| `src/mmu.c` | Two-level page translation and per-CPU TLB |
+| `src/cpu.c` | CPU state, instruction cycle, CPU threads, memory access through the MMU |
+| `src/isa.c` | **Placeholder** instruction set, trap and interrupt entry |
+| `src/interrupt.c` | Interrupt controller and routing between CPUs |
+| `src/device.c` | Common device interface, registry, I/O page map, device threads |
+| `src/machine.c` | The machine as a whole: run/stop control, breakpoints |
+| `src/console.c` | simh-style command interpreter, terminal handling |
+| `src/devices/` | Console TTY, real-time clock, block disk |
+
+## Architecture
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+## Emulator notes
+
+- Each CPU and each device that needs one (TTY input, clock, disk) runs in
+  its own thread. Threads are created by `go`/`run` and joined when the
+  machine stops. Device timing uses host real time.
+- `go` resumes CPU 0 after a HALT; `step` runs one CPU in the console
+  thread, with devices not running.
+- In the source, `WORD_BIT(n)` turns an architectural bit number (bit 0 =
+  MSB) into a mask.
+
+## Devices
+
+Defaults (changeable with `set <device> address=... level=... vector=...`):
+
+| Device | Registers | Level | Vector |
+|--------|-----------|-------|--------|
+| `tty0` console terminal | `FF000`-`FF003` | 4 | `0040` |
+| `rtc0` real-time clock | `FF010`-`FF013` | 6 | `0044` |
+| `disk0` block disk | `FF020`-`FF025` | 5 | `0048` |
+
+Register layouts are documented at the top of each file in `src/devices/`.
+
+To add a device: write a `*_create()` function that fills in a
+`device_operations_t` and calls `device_allocate()`, then register it in
+`create_standard_devices()` in `src/machine.c`.
