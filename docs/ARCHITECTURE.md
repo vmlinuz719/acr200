@@ -389,6 +389,14 @@ defined**.
     exception) is taken before anything is written.
 - Flags after a float operation: N set if the result is negative (never for
   a NaN), Z set if it is ±0, V and C cleared.
+- **Exceptions to these rules:**
+  - Conversions to an integer (CVTW, CVTWU, CVTL, CVTLU) always truncate
+    toward zero, ignoring the MCR rounding mode, and raise no
+    floating-point exception: a value that does not fit is saturated and
+    reported in V (signed) or C (unsigned) instead.
+  - CMP and TST compare instead of computing a result: N for less, Z for
+    equal, V for unordered (a NaN), C cleared. Only a signalling NaN
+    raises an exception (invalid).
 
 ## 9. Interrupts and multiprocessing
 
@@ -584,6 +592,35 @@ pair differs only in its lowest opcode bit, which inverts the condition:
 - After a **float** CMP, V means unordered (a NaN). Then BLSS and BLEQ are
   taken and BGEQ and BGTR are not; code that must treat NaNs specially
   tests BVS first.
+
+### Conversions overview
+
+Every conversion replaces the top item with a value of its target type:
+
+| Target | Signed | Unsigned |
+|---|---|---|
+| word | CVTW (`C8`) | CVTWU (`C9`) |
+| double word | CVTL (`CA`) | CVTLU (`CB`) |
+| float32 | CVTSF (`CC`) | |
+| float64 | CVTDF (`CD`) | |
+| float80 | CVTEF (`CE`) | |
+
+| From \ to | integer | float |
+|---|---|---|
+| integer | wraps (keeps the low bits); V or C reports a value that does not fit | exact, except a double word to float32 (rounded as the MCR says) |
+| float | truncated toward zero and saturated; V or C reports a value that does not fit; no floating-point exception | widened exactly or narrowed with MCR rounding; floating-point exceptions as usual |
+
+Common idioms:
+
+- **Zero-extend a word**: CVTLU. **Sign-extend a word**: CVTL.
+- **Unsigned word to float**: CVTLU, then CVTSF, CVTDF or CVTEF. (The float
+  conversions take a double word as signed, so an unsigned double word of
+  2³¹ or more has no direct conversion.)
+- **Check whether a value fitted**: after CVTW or CVTL, BVS is taken if
+  it did not fit. After CVTWU or CVTLU, BGEQU (which tests C set) is taken
+  if it did not fit.
+- There is no conversion to an integer that rounds by the MCR mode;
+  truncation is what C casts need.
 
 ### Integer conversions (CVTW, CVTWU, CVTL, CVTLU)
 
