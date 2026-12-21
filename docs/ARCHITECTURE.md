@@ -202,7 +202,7 @@ the following words of a multi-word value are tagged 15 (invalid).
   is a type error, and so, for now, is popping a slice (their sizes are
   not defined yet).
 - Only call and return instructions may handle **activation records**:
-  CPY, DLT, SWP, ADD, SUB and CMP give a type error on one.
+  CPY, CPYP, DLT, SWP, ADD, SUB and CMP give a type error on one.
 
 ## 6. Procedure calls
 
@@ -396,11 +396,12 @@ instruction trap.
 | `40` | RET | | Return through the activation record at FP ([section 6](#ret-and-retdl-imm8)) |
 | `41` | RETDL | imm8 | RET, then remove imm8 + 1 more words |
 | `80` | CPY | | Push a copy of the top item |
-| `81` | DLT | | Delete the top item |
-| `82` | SWP | | Swap the top two items (they may differ in size; SP is unchanged) |
-| `83` | ADD | | Pop the source and add it to the next item down |
-| `84` | SUB | | Pop the source and subtract it from the next item down |
-| `85` | CMP | | Compare the next item down with the source; pop both, keep only the flags |
+| `81` | CPYP | | Push copies of the top two items, keeping their order |
+| `82` | DLT | | Delete the top item |
+| `83` | SWP | | Swap the top two items (they may differ in size; SP is unchanged) |
+| `84` | ADD | | Pop the source and add it to the next item down |
+| `85` | SUB | | Pop the source and subtract it from the next item down |
+| `86` | CMP | | Compare the next item down with the source; pop both, keep only the flags |
 | `C0` | LDCW | imm16 | Push a word constant |
 | `C1` | LDCL | imm32 | Push a double word constant |
 | `C2` | LDCSF | immF32 | Push a float32 constant |
@@ -409,11 +410,13 @@ instruction trap.
 | `C5`-`C7` | | | Reserved |
 | `F0`-`FF` | CALLF | imm12 | Far call through call gate imm12 (the opcode's low 4 bits are imm12's top 4 bits) |
 
-### Stack operations (CPY, DLT, SWP)
+### Stack operations (CPY, CPYP, DLT, SWP)
 
 These work on whole values: each item's tag gives its size. A reserved or
 invalid tag, or an activation record, is a type error. DLT reads only the
-top item's first word.
+top item's first word. CPYP turns [*a*, *b*, ...] (top first) into
+[*a*, *b*, *a*, *b*, ...]; the two items may differ in size. CPYP and SWP
+are all or nothing: if anything faults, the stack is unchanged.
 
 ### Load Constant (LDCW to LDCEF)
 

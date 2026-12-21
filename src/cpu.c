@@ -452,6 +452,44 @@ bool cpu_swap_top_values(cpu_t *cpu, trap_t *trap)
     return cpu_store_value(cpu, new_second, WRAP_AT_16_BITS, top_value, top_size, top_tag, trap);
 }
 
+bool cpu_copy_top_pair(cpu_t *cpu, trap_t *trap)
+{
+    word_t top_value[MAXIMUM_STACK_VALUE_WORDS];
+    word_t second_value[MAXIMUM_STACK_VALUE_WORDS];
+    unsigned top_size;
+    unsigned second_size;
+    word_tag_t top_tag;
+    word_tag_t second_tag;
+
+    virtual_address_t top = stack_top_address(cpu);
+    if (!read_stack_value(cpu, top, top_value, &top_size, &top_tag, trap)) {
+        return false;
+    }
+    virtual_address_t second = value_word_address(top, top_size, WRAP_AT_16_BITS);
+    if (!read_stack_value(cpu, second, second_value, &second_size, &second_tag, trap)) {
+        return false;
+    }
+
+    /* The copies go just above the originals: the copy of the top item at the
+       new SP, the copy of the second item right below it. */
+    word_t new_stack_pointer = (word_t)(cpu->stack_pointer - top_size - second_size);
+    virtual_address_t new_top = selector_address(cpu->stack_selector, new_stack_pointer);
+    virtual_address_t new_second = value_word_address(new_top, top_size, WRAP_AT_16_BITS);
+
+    /* All or nothing: check the whole area before writing either copy. */
+    if (!check_value_is_writable(cpu, new_top, WRAP_AT_16_BITS, top_size + second_size, trap)) {
+        return false;
+    }
+    if (!cpu_store_value(cpu, new_second, WRAP_AT_16_BITS, second_value, second_size, second_tag, trap)) {
+        return false;
+    }
+    if (!cpu_store_value(cpu, new_top, WRAP_AT_16_BITS, top_value, top_size, top_tag, trap)) {
+        return false;
+    }
+    cpu->stack_pointer = new_stack_pointer;
+    return true;
+}
+
 bool cpu_compare_and_swap_memory(cpu_t *cpu, virtual_address_t address,
                                  tagged_word_t expected, tagged_word_t desired,
                                  tagged_word_t *previous_value, bool *swapped, trap_t *trap)

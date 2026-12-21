@@ -13,11 +13,12 @@
  *   40     RET     return: SP = FP, then pop the activation record there
  *   41     RETDL   RET, then remove imm8 + 1 more words (the arguments)
  *   80     CPY     push a copy of the top stack item
- *   81     DLT     delete the top stack item
- *   82     SWP     swap the two top stack items
- *   83     ADD     pop the top item and add it to the next one down
- *   84     SUB     pop the top item and subtract it from the next one down
- *   85     CMP     like SUB, but keep only the flags: both operands are popped
+ *   81     CPYP    push copies of the top two stack items, keeping their order
+ *   82     DLT     delete the top stack item
+ *   83     SWP     swap the two top stack items
+ *   84     ADD     pop the top item and add it to the next one down
+ *   85     SUB     pop the top item and subtract it from the next one down
+ *   86     CMP     like SUB, but keep only the flags: both operands are popped
  *   C0     LDCW    push an inline word constant             tag word
  *   C1     LDCL    push an inline double word constant      tag double word
  *   C2     LDCSF   push an inline IEEE binary32 constant    tag float32
@@ -46,11 +47,12 @@
 #define OPCODE_RET   0x40
 #define OPCODE_RETDL 0x41
 #define OPCODE_CPY   0x80
-#define OPCODE_DLT   0x81
-#define OPCODE_SWP   0x82
-#define OPCODE_ADD   0x83
-#define OPCODE_SUB   0x84
-#define OPCODE_CMP   0x85
+#define OPCODE_CPYP  0x81
+#define OPCODE_DLT   0x82
+#define OPCODE_SWP   0x83
+#define OPCODE_ADD   0x84
+#define OPCODE_SUB   0x85
+#define OPCODE_CMP   0x86
 #define OPCODE_LDCW  0xC0
 #define OPCODE_LDCL  0xC1
 #define OPCODE_LDCSF 0xC2
@@ -298,7 +300,7 @@ static cpu_step_result_t execute_call_far(cpu_t *cpu, uint8_t opcode)
     return STEP_CONTINUE;
 }
 
-/* ---- Stack operations (80-82) ---------------------------------------------
+/* ---- Stack operations (80-83) ---------------------------------------------
  *
  * These work on whole values: each item's tag gives its type and size.
  * None of them changes the flags. A reserved or invalid tag on an item they
@@ -322,6 +324,31 @@ static cpu_step_result_t execute_copy(cpu_t *cpu, uint8_t opcode)
         return raise_type_error(cpu);
     }
     if (!cpu_push_value(cpu, value, word_count, type_tag, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    return STEP_CONTINUE;
+}
+
+/* CPYP: push copies of the top two items, keeping their order. */
+static cpu_step_result_t execute_copy_pair(cpu_t *cpu, uint8_t opcode)
+{
+    (void)opcode;
+    word_tag_t top_tag;
+    word_tag_t second_tag;
+    unsigned top_size;
+    unsigned second_size;
+    trap_t trap;
+
+    if (!cpu_stack_value_type(cpu, 0, &top_tag, &top_size, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    if (!cpu_stack_value_type(cpu, top_size, &second_tag, &second_size, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    if (top_tag == TAG_ACTIVATION_RECORD || second_tag == TAG_ACTIVATION_RECORD) {
+        return raise_type_error(cpu);
+    }
+    if (!cpu_copy_top_pair(cpu, &trap)) {
         return isa_take_trap(cpu, trap);
     }
     return STEP_CONTINUE;
@@ -372,7 +399,7 @@ static cpu_step_result_t execute_swap(cpu_t *cpu, uint8_t opcode)
     return STEP_CONTINUE;
 }
 
-/* ---- Two-operand arithmetic (83-85) ---------------------------------------
+/* ---- Two-operand arithmetic (84-86) ---------------------------------------
  *
  * The popped top item is the source and the next item down is the
  * destination. The result replaces the destination and keeps its type; SP
@@ -715,6 +742,7 @@ void isa_initialize(void)
     opcode_table[OPCODE_RETDL] = execute_return_and_delete;
 
     opcode_table[OPCODE_CPY] = execute_copy;
+    opcode_table[OPCODE_CPYP] = execute_copy_pair;
     opcode_table[OPCODE_DLT] = execute_delete;
     opcode_table[OPCODE_SWP] = execute_swap;
     opcode_table[OPCODE_ADD] = execute_add;

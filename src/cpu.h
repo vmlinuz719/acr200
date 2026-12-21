@@ -275,6 +275,11 @@ bool cpu_drop_value(cpu_t *cpu, trap_t *trap);
    All or nothing: if anything faults, the stack is unchanged. */
 bool cpu_swap_top_values(cpu_t *cpu, trap_t *trap);
 
+/* Push copies of the top two values, keeping their order, so the stack goes
+   from [top, second, ...] to [top, second, top, second, ...]. The values may
+   differ in size. All or nothing: if anything faults, the stack is unchanged. */
+bool cpu_copy_top_pair(cpu_t *cpu, trap_t *trap);
+
 bool cpu_compare_and_swap_memory(cpu_t *cpu, virtual_address_t address,
                                  tagged_word_t expected, tagged_word_t desired,
                                  tagged_word_t *previous_value, bool *swapped, trap_t *trap);
