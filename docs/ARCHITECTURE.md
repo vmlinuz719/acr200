@@ -392,6 +392,7 @@ instruction trap.
 |---|---|---|---|
 | `00` | HLT | | Halt this CPU. Privileged: in user mode it raises trap 7 |
 | `01`-`07` | ST | mode, disp | Pop a value and store it; the low 3 bits select the addressing mode |
+| `08`-`3F` | LD | mode, type, disp | Typed load: `00mmmttt` (mode 1-7, type 0-4) |
 | `40` | RET | | Return through the activation record at FP ([section 6](#ret-and-retdl-imm8)) |
 | `41` | RETDL | imm8 | RET, then remove imm8 + 1 more words |
 | `80` | CPY | | Push a copy of the top item |
@@ -413,8 +414,8 @@ instruction trap.
 
 ### Addressing modes
 
-ST (and, later, the loads) uses one of seven addressing modes, given by the
-low 3 bits of the opcode:
+ST and LD use the same seven addressing modes. In ST the mode is the low 3
+bits of the opcode; in LD it is bits 2-4:
 
 | Mode | Address | Operand syllables |
 |---|---|---|
@@ -445,6 +446,34 @@ tags (the type tag on the first word, 15 on the rest). Storing an
 activation record is a type error. The store is all or nothing, flags are
 not changed, and on any trap the stack and IX are unchanged. Mode 1
 advances ISEL:IX past the stored value.
+
+### LD
+
+The loads are opcodes `00mmmttt` (bits from the MSB): the addressing mode
+*mmm* (1-7) in bits 2-4 and the type *ttt* in bits 5-7, coded as for Load
+Constant:
+
+| ttt | Type | Words |
+|---|---|---|
+| 0 | word | 1 |
+| 1 | double word | 2 |
+| 2 | float32 | 2 |
+| 3 | float64 | 4 |
+| 4 | float80 | 5 |
+| 5-7 | reserved (illegal instruction) | |
+
+So `08`-`0F` are mode 1, `10`-`17` mode 2, and so on up to `38`-`3F` for
+mode 7. (Mode 0 of this group is HLT and ST.)
+
+A load reads as many words as its type needs, whatever their tags, and
+pushes them tagged with the instruction's type: memory tags are not
+trusted, since data written by DMA, for example, is all tagged as words.
+For modes 2 and 3 the index or pointer is popped and the value pushed in
+its place. Mode 1 advances ISEL:IX past the value. Flags are not changed,
+and on any trap the stack and IX are unchanged.
+
+Load Constant (`C0`-`C4`) is in effect a load with an immediate operand,
+and uses the same type codes in its low 3 bits.
 
 ### Stack operations (CPY, CPYP, DLT, SWP)
 
@@ -518,8 +547,6 @@ unchanged.
 ## 11. Not yet defined
 
 - Instructions for:
-  - loads from memory (they will be typed, since memory tags are not
-    reliable: data written by DMA, for example, is all tagged as words)
   - branches and jumps (branch targets carry into CSEL; the offset
     encoding is open)
   - near calls

@@ -223,6 +223,11 @@ bool cpu_write_memory(cpu_t *cpu, virtual_address_t address, tagged_word_t value
 bool cpu_store_value(cpu_t *cpu, virtual_address_t address, address_wrap_t wrap,
                      const word_t *words, unsigned word_count, word_tag_t type_tag, trap_t *trap);
 
+/* Read `word_count` words starting at `address`, ignoring their tags.
+   Nothing is changed if any word faults. */
+bool cpu_load_words(cpu_t *cpu, virtual_address_t address, address_wrap_t wrap,
+                    word_t *words, unsigned word_count, trap_t *trap);
+
 /*
  * Push a value onto the stack at SSEL:SP. The stack grows downward with SP
  * pointing at the top item, and SP wraps at 16 bits. The value's tagged

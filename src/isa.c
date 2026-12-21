@@ -10,6 +10,7 @@
  * Defined so far:
  *   00     HLT     halt this CPU (privileged)
  *   01-07  ST      pop a value and store it (addressing mode = low 3 bits)
+ *   08-3F  LD      typed load: 00mmmttt, mode mmm 1-7, type ttt 0-4
  *   40     RET     return: SP = FP, then pop the activation record there
  *   41     RETDL   RET, then remove imm8 + 1 more words (the arguments)
  *   80     CPY     push a copy of the top stack item
@@ -830,31 +831,96 @@ static virtual_address_t add_to_24_bit_address(virtual_address_t address, int64_
     return (virtual_address_t)(((int64_t)address + offset) & VIRTUAL_ADDRESS_MASK);
 }
 
+/* Modes 2 and 3 take an index or pointer from the top of the stack. */
+static bool mode_pops_address_operand(addressing_mode_t mode)
+{
+    return mode == MODE_SCALED_INDEX || mode == MODE_POINTER;
+}
+
+/*
+ * Work out the address for `mode`. `value_size` is the size in words of the
+ * value being loaded or stored; `address_operand` is the index or pointer
+ * for modes 2 and 3. *wrap says how a multi-word value's later words follow.
+ */
+static virtual_address_t effective_address(cpu_t *cpu, addressing_mode_t mode, int32_t displacement,
+                                           unsigned value_size, const stack_value_t *address_operand,
+                                           address_wrap_t *wrap)
+{
+    virtual_address_t index_address = cpu_get_index_address(cpu);
+    *wrap = WRAP_AT_24_BITS;
+
+    switch (mode) {
+    case MODE_INDEX_ADVANCE:
+        return index_address;
+    case MODE_SCALED_INDEX:
+        return add_to_24_bit_address(index_address, (int64_t)value_size * signed_index_of(address_operand));
+    case MODE_POINTER:
+        if (address_operand->word_count == 1) {
+            return ((virtual_address_t)cpu->index_selector << 16) | address_operand->words[0];
+        }
+        return integer_value_of(address_operand) & VIRTUAL_ADDRESS_MASK;
+    case MODE_FRAME:
+        *wrap = WRAP_AT_16_BITS;
+        return ((virtual_address_t)cpu->stack_selector << 16) | (word_t)(cpu->frame_pointer + displacement);
+    case MODE_STACK:
+        *wrap = WRAP_AT_16_BITS;
+        return cpu_stack_address(cpu, (unsigned)(word_t)displacement);
+    case MODE_INDEX:
+        return add_to_24_bit_address(index_address, displacement);
+    case MODE_PC_RELATIVE: {
+        /* CSEL:PC now names the word holding the syllable after the
+           instruction; CB is ignored. */
+        virtual_address_t code_address = ((virtual_address_t)cpu->code_selector << 16) | cpu->program_counter;
+        return add_to_24_bit_address(code_address, displacement);
+    }
+    }
+    return 0;
+}
+
+/*
+ * The operand fetching shared by loads and stores: the displacement (modes
+ * 4-7) and the index or pointer (modes 2 and 3, read from the top of the
+ * stack but not yet popped). Returns STEP_CONTINUE if all went well;
+ * otherwise the trap has been taken and its result is returned.
+ */
+static cpu_step_result_t fetch_address_operands(cpu_t *cpu, addressing_mode_t mode, int32_t *displacement,
+                                                stack_value_t *address_operand)
+{
+    trap_t trap;
+
+    *displacement = 0;
+    if (mode >= MODE_FRAME) {
+        if (!fetch_displacement(cpu, displacement, &trap)) {
+            return isa_take_trap(cpu, trap);
+        }
+    }
+
+    address_operand->word_count = 0;
+    if (mode_pops_address_operand(mode)) {
+        if (!cpu_read_stack_value(cpu, 0, address_operand->words, &address_operand->word_count,
+                                  &address_operand->tag, &trap)) {
+            return isa_take_trap(cpu, trap);
+        }
+        if (!is_integer_type(address_operand->tag)) {
+            return raise_type_error(cpu);
+        }
+    }
+    return STEP_CONTINUE;
+}
+
 static cpu_step_result_t execute_store(cpu_t *cpu, uint8_t opcode)
 {
     addressing_mode_t mode = (addressing_mode_t)(opcode & ADDRESSING_MODE_MASK);
     trap_t trap;
 
-    int32_t displacement = 0;
-    if (mode >= MODE_FRAME) {
-        if (!fetch_displacement(cpu, &displacement, &trap)) {
-            return isa_take_trap(cpu, trap);
-        }
-    }
-
-    /* Modes 2 and 3 have an index or pointer on top, above the value. */
+    int32_t displacement;
     stack_value_t address_operand;
-    address_operand.word_count = 0;
-    if (mode == MODE_SCALED_INDEX || mode == MODE_POINTER) {
-        if (!cpu_read_stack_value(cpu, 0, address_operand.words, &address_operand.word_count,
-                                  &address_operand.tag, &trap)) {
-            return isa_take_trap(cpu, trap);
-        }
-        if (!is_integer_type(address_operand.tag)) {
-            return raise_type_error(cpu);
-        }
+    cpu_step_result_t operand_result = fetch_address_operands(cpu, mode, &displacement, &address_operand);
+    if (operand_result != STEP_CONTINUE) {
+        return operand_result;
     }
 
+    /* The value is below the index or pointer, if there is one. */
     stack_value_t value;
     if (!cpu_read_stack_value(cpu, address_operand.word_count, value.words, &value.word_count,
                               &value.tag, &trap)) {
@@ -864,45 +930,10 @@ static cpu_step_result_t execute_store(cpu_t *cpu, uint8_t opcode)
         return raise_type_error(cpu);
     }
 
+    address_wrap_t wrap;
     virtual_address_t index_address = cpu_get_index_address(cpu);
-    virtual_address_t address = 0;
-    address_wrap_t wrap = WRAP_AT_24_BITS;
-
-    switch (mode) {
-    case MODE_INDEX_ADVANCE:
-        address = index_address;
-        break;
-    case MODE_SCALED_INDEX:
-        address = add_to_24_bit_address(index_address,
-                                        (int64_t)value.word_count * signed_index_of(&address_operand));
-        break;
-    case MODE_POINTER:
-        if (address_operand.word_count == 1) {
-            address = ((virtual_address_t)cpu->index_selector << 16) | address_operand.words[0];
-        } else {
-            address = integer_value_of(&address_operand) & VIRTUAL_ADDRESS_MASK;
-        }
-        break;
-    case MODE_FRAME:
-        address = ((virtual_address_t)cpu->stack_selector << 16)
-                  | (word_t)(cpu->frame_pointer + displacement);
-        wrap = WRAP_AT_16_BITS;
-        break;
-    case MODE_STACK:
-        address = cpu_stack_address(cpu, (unsigned)(word_t)displacement);
-        wrap = WRAP_AT_16_BITS;
-        break;
-    case MODE_INDEX:
-        address = add_to_24_bit_address(index_address, displacement);
-        break;
-    case MODE_PC_RELATIVE: {
-        /* CSEL:PC now names the word holding the syllable after the
-           instruction; CB is ignored. */
-        virtual_address_t code_address = ((virtual_address_t)cpu->code_selector << 16) | cpu->program_counter;
-        address = add_to_24_bit_address(code_address, displacement);
-        break;
-    }
-    }
+    virtual_address_t address = effective_address(cpu, mode, displacement, value.word_count,
+                                                  &address_operand, &wrap);
 
     if (!cpu_store_value(cpu, address, wrap, value.words, value.word_count, value.tag, &trap)) {
         return isa_take_trap(cpu, trap);
@@ -916,19 +947,88 @@ static cpu_step_result_t execute_store(cpu_t *cpu, uint8_t opcode)
     return STEP_CONTINUE;
 }
 
-/* ---- Load Constant (C0-C4) ----------------------------------------------- */
+/* ---- Load (08-3F) -------------------------------------------------------------
+ *
+ * Opcodes 00mmmttt (bits from the MSB): mode mmm (1-7) in bits 2-4, type ttt
+ * in bits 5-7. The modes are those of ST. The type codes are those of Load
+ * Constant: 0 word, 1 double word, 2 float32, 3 float64, 4 float80; 5-7 are
+ * reserved (illegal instruction).
+ *
+ * The load reads as many words as the type needs, whatever their tags, and
+ * pushes them tagged with the instruction's type. Memory tags are not
+ * trusted, since data written by DMA, for example, is all tagged as words.
+ * For modes 2 and 3 the index or pointer is popped and the value pushed in
+ * its place. Flags are not changed. On any trap the stack and IX are
+ * unchanged.
+ */
 
-/* The type each Load Constant opcode pushes; its size comes from the tag. */
-static word_tag_t load_constant_type(uint8_t opcode)
+#define LOAD_MODE_SHIFT 3
+#define LOAD_TYPE_MASK  0x07u
+
+/* The type for a type code (the low 3 bits of a load or Load Constant
+   opcode), or TAG_INVALID if the code is reserved. */
+static word_tag_t type_for_type_code(unsigned type_code)
 {
-    switch (opcode) {
-    case OPCODE_LDCW:  return TAG_WORD;
-    case OPCODE_LDCL:  return TAG_DOUBLE_WORD;
-    case OPCODE_LDCSF: return TAG_FLOAT_32;
-    case OPCODE_LDCDF: return TAG_FLOAT_64;
-    case OPCODE_LDCEF: return TAG_FLOAT_80;
+    switch (type_code) {
+    case 0: return TAG_WORD;
+    case 1: return TAG_DOUBLE_WORD;
+    case 2: return TAG_FLOAT_32;
+    case 3: return TAG_FLOAT_64;
+    case 4: return TAG_FLOAT_80;
     }
     return TAG_INVALID;
+}
+
+static cpu_step_result_t execute_load(cpu_t *cpu, uint8_t opcode)
+{
+    addressing_mode_t mode = (addressing_mode_t)((opcode >> LOAD_MODE_SHIFT) & ADDRESSING_MODE_MASK);
+    word_tag_t type_tag = type_for_type_code(opcode & LOAD_TYPE_MASK);
+    if (type_tag == TAG_INVALID) {
+        return raise_trap(cpu, TRAP_ILLEGAL_INSTRUCTION);
+    }
+    unsigned value_size = tag_value_size_in_words(type_tag);
+    trap_t trap;
+
+    int32_t displacement;
+    stack_value_t address_operand;
+    cpu_step_result_t operand_result = fetch_address_operands(cpu, mode, &displacement, &address_operand);
+    if (operand_result != STEP_CONTINUE) {
+        return operand_result;
+    }
+
+    address_wrap_t wrap;
+    virtual_address_t index_address = cpu_get_index_address(cpu);
+    virtual_address_t address = effective_address(cpu, mode, displacement, value_size,
+                                                  &address_operand, &wrap);
+
+    word_t value[MAXIMUM_STACK_VALUE_WORDS];
+    if (!cpu_load_words(cpu, address, wrap, value, value_size, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+
+    /* Replace the index or pointer (if any) with the value: write the value
+       at its new place first, then move SP, so a fault changes nothing. */
+    word_t new_stack_pointer = (word_t)(cpu->stack_pointer + address_operand.word_count - value_size);
+    virtual_address_t new_top = ((virtual_address_t)cpu->stack_selector << 16) | new_stack_pointer;
+    if (!cpu_store_value(cpu, new_top, WRAP_AT_16_BITS, value, value_size, type_tag, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+
+    /* Nothing below can trap. */
+    cpu->stack_pointer = new_stack_pointer;
+    if (mode == MODE_INDEX_ADVANCE) {
+        cpu_set_index_address(cpu, add_to_24_bit_address(index_address, value_size));
+    }
+    return STEP_CONTINUE;
+}
+
+/* ---- Load Constant (C0-C4) ----------------------------------------------- */
+
+/* The type each Load Constant opcode pushes is its low 3 bits, coded as for
+   the loads; its size comes from the tag. */
+static word_tag_t load_constant_type(uint8_t opcode)
+{
+    return type_for_type_code(opcode & LOAD_TYPE_MASK);
 }
 
 /*
@@ -968,6 +1068,9 @@ void isa_initialize(void)
 
     for (int opcode = 0x01; opcode <= 0x07; opcode++) {
         opcode_table[opcode] = execute_store;
+    }
+    for (int opcode = 0x08; opcode <= 0x3F; opcode++) {
+        opcode_table[opcode] = execute_load;
     }
 
     opcode_table[OPCODE_CPY] = execute_copy;

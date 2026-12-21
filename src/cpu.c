@@ -307,6 +307,20 @@ bool cpu_store_value(cpu_t *cpu, virtual_address_t address, address_wrap_t wrap,
     return true;
 }
 
+bool cpu_load_words(cpu_t *cpu, virtual_address_t address, address_wrap_t wrap,
+                    word_t *words, unsigned word_count, trap_t *trap)
+{
+    for (unsigned word_index = 0; word_index < word_count; word_index++) {
+        tagged_word_t word;
+        virtual_address_t word_address = value_word_address(address, word_index, wrap);
+        if (!cpu_read_memory(cpu, word_address, ACCESS_READ, &word, trap)) {
+            return false;
+        }
+        words[word_index] = word.value;
+    }
+    return true;
+}
+
 bool cpu_push_value(cpu_t *cpu, const word_t *words, unsigned word_count,
                     word_tag_t type_tag, trap_t *trap)
 {
