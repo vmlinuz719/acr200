@@ -22,23 +22,25 @@ up the stack: RETDL resets SP to FP first.
 ```
 offset  bytes            instruction                  stack (top first)
    0    D1               LDZL             ; a = 0     [a]
-   1    C1 00 01 00 00   LDCL 1           ; b = 1     [b, a]
-   6    20 03            LD.W  FP+3       ; n
-   8    86               TST
-   9    56 08            BLEQ  done       ; +8: return 0 if n <= 0
+   1    D1               LDZL                         [0, a]
+   2    82               INC              ; b = 1     [b, a]
+   3    20 03            LD.W  FP+3       ; n
+   5    86               TST
+   6    56 08            BLEQ  done       ; +8: return 0 if n <= 0
 loop:
-  11    87               CPYP                         [b, a, b, a]
-  12    8A               ADD                          [a+b, b, a]
-  13    89               SWP                          [b, a+b, a]
-  14    05 04            ST    SP+4       ; b over a  [a+b, b]
-  16    5E 03 78         SOBGTR FP+3, loop ; n = n - 1; loop (-8) while n > 0
+   8    87               CPYP                         [b, a, b, a]
+   9    8A               ADD                          [a+b, b, a]
+  10    89               SWP                          [b, a+b, a]
+  11    05 04            ST    SP+4       ; b over a  [a+b, b]
+  13    5E 03 78         SOBGTR FP+3, loop ; n = n - 1; loop (-8) while n > 0
 done:                                                 [b, a]
-  19    81               DLT                          [a]
-  20    04 04            ST    FP+4       ; result slot: FP + 3 + 1 argument word
-  22    41 00            RETDL 0          ; return, removing the 1 argument word
+  16    81               DLT                          [a]
+  17    04 04            ST    FP+4       ; result slot: FP + 3 + 1 argument word
+  19    41 00            RETDL 0          ; return, removing the 1 argument word
 ```
 
-The procedure is 24 bytes, with an 8-byte loop. SOBGTR needs the counter
+The procedure is 21 bytes, with an 8-byte loop. LDZL followed by INC makes
+the constant 1 in 2 bytes, where LDCL 1 takes 5. SOBGTR needs the counter
 to be a word or a double word on the stack; *n* is pushed with LDCW, so it
 is tagged as a word.
 
@@ -49,7 +51,7 @@ bits) compiled or written for x86, compared in bytes:
 
 | Version | Procedure | Loop |
 |---|---|---|
-| ACR 200 (this example) | 24 | 8 |
+| ACR 200 (this example) | 21 | 8 |
 | x86-64, gcc 16 `-Os` | 24 | |
 | x86-32, gcc 16 `-Os` | 32 | 15 |
 | x86-32, written by hand (`xchg`/`add`/`dec`/`jnz`) | 21 | 6 |
