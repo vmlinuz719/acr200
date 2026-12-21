@@ -1,9 +1,8 @@
 /*
  * isa.h - Everything that depends on the instruction set.
  *
- * The instruction set is not defined yet. This file is the place for it:
- * instruction decoding and execution, and what happens on a trap or an
- * interrupt. The current contents are placeholders (see isa.c).
+ * Instruction decoding and execution, and what happens on a trap or an
+ * interrupt. The opcode table is at the top of isa.c.
  */
 #ifndef ISA_H
 #define ISA_H

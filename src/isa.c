@@ -8,8 +8,8 @@
  * alignment padding.
  *
  * Defined so far:
- *   00     HALT    stop this CPU (supervisor only)          placeholder
- *   01     NOP     do nothing                               placeholder
+ *   00     HLT     halt this CPU (privileged)
+ *   01-07  ST      pop a value and store it (addressing mode = low 3 bits)
  *   40     RET     return: SP = FP, then pop the activation record there
  *   41     RETDL   RET, then remove imm8 + 1 more words (the arguments)
  *   80     CPY     push a copy of the top stack item
@@ -26,6 +26,7 @@
  *   C3     LDCDF   push an inline IEEE binary64 constant    tag float64
  *   C4     LDCEF   push an inline 80-bit extended constant  tag float80 (x87 layout)
  *   C5-C7          reserved
+ *   E0     NOP     do nothing
  *   F0-FF  CALLF   far call through the call gate table (imm12)
  * Every other opcode is an illegal instruction.
  *
@@ -43,8 +44,8 @@
 
 #define OPCODE_COUNT 256
 
-#define OPCODE_HALT  0x00
-#define OPCODE_NOP   0x01
+#define OPCODE_HLT   0x00
+#define OPCODE_NOP   0xE0
 #define OPCODE_RET   0x40
 #define OPCODE_RETDL 0x41
 #define OPCODE_CPY   0x80
@@ -92,7 +93,7 @@ static bool fetch_constant_word(cpu_t *cpu, word_t *word, trap_t *trap)
     return true;
 }
 
-/* ---- Placeholder instructions ---------------------------------------------- */
+/* ---- HLT, NOP and undefined opcodes -------------------------------------- */
 
 static cpu_step_result_t execute_illegal(cpu_t *cpu, uint8_t opcode)
 {
@@ -100,6 +101,7 @@ static cpu_step_result_t execute_illegal(cpu_t *cpu, uint8_t opcode)
     return raise_trap(cpu, TRAP_ILLEGAL_INSTRUCTION);
 }
 
+/* HLT: halt this CPU. In user mode it raises the privileged-instruction trap. */
 static cpu_step_result_t execute_halt(cpu_t *cpu, uint8_t opcode)
 {
     (void)opcode;
@@ -741,6 +743,179 @@ static cpu_step_result_t execute_test(cpu_t *cpu, uint8_t opcode)
     return STEP_CONTINUE;
 }
 
+/* ---- Store (01-07) -----------------------------------------------------------
+ *
+ * ST pops a value and stores it in memory with its tags (the type tag on
+ * the first word, invalid on the rest). The low 3 bits of the opcode give
+ * the addressing mode:
+ *
+ *   1  ISEL:IX, then ISEL:IX += the value's size in words
+ *   2  ISEL:IX + size * index, where the index is popped first (a word,
+ *      sign-extended, or a double word)
+ *   3  a pointer, popped first: a near pointer (word) is ISEL:pointer, a far
+ *      pointer (double word) is its low 24 bits
+ *   4  SSEL:(FP + disp)
+ *   5  SSEL:(SP + disp), with SP as it was before anything was popped
+ *   6  ISEL:IX + disp
+ *   7  CSEL:PC + disp, where CSEL:PC is the word holding the syllable just
+ *      after the instruction (CB is ignored)
+ *
+ * Modes 4-7 have a displacement of one or two syllables (see
+ * fetch_displacement). Frame and stack addresses wrap at 16 bits within
+ * SSEL; the others are 24-bit addresses that carry into the selector.
+ *
+ * For modes 2 and 3 the program pushes the value first, then the index or
+ * pointer. Storing an activation record, or using an index or pointer that
+ * is not an integer, is a type error. The store is all or nothing, flags
+ * are not changed, and on any trap the stack and IX are unchanged.
+ */
+
+typedef enum {
+    MODE_INDEX_ADVANCE = 1,
+    MODE_SCALED_INDEX  = 2,
+    MODE_POINTER       = 3,
+    MODE_FRAME         = 4,
+    MODE_STACK         = 5,
+    MODE_INDEX         = 6,
+    MODE_PC_RELATIVE   = 7,
+} addressing_mode_t;
+
+#define ADDRESSING_MODE_MASK 0x07u
+
+/*
+ * A displacement is a signed number of words. If the first syllable's top
+ * bit is 0, that syllable alone holds a 7-bit value (-64..63). If it is 1,
+ * the first syllable's other 7 bits and all 8 bits of a second syllable
+ * hold a 15-bit value (-16384..16383), high bits first.
+ */
+static bool fetch_displacement(cpu_t *cpu, int32_t *displacement, trap_t *trap)
+{
+    uint8_t first_syllable;
+    if (!cpu_fetch_syllable(cpu, &first_syllable, trap)) {
+        return false;
+    }
+
+    if ((first_syllable & 0x80u) == 0) {
+        int32_t value = first_syllable & 0x7Fu;
+        if ((value & 0x40) != 0) {
+            value -= 0x80; /* sign-extend from 7 bits */
+        }
+        *displacement = value;
+        return true;
+    }
+
+    uint8_t second_syllable;
+    if (!cpu_fetch_syllable(cpu, &second_syllable, trap)) {
+        return false;
+    }
+    int32_t value = ((first_syllable & 0x7Fu) << 8) | second_syllable;
+    if ((value & 0x4000) != 0) {
+        value -= 0x8000; /* sign-extend from 15 bits */
+    }
+    *displacement = value;
+    return true;
+}
+
+/* The integer an index operand stands for: a word is sign-extended. */
+static int32_t signed_index_of(const stack_value_t *index)
+{
+    if (index->word_count == 1) {
+        return (int16_t)index->words[0];
+    }
+    return (int32_t)integer_value_of(index);
+}
+
+static virtual_address_t add_to_24_bit_address(virtual_address_t address, int64_t offset)
+{
+    return (virtual_address_t)(((int64_t)address + offset) & VIRTUAL_ADDRESS_MASK);
+}
+
+static cpu_step_result_t execute_store(cpu_t *cpu, uint8_t opcode)
+{
+    addressing_mode_t mode = (addressing_mode_t)(opcode & ADDRESSING_MODE_MASK);
+    trap_t trap;
+
+    int32_t displacement = 0;
+    if (mode >= MODE_FRAME) {
+        if (!fetch_displacement(cpu, &displacement, &trap)) {
+            return isa_take_trap(cpu, trap);
+        }
+    }
+
+    /* Modes 2 and 3 have an index or pointer on top, above the value. */
+    stack_value_t address_operand;
+    address_operand.word_count = 0;
+    if (mode == MODE_SCALED_INDEX || mode == MODE_POINTER) {
+        if (!cpu_read_stack_value(cpu, 0, address_operand.words, &address_operand.word_count,
+                                  &address_operand.tag, &trap)) {
+            return isa_take_trap(cpu, trap);
+        }
+        if (!is_integer_type(address_operand.tag)) {
+            return raise_type_error(cpu);
+        }
+    }
+
+    stack_value_t value;
+    if (!cpu_read_stack_value(cpu, address_operand.word_count, value.words, &value.word_count,
+                              &value.tag, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    if (value.tag == TAG_ACTIVATION_RECORD) {
+        return raise_type_error(cpu);
+    }
+
+    virtual_address_t index_address = cpu_get_index_address(cpu);
+    virtual_address_t address = 0;
+    address_wrap_t wrap = WRAP_AT_24_BITS;
+
+    switch (mode) {
+    case MODE_INDEX_ADVANCE:
+        address = index_address;
+        break;
+    case MODE_SCALED_INDEX:
+        address = add_to_24_bit_address(index_address,
+                                        (int64_t)value.word_count * signed_index_of(&address_operand));
+        break;
+    case MODE_POINTER:
+        if (address_operand.word_count == 1) {
+            address = ((virtual_address_t)cpu->index_selector << 16) | address_operand.words[0];
+        } else {
+            address = integer_value_of(&address_operand) & VIRTUAL_ADDRESS_MASK;
+        }
+        break;
+    case MODE_FRAME:
+        address = ((virtual_address_t)cpu->stack_selector << 16)
+                  | (word_t)(cpu->frame_pointer + displacement);
+        wrap = WRAP_AT_16_BITS;
+        break;
+    case MODE_STACK:
+        address = cpu_stack_address(cpu, (unsigned)(word_t)displacement);
+        wrap = WRAP_AT_16_BITS;
+        break;
+    case MODE_INDEX:
+        address = add_to_24_bit_address(index_address, displacement);
+        break;
+    case MODE_PC_RELATIVE: {
+        /* CSEL:PC now names the word holding the syllable after the
+           instruction; CB is ignored. */
+        virtual_address_t code_address = ((virtual_address_t)cpu->code_selector << 16) | cpu->program_counter;
+        address = add_to_24_bit_address(code_address, displacement);
+        break;
+    }
+    }
+
+    if (!cpu_store_value(cpu, address, wrap, value.words, value.word_count, value.tag, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+
+    /* Nothing below can trap. */
+    cpu->stack_pointer = (word_t)(cpu->stack_pointer + address_operand.word_count + value.word_count);
+    if (mode == MODE_INDEX_ADVANCE) {
+        cpu_set_index_address(cpu, add_to_24_bit_address(index_address, value.word_count));
+    }
+    return STEP_CONTINUE;
+}
+
 /* ---- Load Constant (C0-C4) ----------------------------------------------- */
 
 /* The type each Load Constant opcode pushes; its size comes from the tag. */
@@ -786,10 +961,14 @@ void isa_initialize(void)
     for (int opcode = 0; opcode < OPCODE_COUNT; opcode++) {
         opcode_table[opcode] = execute_illegal;
     }
-    opcode_table[OPCODE_HALT] = execute_halt;
+    opcode_table[OPCODE_HLT] = execute_halt;
     opcode_table[OPCODE_NOP] = execute_nop;
     opcode_table[OPCODE_RET] = execute_return;
     opcode_table[OPCODE_RETDL] = execute_return_and_delete;
+
+    for (int opcode = 0x01; opcode <= 0x07; opcode++) {
+        opcode_table[opcode] = execute_store;
+    }
 
     opcode_table[OPCODE_CPY] = execute_copy;
     opcode_table[OPCODE_CPYP] = execute_copy_pair;

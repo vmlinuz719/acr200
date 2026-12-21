@@ -36,7 +36,7 @@ keystrokes go to the console TTY; **Ctrl-E** returns to the prompt.
 | `src/memory.c` | Physical memory (word + tag in one atomic cell), I/O page dispatch, DMA, compare-and-swap |
 | `src/mmu.c` | Two-level page translation and per-CPU TLB |
 | `src/cpu.c` | CPU state, instruction cycle, CPU threads, memory access through the MMU |
-| `src/isa.c` | **Placeholder** instruction set, trap and interrupt entry |
+| `src/isa.c` | Instruction set, trap entry (interrupt entry still a placeholder) |
 | `src/interrupt.c` | Interrupt controller and routing between CPUs |
 | `src/device.c` | Common device interface, registry, I/O page map, device threads |
 | `src/machine.c` | The machine as a whole: run/stop control, breakpoints |
@@ -52,7 +52,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 - Each CPU and each device that needs one (TTY input, clock, disk) runs in
   its own thread. Threads are created by `go`/`run` and joined when the
   machine stops. Device timing uses host real time.
-- `go` resumes CPU 0 after a HALT; `step` runs one CPU in the console
+- `go` resumes CPU 0 after a HLT; `step` runs one CPU in the console
   thread, with devices not running.
 - In the source, `WORD_BIT(n)` turns an architectural bit number (bit 0 =
   MSB) into a mask.

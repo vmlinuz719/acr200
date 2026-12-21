@@ -2,8 +2,7 @@
 
 This document describes the ACR 200 architecture as defined so far, and
 as implemented by the emulator in this repository. Items marked
-**not yet defined** are open design questions; items marked **placeholder**
-exist only so the emulator can be tested and are not part of the design.
+**not yet defined** are open design questions.
 
 ## Contents
 
@@ -202,7 +201,7 @@ the following words of a multi-word value are tagged 15 (invalid).
   is a type error, and so, for now, is popping a slice (their sizes are
   not defined yet).
 - Only call and return instructions may handle **activation records**:
-  CPY, CPYP, DLT, SWP, ADD, SUB, TST and CMP give a type error on one.
+  ST, CPY, CPYP, DLT, SWP, ADD, SUB, TST and CMP give a type error on one.
 
 ## 6. Procedure calls
 
@@ -391,8 +390,8 @@ instruction trap.
 
 | Opcode | Mnemonic | Operand | Operation |
 |---|---|---|---|
-| `00` | HALT | | **Placeholder**: stop this CPU. Privileged |
-| `01` | NOP | | **Placeholder**: do nothing |
+| `00` | HLT | | Halt this CPU. Privileged: in user mode it raises trap 7 |
+| `01`-`07` | ST | mode, disp | Pop a value and store it; the low 3 bits select the addressing mode |
 | `40` | RET | | Return through the activation record at FP ([section 6](#ret-and-retdl-imm8)) |
 | `41` | RETDL | imm8 | RET, then remove imm8 + 1 more words |
 | `80` | CPY | | Push a copy of the top item |
@@ -409,7 +408,43 @@ instruction trap.
 | `C3` | LDCDF | immF64 | Push a float64 constant |
 | `C4` | LDCEF | immF80 | Push a float80 constant (x87 layout) |
 | `C5`-`C7` | | | Reserved |
+| `E0` | NOP | | Do nothing |
 | `F0`-`FF` | CALLF | imm12 | Far call through call gate imm12 (the opcode's low 4 bits are imm12's top 4 bits) |
+
+### Addressing modes
+
+ST (and, later, the loads) uses one of seven addressing modes, given by the
+low 3 bits of the opcode:
+
+| Mode | Address | Operand syllables |
+|---|---|---|
+| 1 | ISEL:IX; afterwards ISEL:IX += the value's size in words | none |
+| 2 | ISEL:IX + size × index; the index is popped first (a word, sign-extended, or a double word) | none |
+| 3 | A popped pointer: a near pointer (word) is ISEL:pointer, a far pointer (double word) its low 24 bits | none |
+| 4 | SSEL:(FP + disp) | displacement |
+| 5 | SSEL:(SP + disp), with SP as it was before anything is popped | displacement |
+| 6 | ISEL:IX + disp | displacement |
+| 7 | CSEL:PC + disp, where CSEL:PC is the word holding the syllable after the instruction (CB ignored) | displacement |
+
+- **Displacements** are signed word counts. If the first syllable's top bit
+  is 0, that syllable alone holds a 7-bit value (−64 to 63). If it is 1,
+  its other 7 bits and a second syllable hold a 15-bit value (−16384 to
+  16383), high bits first. Examples: `05` = +5, `7F` = −1, `80 05` = +5,
+  `FF FF` = −1.
+- Frame and stack addresses (modes 4 and 5) wrap at 16 bits within SSEL.
+  The others are 24-bit addresses that carry into the selector.
+- **Near pointers** are relative to ISEL.
+- For modes 2 and 3 the program pushes the value first, then the index or
+  pointer, which is popped first. An index or pointer that is not an
+  integer is a type error.
+
+### ST
+
+ST pops a value and stores it at the address given by its mode, with its
+tags (the type tag on the first word, 15 on the rest). Storing an
+activation record is a type error. The store is all or nothing, flags are
+not changed, and on any trap the stack and IX are unchanged. Mode 1
+advances ISEL:IX past the stored value.
 
 ### Stack operations (CPY, CPYP, DLT, SWP)
 
@@ -483,8 +518,8 @@ unchanged.
 ## 11. Not yet defined
 
 - Instructions for:
-  - loads and stores, and their addressing modes (and which selector a
-    near pointer uses for data)
+  - loads from memory (they will be typed, since memory tags are not
+    reliable: data written by DMA, for example, is all tagged as words)
   - branches and jumps (branch targets carry into CSEL; the offset
     encoding is open)
   - near calls
