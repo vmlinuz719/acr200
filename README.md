@@ -47,6 +47,11 @@ keystrokes go to the console TTY; **Ctrl-E** returns to the prompt.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
+## Examples
+
+- [examples/fib.md](examples/fib.md): a Fibonacci procedure, runnable with
+  `./acr200 examples/fib.ini`.
+
 ## Emulator notes
 
 - Each CPU and each device that needs one (TTY input, clock, disk) runs in
