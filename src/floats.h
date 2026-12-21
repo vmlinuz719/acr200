@@ -58,6 +58,14 @@ void float_promote(word_tag_t from_tag, const word_t *from_words, word_tag_t to_
 void float_arithmetic(float_operation_t operation, word_tag_t tag,
                       const word_t *first, const word_t *second, word_t *result);
 
+/*
+ * IEEE comparison of two floats of type `tag`. Exactly one of *less, *equal,
+ * *greater and *unordered (a NaN operand) is set. +0 and -0 are equal. Only
+ * a signalling NaN raises an exception (invalid).
+ */
+void float_compare(word_tag_t tag, const word_t *first, const word_t *second,
+                   bool *less, bool *equal, bool *greater, bool *unordered);
+
 /* Flip the sign bit of a float (also of a NaN); raises no exception. */
 void float_negate(word_tag_t tag, word_t *words);
 

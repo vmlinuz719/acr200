@@ -161,6 +161,37 @@ void float_arithmetic(float_operation_t operation, word_tag_t tag,
     }
 }
 
+void float_compare(word_tag_t tag, const word_t *first, const word_t *second,
+                   bool *less, bool *equal, bool *greater, bool *unordered)
+{
+    /* The _quiet comparisons and eq raise invalid only for signalling NaNs. */
+    *less = false;
+    *equal = false;
+    *greater = false;
+
+    if (tag == TAG_FLOAT_32) {
+        float32_t a = float32_from_words(first);
+        float32_t b = float32_from_words(second);
+        *equal = f32_eq(a, b);
+        *less = f32_lt_quiet(a, b);
+        *greater = f32_lt_quiet(b, a);
+    } else if (tag == TAG_FLOAT_64) {
+        float64_t a = float64_from_words(first);
+        float64_t b = float64_from_words(second);
+        *equal = f64_eq(a, b);
+        *less = f64_lt_quiet(a, b);
+        *greater = f64_lt_quiet(b, a);
+    } else if (tag == TAG_FLOAT_80) {
+        extFloat80_t a = float80_from_words(first);
+        extFloat80_t b = float80_from_words(second);
+        *equal = extF80_eq(a, b);
+        *less = extF80_lt_quiet(a, b);
+        *greater = extF80_lt_quiet(b, a);
+    }
+
+    *unordered = !*equal && !*less && !*greater;
+}
+
 void float_negate(word_tag_t tag, word_t *words)
 {
     /* The sign is the top bit of the value's last (most significant) word. */

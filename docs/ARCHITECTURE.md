@@ -202,7 +202,7 @@ the following words of a multi-word value are tagged 15 (invalid).
   is a type error, and so, for now, is popping a slice (their sizes are
   not defined yet).
 - Only call and return instructions may handle **activation records**:
-  CPY, DLT, SWP, ADD and SUB give a type error on one.
+  CPY, DLT, SWP, ADD, SUB and CMP give a type error on one.
 
 ## 6. Procedure calls
 
@@ -400,6 +400,7 @@ instruction trap.
 | `82` | SWP | | Swap the top two items (they may differ in size; SP is unchanged) |
 | `83` | ADD | | Pop the source and add it to the next item down |
 | `84` | SUB | | Pop the source and subtract it from the next item down |
+| `85` | CMP | | Compare the next item down with the source; pop both, keep only the flags |
 | `C0` | LDCW | imm16 | Push a word constant |
 | `C1` | LDCL | imm32 | Push a double word constant |
 | `C2` | LDCSF | immF32 | Push a float32 constant |
@@ -448,6 +449,21 @@ types, results and traps work as for ADD.
   of the true difference (so 0 − 8000 sets V).
 - Floats: the source's sign bit is flipped (also for a NaN), then the
   float add is done under the MCR rules.
+
+### CMP
+
+CMP compares the next item down (the destination) with the popped source,
+then pops the destination too, so both operands are gone and only the
+flags remain. Types, promotion and type errors work as for ADD and SUB; on
+a trap the stack is unchanged.
+
+- Integers: the flags are exactly those of SUB.
+- Floats: an IEEE comparison, not a subtraction (so ∞ compares equal to ∞,
+  and large values cannot overflow):
+  - N: destination < source. Z: equal (+0 and −0 are equal).
+  - V: unordered (either operand is a NaN). C: cleared.
+  - Only a signalling NaN raises an exception (invalid), which takes trap
+    10 if unmasked.
 
 ## 11. Not yet defined
 

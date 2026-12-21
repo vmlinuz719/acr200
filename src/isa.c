@@ -16,7 +16,8 @@
  *   81     DLT     delete the top stack item
  *   82     SWP     swap the two top stack items
  *   83     ADD     pop the top item and add it to the next one down
- *   84     SUB     pop the top item, negate it, and add it to the next one down
+ *   84     SUB     pop the top item and subtract it from the next one down
+ *   85     CMP     like SUB, but keep only the flags: both operands are popped
  *   C0     LDCW    push an inline word constant             tag word
  *   C1     LDCL    push an inline double word constant      tag double word
  *   C2     LDCSF   push an inline IEEE binary32 constant    tag float32
@@ -49,6 +50,7 @@
 #define OPCODE_SWP   0x82
 #define OPCODE_ADD   0x83
 #define OPCODE_SUB   0x84
+#define OPCODE_CMP   0x85
 #define OPCODE_LDCW  0xC0
 #define OPCODE_LDCL  0xC1
 #define OPCODE_LDCSF 0xC2
@@ -370,7 +372,7 @@ static cpu_step_result_t execute_swap(cpu_t *cpu, uint8_t opcode)
     return STEP_CONTINUE;
 }
 
-/* ---- Two-operand arithmetic (83-84) ---------------------------------------
+/* ---- Two-operand arithmetic (83-85) ---------------------------------------
  *
  * The popped top item is the source and the next item down is the
  * destination. The result replaces the destination and keeps its type; SP
@@ -386,11 +388,18 @@ static cpu_step_result_t execute_swap(cpu_t *cpu, uint8_t opcode)
  * when there is no borrow (the destination is at least the source, as
  * unsigned numbers) and V on signed overflow of the true difference. For
  * floats, the source's sign is flipped and the result is added.
+ *
+ * CMP compares the destination with the source and pops both, keeping only
+ * the flags. Integers: the flags are exactly SUB's. Floats: an IEEE
+ * comparison, not a subtraction: N if destination < source, Z if equal
+ * (+0 = -0), V if unordered (a NaN), C cleared. Only a signalling NaN raises
+ * an exception (invalid), which traps if unmasked.
  */
 
 typedef enum {
     OPERATION_ADD,
-    OPERATION_SUBTRACT, /* add the negated source */
+    OPERATION_SUBTRACT,
+    OPERATION_COMPARE,  /* subtract, keep only the flags */
 } two_operand_operation_t;
 
 typedef struct {
@@ -495,7 +504,7 @@ static cpu_step_result_t integer_arithmetic_instruction(cpu_t *cpu, two_operand_
      */
     uint64_t addend = source_number;
     uint64_t carry_in = 0;
-    if (operation == OPERATION_SUBTRACT) {
+    if (operation == OPERATION_SUBTRACT || operation == OPERATION_COMPARE) {
         addend = ~source_number & width_mask;
         carry_in = 1;
     }
@@ -508,6 +517,13 @@ static cpu_step_result_t integer_arithmetic_instruction(cpu_t *cpu, two_operand_
     /* Signed overflow: both addends have the same sign and the result's sign differs. */
     bool addends_same_sign = (destination_number & sign_bit) == (addend & sign_bit);
     bool overflow = addends_same_sign && ((result_number & sign_bit) != (destination_number & sign_bit));
+
+    if (operation == OPERATION_COMPARE) {
+        /* Keep only the flags: pop both operands. Nothing is written, so nothing can trap. */
+        cpu->stack_pointer = (word_t)(cpu->stack_pointer + source->word_count + destination->word_count);
+        set_arithmetic_flags(cpu, negative, zero, overflow, carry);
+        return STEP_CONTINUE;
+    }
 
     stack_value_t result;
     result.tag = destination->tag;
@@ -572,6 +588,38 @@ static cpu_step_result_t float_arithmetic_instruction(cpu_t *cpu, two_operand_op
     return STEP_CONTINUE;
 }
 
+/* Float CMP: see the comment at the top of this section. */
+static cpu_step_result_t float_compare_instruction(cpu_t *cpu, const stack_value_t *source,
+                                                   const stack_value_t *destination)
+{
+    if (source->word_count > destination->word_count) {
+        return raise_type_error(cpu); /* narrowing */
+    }
+
+    float_operation_begin(cpu->math_control);
+    word_t promoted_source[MAXIMUM_STACK_VALUE_WORDS];
+    float_promote(source->tag, source->words, destination->tag, promoted_source);
+    bool less;
+    bool equal;
+    bool greater;
+    bool unordered;
+    float_compare(destination->tag, destination->words, promoted_source, &less, &equal, &greater, &unordered);
+    bool trap_needed;
+    cpu->math_control = float_operation_end(cpu->math_control, &trap_needed);
+
+    if (trap_needed) {
+        trap_t trap;
+        trap.reason = TRAP_FLOATING_POINT;
+        trap.faulting_address = cpu_stack_address(cpu, source->word_count);
+        trap.instruction_address = cpu->instruction_address;
+        return isa_take_trap(cpu, trap);
+    }
+
+    cpu->stack_pointer = (word_t)(cpu->stack_pointer + source->word_count + destination->word_count);
+    set_arithmetic_flags(cpu, less, equal, unordered, false);
+    return STEP_CONTINUE;
+}
+
 /* Pop the source and combine it with the destination. */
 static cpu_step_result_t two_operand_instruction(cpu_t *cpu, two_operand_operation_t operation)
 {
@@ -587,6 +635,9 @@ static cpu_step_result_t two_operand_instruction(cpu_t *cpu, two_operand_operati
         return integer_arithmetic_instruction(cpu, operation, &source, &destination);
     }
     if (is_float_type(source.tag) && is_float_type(destination.tag)) {
+        if (operation == OPERATION_COMPARE) {
+            return float_compare_instruction(cpu, &source, &destination);
+        }
         return float_arithmetic_instruction(cpu, operation, &source, &destination);
     }
     return raise_type_error(cpu);
@@ -599,11 +650,18 @@ static cpu_step_result_t execute_add(cpu_t *cpu, uint8_t opcode)
     return two_operand_instruction(cpu, OPERATION_ADD);
 }
 
-/* SUB: pop the source, negate it, and add it to the destination. */
+/* SUB: pop the source and subtract it from the destination. */
 static cpu_step_result_t execute_subtract(cpu_t *cpu, uint8_t opcode)
 {
     (void)opcode;
     return two_operand_instruction(cpu, OPERATION_SUBTRACT);
+}
+
+/* CMP: compare the destination with the source, pop both, keep the flags. */
+static cpu_step_result_t execute_compare(cpu_t *cpu, uint8_t opcode)
+{
+    (void)opcode;
+    return two_operand_instruction(cpu, OPERATION_COMPARE);
 }
 
 /* ---- Load Constant (C0-C4) ----------------------------------------------- */
@@ -661,6 +719,7 @@ void isa_initialize(void)
     opcode_table[OPCODE_SWP] = execute_swap;
     opcode_table[OPCODE_ADD] = execute_add;
     opcode_table[OPCODE_SUB] = execute_subtract;
+    opcode_table[OPCODE_CMP] = execute_compare;
 
     opcode_table[OPCODE_LDCW] = execute_load_constant;
     opcode_table[OPCODE_LDCL] = execute_load_constant;
