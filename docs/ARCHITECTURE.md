@@ -398,6 +398,7 @@ instruction trap.
 | `08`-`3F` | LD | mode, type, disp | Typed load: `00mmmttt` (mode 1-7, type 0-4) |
 | `40` | RET | | Return through the activation record at FP ([section 6](#ret-and-retdl-imm8)) |
 | `41` | RETDL | imm8 | RET, then remove imm8 + 1 more words |
+| `49`-`4F` | LDA | mode, disp | Push the address an ST-format operand names, as a far pointer |
 | `80` | CPY | | Push a copy of the top item |
 | `81` | CPYP | | Push copies of the top two items, keeping their order |
 | `82` | DLT | | Delete the top item |
@@ -417,8 +418,8 @@ instruction trap.
 
 ### Addressing modes
 
-ST and LD use the same seven addressing modes. In ST the mode is the low 3
-bits of the opcode; in LD it is bits 2-4:
+ST, LD and LDA use the same seven addressing modes. In ST and LDA the mode
+is the low 3 bits of the opcode; in LD it is bits 2-4:
 
 | Mode | Address | Operand syllables |
 |---|---|---|
@@ -477,6 +478,17 @@ and on any trap the stack and IX are unchanged.
 
 Load Constant (`C0`-`C4`) is in effect a load with an immediate operand,
 and uses the same type codes in its low 3 bits.
+
+### LDA
+
+LDA (Load Effective Address, `49`-`4F`) uses the ST format: the mode in the
+low 3 bits and a displacement for modes 4-7. It pushes the address as a far
+pointer, a double word whose low 24 bits are the address and whose top 8
+bits are 0. It has no type and no side effects: mode 1 does not advance IX,
+and mode 2 adds the index unscaled. For modes 2 and 3 the index or pointer
+is popped and replaced by the far pointer, so mode 3 turns a near pointer
+into a far one. LDA reads no memory except the stack, and flags are not
+changed. `48` is not an instruction.
 
 ### Stack operations (CPY, CPYP, DLT, SWP)
 

@@ -13,6 +13,7 @@
  *   08-3F  LD      typed load: 00mmmttt, mode mmm 1-7, type ttt 0-4
  *   40     RET     return: SP = FP, then pop the activation record there
  *   41     RETDL   RET, then remove imm8 + 1 more words (the arguments)
+ *   49-4F  LDA     push the address an ST-format operand names, as a far pointer
  *   80     CPY     push a copy of the top stack item
  *   81     CPYP    push copies of the top two stack items, keeping their order
  *   82     DLT     delete the top stack item
@@ -944,6 +945,46 @@ static cpu_step_result_t execute_store(cpu_t *cpu, uint8_t opcode)
     return STEP_CONTINUE;
 }
 
+/* ---- Load Effective Address (49-4F) ------------------------------------------
+ *
+ * LDA uses the ST format (mode 1-7 in the low 3 bits, a displacement for
+ * modes 4-7) and pushes the address as a far pointer: a double word whose
+ * low 24 bits are the address and top 8 bits are 0. It has no type and no
+ * side effects: mode 1 does not advance IX, and mode 2 adds the index
+ * unscaled. For modes 2 and 3 the index or pointer is popped and replaced
+ * by the far pointer, so mode 3 turns a near pointer into a far one. No
+ * memory is accessed apart from the stack, and flags are not changed.
+ */
+static cpu_step_result_t execute_load_address(cpu_t *cpu, uint8_t opcode)
+{
+    addressing_mode_t mode = (addressing_mode_t)(opcode & ADDRESSING_MODE_MASK);
+    trap_t trap;
+
+    int32_t displacement;
+    stack_value_t address_operand;
+    cpu_step_result_t operand_result = fetch_address_operands(cpu, mode, &displacement, &address_operand);
+    if (operand_result != STEP_CONTINUE) {
+        return operand_result;
+    }
+
+    /* A size of 1 makes mode 2's index unscaled; mode 1's advance is not applied. */
+    address_wrap_t unused_wrap;
+    virtual_address_t address = effective_address(cpu, mode, displacement, 1, &address_operand, &unused_wrap);
+
+    word_t far_pointer[2];
+    far_pointer[0] = low_word_of(address);
+    far_pointer[1] = high_word_of(address);
+
+    /* Replace the index or pointer (if any) with the far pointer. */
+    word_t new_stack_pointer = (word_t)(cpu->stack_pointer + address_operand.word_count - 2);
+    virtual_address_t new_top = ((virtual_address_t)cpu->stack_selector << 16) | new_stack_pointer;
+    if (!cpu_store_value(cpu, new_top, WRAP_AT_16_BITS, far_pointer, 2, TAG_DOUBLE_WORD, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    cpu->stack_pointer = new_stack_pointer;
+    return STEP_CONTINUE;
+}
+
 /* ---- Load (08-3F) -------------------------------------------------------------
  *
  * Opcodes 00mmmttt (bits from the MSB): mode mmm (1-7) in bits 2-4, type ttt
@@ -1068,6 +1109,9 @@ void isa_initialize(void)
     }
     for (int opcode = 0x08; opcode <= 0x3F; opcode++) {
         opcode_table[opcode] = execute_load;
+    }
+    for (int opcode = 0x49; opcode <= 0x4F; opcode++) {
+        opcode_table[opcode] = execute_load_address;
     }
 
     opcode_table[OPCODE_CPY] = execute_copy;
