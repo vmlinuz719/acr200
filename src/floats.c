@@ -144,6 +144,37 @@ void float_promote(word_tag_t from_tag, const word_t *from_words, word_tag_t to_
     }
 }
 
+void float_convert(word_tag_t from_tag, const word_t *from_words, word_tag_t to_tag, word_t *to_words)
+{
+    /* Widening, and the same type, are handled by promotion. */
+    unsigned from_size = tag_value_size_in_words(from_tag);
+    unsigned to_size = tag_value_size_in_words(to_tag);
+    if (from_size <= to_size) {
+        float_promote(from_tag, from_words, to_tag, to_words);
+        return;
+    }
+
+    /* Narrowing. */
+    if (from_tag == TAG_FLOAT_64 && to_tag == TAG_FLOAT_32) {
+        float32_to_words(f64_to_f32(float64_from_words(from_words)), to_words);
+    } else if (from_tag == TAG_FLOAT_80 && to_tag == TAG_FLOAT_32) {
+        float32_to_words(extF80_to_f32(float80_from_words(from_words)), to_words);
+    } else if (from_tag == TAG_FLOAT_80 && to_tag == TAG_FLOAT_64) {
+        float64_to_words(extF80_to_f64(float80_from_words(from_words)), to_words);
+    }
+}
+
+void float_from_integer(int32_t value, word_tag_t to_tag, word_t *to_words)
+{
+    if (to_tag == TAG_FLOAT_32) {
+        float32_to_words(i32_to_f32(value), to_words);
+    } else if (to_tag == TAG_FLOAT_64) {
+        float64_to_words(i32_to_f64(value), to_words);
+    } else if (to_tag == TAG_FLOAT_80) {
+        float80_to_words(i32_to_extF80(value), to_words);
+    }
+}
+
 void float_arithmetic(float_operation_t operation, word_tag_t tag,
                       const word_t *first, const word_t *second, word_t *result)
 {

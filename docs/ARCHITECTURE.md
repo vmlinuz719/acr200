@@ -186,13 +186,13 @@ the following words of a multi-word value are tagged 15 (invalid).
 - An instruction given incompatible types raises a **type error** trap.
 - The only implicit conversions are:
   - In two-operand integer arithmetic, a source shorter than the
-    destination is sign-extended (an unsigned conversion instruction, **not
-    yet defined**, zero-extends). A word added to a far pointer is
+    destination is sign-extended (CVTLU zero-extends a word instead). A word added to a far pointer is
     therefore treated as signed.
   - A float source is promoted to the destination's float type.
 - Narrowing (a source longer than the destination) is a type error.
 - Mixing integers and floats is a type error; converting between them
-  needs an explicit conversion instruction (**not yet defined**).
+  needs an explicit conversion (CVTW, CVTWU, CVTL, CVTLU, CVTSF, CVTDF,
+  CVTEF).
 
 ## 5. The stack
 
@@ -446,6 +446,10 @@ instruction trap.
 | `C8` | CVTW | | Convert the top item to a signed word; V if it doesn't fit |
 | `C9` | CVTWU | | Convert the top item to an unsigned word; C if it doesn't fit |
 | `CA` | CVTL | | Convert the top item to a signed double word; V if it doesn't fit |
+| `CB` | CVTLU | | Convert the top item to an unsigned double word; C if it doesn't fit |
+| `CC` | CVTSF | | Convert the top item to float32 |
+| `CD` | CVTDF | | Convert the top item to float64 |
+| `CE` | CVTEF | | Convert the top item to float80 |
 | `E0` | NOP | | Do nothing |
 | `F0`-`FF` | CALLF | imm12 | Far call through call gate imm12 (the opcode's low 4 bits are imm12's top 4 bits) |
 
@@ -581,21 +585,38 @@ pair differs only in its lowest opcode bit, which inverts the condition:
   taken and BGEQ and BGTR are not; code that must treat NaNs specially
   tests BVS first.
 
-### Integer conversions (CVTW, CVTWU, CVTL)
+### Integer conversions (CVTW, CVTWU, CVTL, CVTLU)
 
 Each replaces the top item with an integer of its target type:
 
-| Source | CVTW (signed word: −32768 to 32767) | CVTWU (unsigned word: 0 to 65535) | CVTL (double word: −2³¹ to 2³¹−1) |
-|---|---|---|---|
-| word | unchanged | unchanged | sign-extended |
-| double word | low 16 bits; out of range unless the value is in −32768 to 32767 | low 16 bits; out of range unless the high word is 0 | unchanged |
-| float | truncated toward zero (whatever the MCR rounding mode), then saturated to the range; a NaN gives 0 and is out of range | the same, saturating to 0 or FFFF | the same, saturating to 7FFFFFFF or 80000000 |
+| Source | CVTW (signed word: −32768 to 32767) | CVTWU (unsigned word: 0 to 65535) | CVTL (double word: −2³¹ to 2³¹−1) | CVTLU (unsigned double word: 0 to 2³²−1) |
+|---|---|---|---|---|
+| word | unchanged | unchanged | sign-extended | zero-extended |
+| double word | low 16 bits; out of range unless the value is in −32768 to 32767 | low 16 bits; out of range unless the high word is 0 | unchanged | unchanged |
+| float | truncated toward zero (whatever the MCR rounding mode), then saturated to the range; a NaN gives 0 and is out of range | the same, saturating to 0 or FFFF | the same, saturating to 7FFFFFFF or 80000000 | the same, saturating to 0 or FFFFFFFF |
 
-- CVTW and CVTL set **V** if the value was out of range and clear C.
-  CVTWU sets **C** if it was out of range and clears V.
+- The signed conversions (CVTW, CVTL) set **V** if the value was out of
+  range and clear C. The unsigned ones (CVTWU, CVTLU) set **C** if it was
+  out of range and clear V.
+- CVTLU is the zero-extending conversion: an integer source always fits.
 - All set N and Z from the result.
 - No floating-point exception is raised; V or C is the only report.
 - Any other type is a type error. On a trap the stack is unchanged.
+
+### Float conversions (CVTSF, CVTDF, CVTEF)
+
+Each replaces the top item with a float of its target type:
+
+- An integer is taken as signed (a word is sign-extended). A word always
+  converts exactly; a double word converted to float32 may be rounded.
+- A float is widened exactly, copied unchanged if it already has the target
+  type, or narrowed with rounding as the MCR says (an explicit conversion
+  may narrow; only implicit narrowing in arithmetic is a type error).
+- Exceptions are handled as in float arithmetic: recorded in the MCR, and
+  trap 10 (with the stack unchanged) if unmasked. A signalling NaN being
+  widened or narrowed is quieted and raises invalid.
+- N and Z come from the result; V and C are cleared.
+- Any other type is a type error.
 
 ### Stack operations (CPY, CPYP, DLT, SWP)
 
@@ -672,7 +693,7 @@ unchanged.
   - register access (PSW, MCR, PDP, CGTR, IX/ISEL, SP/FP/SSEL)
   - TLB flushing
   - compare-and-swap
-  - other arithmetic, logic and conversions
+  - other arithmetic and logic
 - Formats of the character and BCD slices.
 - Hardware interrupt entry.
 - Starting secondary CPUs; inter-processor interrupts.

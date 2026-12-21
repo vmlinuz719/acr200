@@ -54,6 +54,13 @@ word_t float_operation_end(word_t math_control, bool *trap_needed);
 /* Convert a float to a type at least as wide (float32 -> float64, etc.). */
 void float_promote(word_tag_t from_tag, const word_t *from_words, word_tag_t to_tag, word_t *to_words);
 
+/* Convert a float to any float type, rounding as the MCR says when narrowing.
+   Converting to the same type copies the value unchanged. */
+void float_convert(word_tag_t from_tag, const word_t *from_words, word_tag_t to_tag, word_t *to_words);
+
+/* Convert a signed 32-bit integer to a float type, rounding as the MCR says. */
+void float_from_integer(int32_t value, word_tag_t to_tag, word_t *to_words);
+
 /* result = first (op) second; all three have type `tag`. */
 void float_arithmetic(float_operation_t operation, word_tag_t tag,
                       const word_t *first, const word_t *second, word_t *result);
