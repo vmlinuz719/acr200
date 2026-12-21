@@ -13,6 +13,7 @@
  *   08-3F  LD      typed load: 00mmmttt, mode mmm 1-7, type ttt 0-4
  *   40     RET     return: SP = FP, then pop the activation record there
  *   41     RETDL   RET, then remove imm8 + 1 more words (the arguments)
+ *   42     CALLS   call the procedure whose address is popped off the stack
  *   49-4F  LDA     push the address an ST-format operand names, as a far pointer
  *   80     CPY     push a copy of the top stack item
  *   81     CPYP    push copies of the top two stack items, keeping their order
@@ -50,6 +51,7 @@
 #define OPCODE_NOP   0xE0
 #define OPCODE_RET   0x40
 #define OPCODE_RETDL 0x41
+#define OPCODE_CALLS 0x42
 #define OPCODE_CPY   0x80
 #define OPCODE_CPYP  0x81
 #define OPCODE_DLT   0x82
@@ -234,6 +236,50 @@ static cpu_step_result_t execute_return_and_delete(cpu_t *cpu, uint8_t opcode)
 #define CALL_GATE_CODE_SELECTOR_MASK 0x00FFu
 
 /*
+ * Enter a procedure: the work shared by every call. First `words_to_pop`
+ * words are removed from the stack (a call target taken from the stack),
+ * then an activation record is pushed that returns to the current
+ * CSEL:PC/CB with the caller's FP. FP is set to point at it and execution
+ * continues at procedure_selector:procedure_counter, syllable 0. If
+ * `enter_supervisor` is set, supervisor mode is entered, and SR is set in
+ * the record when that is a change from user mode. Returns false, with *trap
+ * filled in and nothing changed, if the record cannot be pushed.
+ */
+static bool call_procedure(cpu_t *cpu, unsigned words_to_pop, uint8_t procedure_selector,
+                           word_t procedure_counter, bool enter_supervisor, trap_t *trap)
+{
+    activation_record_t record;
+    record.return_program_counter = cpu->program_counter;
+    record.return_frame_pointer = cpu->frame_pointer;
+    record.supervisor_return = enter_supervisor && !cpu_psw_flag(cpu, PSW_SUPERVISOR);
+    record.return_code_byte = cpu_psw_flag(cpu, PSW_CODE_BYTE);
+    record.return_code_selector = cpu->code_selector;
+
+    word_t record_words[ACTIVATION_RECORD_WORDS];
+    activation_record_to_words(&record, record_words);
+
+    /* The record replaces the popped words; write it before moving SP so a
+       fault changes nothing. */
+    word_t new_stack_pointer = (word_t)(cpu->stack_pointer + words_to_pop - ACTIVATION_RECORD_WORDS);
+    virtual_address_t new_top = ((virtual_address_t)cpu->stack_selector << 16) | new_stack_pointer;
+    if (!cpu_store_value(cpu, new_top, WRAP_AT_16_BITS, record_words, ACTIVATION_RECORD_WORDS,
+                         TAG_ACTIVATION_RECORD, trap)) {
+        return false;
+    }
+
+    /* Enter the procedure. Nothing below can trap. */
+    cpu->stack_pointer = new_stack_pointer;
+    cpu->frame_pointer = new_stack_pointer;
+    cpu->code_selector = procedure_selector;
+    cpu->program_counter = procedure_counter;
+    cpu_set_psw_flag(cpu, PSW_CODE_BYTE, false);
+    if (enter_supervisor) {
+        cpu_set_psw_flag(cpu, PSW_SUPERVISOR, true);
+    }
+    return true;
+}
+
+/*
  * Call through gate `gate_index`: the work shared by CALLF and trap entry.
  * The activation record returns to the current CSEL:PC/CB. Returns false,
  * with *trap filled in and nothing changed, if the gate cannot be used or
@@ -260,31 +306,8 @@ static bool enter_call_gate(cpu_t *cpu, unsigned gate_index, trap_t *trap)
     }
 
     bool privileged_gate = gate_index >= CALL_GATE_FIRST_PRIVILEGED;
-    bool entering_supervisor = privileged_gate && !cpu_psw_flag(cpu, PSW_SUPERVISOR);
-
-    /* Push the activation record for the return. */
-    activation_record_t record;
-    record.return_program_counter = cpu->program_counter;
-    record.return_frame_pointer = cpu->frame_pointer;
-    record.supervisor_return = entering_supervisor;
-    record.return_code_byte = cpu_psw_flag(cpu, PSW_CODE_BYTE);
-    record.return_code_selector = cpu->code_selector;
-
-    word_t record_words[ACTIVATION_RECORD_WORDS];
-    activation_record_to_words(&record, record_words);
-    if (!cpu_push_value(cpu, record_words, ACTIVATION_RECORD_WORDS, TAG_ACTIVATION_RECORD, trap)) {
-        return false;
-    }
-
-    /* Enter the procedure. Nothing below can trap. */
-    cpu->frame_pointer = cpu->stack_pointer;
-    cpu->code_selector = (uint8_t)(procedure_control.value & CALL_GATE_CODE_SELECTOR_MASK);
-    cpu->program_counter = procedure_counter.value;
-    cpu_set_psw_flag(cpu, PSW_CODE_BYTE, false);
-    if (privileged_gate) {
-        cpu_set_psw_flag(cpu, PSW_SUPERVISOR, true);
-    }
-    return true;
+    uint8_t procedure_selector = (uint8_t)(procedure_control.value & CALL_GATE_CODE_SELECTOR_MASK);
+    return call_procedure(cpu, 0, procedure_selector, procedure_counter.value, privileged_gate, trap);
 }
 
 static cpu_step_result_t execute_call_far(cpu_t *cpu, uint8_t opcode)
@@ -945,6 +968,40 @@ static cpu_step_result_t execute_store(cpu_t *cpu, uint8_t opcode)
     return STEP_CONTINUE;
 }
 
+/* ---- Call through the stack (42) ----------------------------------------------
+ *
+ * CALLS pops the call target and calls it: a word is the PC of a procedure
+ * in the current CSEL, a double word a far address (its low 24 bits). The
+ * activation record takes the target's place on the stack and returns to
+ * the syllable after the CALLS, with the caller's FP and CSEL. Privilege is
+ * not changed, so SR is never set. Any other type as the target is a type
+ * error. Flags are not changed; on any trap nothing is changed.
+ */
+static cpu_step_result_t execute_call_stack(cpu_t *cpu, uint8_t opcode)
+{
+    (void)opcode;
+    stack_value_t target;
+    trap_t trap;
+
+    if (!cpu_read_stack_value(cpu, 0, target.words, &target.word_count, &target.tag, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    if (!is_integer_type(target.tag)) {
+        return raise_type_error(cpu);
+    }
+
+    uint8_t procedure_selector = cpu->code_selector;
+    word_t procedure_counter = target.words[0];
+    if (target.word_count == 2) {
+        procedure_selector = (uint8_t)(target.words[1] & 0xFFu);
+    }
+
+    if (!call_procedure(cpu, target.word_count, procedure_selector, procedure_counter, false, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    return STEP_CONTINUE;
+}
+
 /* ---- Load Effective Address (49-4F) ------------------------------------------
  *
  * LDA uses the ST format (mode 1-7 in the low 3 bits, a displacement for
@@ -1103,6 +1160,7 @@ void isa_initialize(void)
     opcode_table[OPCODE_NOP] = execute_nop;
     opcode_table[OPCODE_RET] = execute_return;
     opcode_table[OPCODE_RETDL] = execute_return_and_delete;
+    opcode_table[OPCODE_CALLS] = execute_call_stack;
 
     for (int opcode = 0x01; opcode <= 0x07; opcode++) {
         opcode_table[opcode] = execute_store;

@@ -278,6 +278,20 @@ entry *n* is at CGTR's page address + 2*n*.
 The stack is not switched. Flags are not changed. If anything traps,
 nothing is changed.
 
+### CALLS
+
+CALLS pops the call target and calls it:
+
+- a **word** is the PC of a procedure in the current CSEL;
+- a **double word** is a far address (its low 24 bits).
+
+It then works like CALLF: the activation record takes the target's place on
+the stack (returning to the syllable after the CALLS, with the caller's FP
+and CSEL), FP points at it, and execution continues at the target, syllable
+0. CALLS does not change privilege, so SR is never set. Any other type as
+the target is a type error. Flags are not changed; on any trap nothing is
+changed.
+
 ### RET and RETDL imm8
 
 1. Set SP to FP, discarding anything above the current frame.
@@ -409,6 +423,7 @@ instruction trap.
 | `08`-`3F` | LD | mode, type, disp | Typed load: `00mmmttt` (mode 1-7, type 0-4) |
 | `40` | RET | | Return through the activation record at FP ([section 6](#ret-and-retdl-imm8)) |
 | `41` | RETDL | imm8 | RET, then remove imm8 + 1 more words |
+| `42` | CALLS | | Pop a word or far pointer and call that procedure ([section 6](#calls)) |
 | `49`-`4F` | LDA | mode, disp | Push the address an ST-format operand names, as a far pointer |
 | `80` | CPY | | Push a copy of the top item |
 | `81` | CPYP | | Push copies of the top two items, keeping their order |
@@ -599,7 +614,6 @@ unchanged.
 - Instructions for:
   - branches and jumps (branch targets carry into CSEL; the offset
     encoding is open)
-  - near calls
   - register access (PSW, MCR, PDP, CGTR, IX/ISEL, SP/FP/SSEL)
   - TLB flushing
   - compare-and-swap
