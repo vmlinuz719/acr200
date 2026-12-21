@@ -33,6 +33,8 @@
  *   C3     LDCDF   push an inline IEEE binary64 constant    tag float64
  *   C4     LDCEF   push an inline 80-bit extended constant  tag float80 (x87 layout)
  *   C5-C7          reserved
+ *   C8     CVTW    convert the top item to a signed word (V if it doesn't fit)
+ *   C9     CVTWU   convert the top item to an unsigned word (C if it doesn't fit)
  *   E0     NOP     do nothing
  *   F0-FF  CALLF   far call through the call gate table (imm12)
  * Every other opcode is an illegal instruction.
@@ -70,6 +72,8 @@
 #define OPCODE_LDCSF 0xC2
 #define OPCODE_LDCDF 0xC3
 #define OPCODE_LDCEF 0xC4
+#define OPCODE_CVTW  0xC8
+#define OPCODE_CVTWU 0xC9
 
 /* Longest inline constant: an 80-bit float, 5 words. */
 #define MAXIMUM_CONSTANT_WORDS MAXIMUM_STACK_VALUE_WORDS
@@ -1236,6 +1240,93 @@ static cpu_step_result_t execute_load(cpu_t *cpu, uint8_t opcode)
     return STEP_CONTINUE;
 }
 
+/* ---- Conversions (C8-C9) -------------------------------------------------------
+ *
+ * CVTW and CVTWU replace the top item with a word.
+ *
+ *   Source        CVTW (signed, -32768..32767)     CVTWU (unsigned, 0..65535)
+ *   word          unchanged                        unchanged
+ *   double word   low 16 bits; out of range if     low 16 bits; out of range if
+ *                 not in -32768..32767             the high word is not 0
+ *   float         truncated toward zero (whatever the MCR says), then
+ *                 saturated to the range; a NaN gives 0 and is out of range
+ *
+ * CVTW sets V if the value was out of range and clears C; CVTWU sets C if it
+ * was out of range and clears V. Both set N and Z from the result. No
+ * floating-point exception is raised. Any other type is a type error. On a
+ * trap the stack is unchanged.
+ */
+static cpu_step_result_t convert_to_word(cpu_t *cpu, bool unsigned_result)
+{
+    stack_value_t value;
+    trap_t trap;
+    if (!cpu_read_stack_value(cpu, 0, value.words, &value.word_count, &value.tag, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+
+    int64_t minimum = unsigned_result ? 0 : -32768;
+    int64_t maximum = unsigned_result ? 65535 : 32767;
+    word_t result = 0;
+    bool out_of_range = false;
+
+    if (value.tag == TAG_WORD) {
+        result = value.words[0];
+    } else if (value.tag == TAG_DOUBLE_WORD) {
+        uint32_t number = integer_value_of(&value);
+        result = low_word_of(number);
+        if (unsigned_result) {
+            out_of_range = high_word_of(number) != 0;
+        } else {
+            int32_t signed_number = (int32_t)number;
+            out_of_range = signed_number < minimum || signed_number > maximum;
+        }
+    } else if (is_float_type(value.tag)) {
+        int64_t number;
+        if (!float_truncate_to_integer(value.tag, value.words, &number)) {
+            number = 0; /* NaN */
+            out_of_range = true;
+        } else if (number < minimum) {
+            number = minimum;
+            out_of_range = true;
+        } else if (number > maximum) {
+            number = maximum;
+            out_of_range = true;
+        }
+        result = (word_t)(number & 0xFFFF);
+    } else {
+        return raise_type_error(cpu);
+    }
+
+    /* Replace the value with the word: write it first, then move SP. */
+    word_t new_stack_pointer = (word_t)(cpu->stack_pointer + value.word_count - 1);
+    virtual_address_t new_top = ((virtual_address_t)cpu->stack_selector << 16) | new_stack_pointer;
+    if (!cpu_store_value(cpu, new_top, WRAP_AT_16_BITS, &result, 1, TAG_WORD, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    cpu->stack_pointer = new_stack_pointer;
+
+    bool negative = (result & 0x8000u) != 0;
+    bool zero = result == 0;
+    if (unsigned_result) {
+        set_arithmetic_flags(cpu, negative, zero, false, out_of_range);
+    } else {
+        set_arithmetic_flags(cpu, negative, zero, out_of_range, false);
+    }
+    return STEP_CONTINUE;
+}
+
+static cpu_step_result_t execute_convert_word(cpu_t *cpu, uint8_t opcode)
+{
+    (void)opcode;
+    return convert_to_word(cpu, false);
+}
+
+static cpu_step_result_t execute_convert_word_unsigned(cpu_t *cpu, uint8_t opcode)
+{
+    (void)opcode;
+    return convert_to_word(cpu, true);
+}
+
 /* ---- Load Constant (C0-C4) ----------------------------------------------- */
 
 /* The type each Load Constant opcode pushes is its low 3 bits, coded as for
@@ -1310,6 +1401,8 @@ void isa_initialize(void)
     opcode_table[OPCODE_LDCSF] = execute_load_constant;
     opcode_table[OPCODE_LDCDF] = execute_load_constant;
     opcode_table[OPCODE_LDCEF] = execute_load_constant;
+    opcode_table[OPCODE_CVTW] = execute_convert_word;
+    opcode_table[OPCODE_CVTWU] = execute_convert_word_unsigned;
 
     /* CALLF takes all of F0-FF: the low 4 bits are part of its operand. */
     for (int opcode = 0xF0; opcode <= 0xFF; opcode++) {

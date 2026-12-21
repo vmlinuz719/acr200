@@ -199,7 +199,8 @@ void float_negate(word_tag_t tag, word_t *words)
     words[last_word] ^= 0x8000u;
 }
 
-void float_classify(word_tag_t tag, const word_t *words, bool *negative, bool *zero)
+/* Sign, NaN and zero tests on a float's bits. */
+static void classify_bits(word_tag_t tag, const word_t *words, bool *sign_out, bool *nan_out, bool *zero_out)
 {
     bool sign = false;
     bool is_nan = false;
@@ -228,6 +229,53 @@ void float_classify(word_tag_t tag, const word_t *words, bool *negative, bool *z
         is_zero = exponent == 0 && value.signif == 0;
     }
 
+    *sign_out = sign;
+    *nan_out = is_nan;
+    *zero_out = is_zero;
+}
+
+void float_classify(word_tag_t tag, const word_t *words, bool *negative, bool *zero)
+{
+    bool sign;
+    bool is_nan;
+    classify_bits(tag, words, &sign, &is_nan, zero);
     *negative = sign && !is_nan;
-    *zero = is_zero;
+}
+
+bool float_is_nan(word_tag_t tag, const word_t *words)
+{
+    bool sign;
+    bool is_nan;
+    bool is_zero;
+    classify_bits(tag, words, &sign, &is_nan, &is_zero);
+    return is_nan;
+}
+
+bool float_truncate_to_integer(word_tag_t tag, const word_t *words, int64_t *value)
+{
+    bool sign;
+    bool is_nan;
+    bool is_zero;
+    classify_bits(tag, words, &sign, &is_nan, &is_zero);
+    if (is_nan) {
+        return false;
+    }
+
+    softfloat_exceptionFlags = 0;
+    int64_t result = 0;
+    if (tag == TAG_FLOAT_32) {
+        result = f32_to_i64(float32_from_words(words), softfloat_round_minMag, false);
+    } else if (tag == TAG_FLOAT_64) {
+        result = f64_to_i64(float64_from_words(words), softfloat_round_minMag, false);
+    } else if (tag == TAG_FLOAT_80) {
+        result = extF80_to_i64(float80_from_words(words), softfloat_round_minMag, false);
+    }
+
+    /* Out of range: SoftFloat's x86-style result does not say which way, so
+       saturate by the float's sign. */
+    if ((softfloat_exceptionFlags & softfloat_flag_invalid) != 0) {
+        result = sign ? INT64_MIN : INT64_MAX;
+    }
+    *value = result;
+    return true;
 }

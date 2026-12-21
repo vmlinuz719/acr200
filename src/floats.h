@@ -72,4 +72,13 @@ void float_negate(word_tag_t tag, word_t *words);
 /* Sign and zero tests for the N and Z flags. A NaN is never negative. */
 void float_classify(word_tag_t tag, const word_t *words, bool *negative, bool *zero);
 
+bool float_is_nan(word_tag_t tag, const word_t *words);
+
+/*
+ * Convert a float to an integer, rounding toward zero whatever the MCR
+ * says, and saturating at the limits of int64_t. Returns false for a NaN.
+ * SoftFloat's exception flags are left in an undefined state.
+ */
+bool float_truncate_to_integer(word_tag_t tag, const word_t *words, int64_t *value);
+
 #endif /* FLOATS_H */

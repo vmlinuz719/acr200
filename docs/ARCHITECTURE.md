@@ -443,6 +443,8 @@ instruction trap.
 | `C3` | LDCDF | immF64 | Push a float64 constant |
 | `C4` | LDCEF | immF80 | Push a float80 constant (x87 layout) |
 | `C5`-`C7` | | | Reserved |
+| `C8` | CVTW | | Convert the top item to a signed word; V if it doesn't fit |
+| `C9` | CVTWU | | Convert the top item to an unsigned word; C if it doesn't fit |
 | `E0` | NOP | | Do nothing |
 | `F0`-`FF` | CALLF | imm12 | Far call through call gate imm12 (the opcode's low 4 bits are imm12's top 4 bits) |
 
@@ -577,6 +579,22 @@ pair differs only in its lowest opcode bit, which inverts the condition:
 - After a **float** CMP, V means unordered (a NaN). Then BLSS and BLEQ are
   taken and BGEQ and BGTR are not; code that must treat NaNs specially
   tests BVS first.
+
+### CVTW and CVTWU
+
+Both replace the top item with a word:
+
+| Source | CVTW (signed: −32768 to 32767) | CVTWU (unsigned: 0 to 65535) |
+|---|---|---|
+| word | unchanged | unchanged |
+| double word | low 16 bits; out of range unless the value is in −32768 to 32767 | low 16 bits; out of range unless the high word is 0 |
+| float | truncated toward zero (whatever the MCR rounding mode), then saturated to the range; a NaN gives 0 and is out of range | the same, saturating to 0 or FFFF |
+
+- CVTW sets **V** if the value was out of range and clears C. CVTWU sets
+  **C** if it was out of range and clears V.
+- Both set N and Z from the resulting word.
+- No floating-point exception is raised; V or C is the only report.
+- Any other type is a type error. On a trap the stack is unchanged.
 
 ### Stack operations (CPY, CPYP, DLT, SWP)
 
