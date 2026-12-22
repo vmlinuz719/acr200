@@ -61,6 +61,20 @@ build/%.o: src/%.c
 $(SOFTFLOAT_LIBRARY):
 	$(MAKE) -C $(SOFTFLOAT_BUILD_DIR) SOFTFLOAT_OPTS="$(SOFTFLOAT_BUILD_OPTIONS)"
 
+# ---- Tests --------------------------------------------------------------------
+#
+# Each tests/test_*.py drives the emulator through its console and prints a
+# summary line. "make test" runs them all and fails if any suite fails.
+PYTHON ?= python3
+TEST_SUITES = $(sort $(wildcard tests/test_*.py))
+
+test: acr200
+	@failed=0; \
+	for suite in $(TEST_SUITES); do \
+		$(PYTHON) -B $$suite ./acr200 || failed=1; \
+	done; \
+	exit $$failed
+
 # "clean" removes the emulator's own build; "distclean" also removes SoftFloat's.
 clean:
 	rm -rf build acr200
@@ -68,6 +82,6 @@ clean:
 distclean: clean
 	$(MAKE) -C $(SOFTFLOAT_BUILD_DIR) clean
 
-.PHONY: clean distclean
+.PHONY: test clean distclean
 
 -include $(DEPENDENCIES)

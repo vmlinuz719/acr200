@@ -5,3 +5,6 @@
 # Local design notes, not published
 /instructions_1.txt
 /claude.resume
+
+# Python bytecode from running a test suite directly
+__pycache__/

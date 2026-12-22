@@ -26,17 +26,39 @@ The configuration file is executed like `do <file>`, then commands are read
 from the prompt. Type `help` for the command list. While the machine runs,
 keystrokes go to the console TTY; **Ctrl-E** returns to the prompt.
 
+## Testing
+
+    make test
+
+builds the emulator and runs every suite in `tests/` (needs Python 3). Each
+suite drives the emulator through its console, one fresh process per case,
+checks the results against a reference written in Python, and prints a
+summary line; `make test` fails if any case does. A single suite runs with
+`python3 tests/test_operations.py ./acr200`.
+
+| Suite | Covers |
+|-------|--------|
+| `test_operations.py` | Stack, arithmetic and logic (`80`-`90`) on every type, flags, type errors |
+| `test_branches.py` | BR and the conditional branches against all 16 flag combinations |
+| `test_loops.py` | SOBGTR and AOBLEQ: counters, displacements, flags, branching |
+| `test_conversions.py` | CVTW to CVTEF: truncation, saturation, rounding, exceptions, the floating-point trap |
+| `test_fibonacci.py` | The example in `examples/fib.ini`, for n = 0 to 47 |
+| `test_interrupt_stack.py` | Traps, system calls, hardware interrupts, nested traps and double faults |
+
+`tests/acr200.py` holds the shared helpers: typed values, program building,
+running the emulator and parsing what it prints.
+
 ## Source layout
 
 | File | Contents |
 |------|----------|
 | `src/acr200.h` | Basic types, architectural constants, tags, `WORD_BIT()` |
 | `src/floats.c` | IEEE float values in memory (x87 layout for float80) to and from SoftFloat types |
-| `src/activation.c` | Activation record layout (pack and unpack) |
+| `src/activation.c` | Activation and interrupt record layouts (pack and unpack) |
 | `src/memory.c` | Physical memory (word + tag in one atomic cell), I/O page dispatch, DMA, compare-and-swap |
 | `src/mmu.c` | Two-level page translation and per-CPU TLB |
 | `src/cpu.c` | CPU state, instruction cycle, CPU threads, memory access through the MMU |
-| `src/isa.c` | Instruction set, trap entry (interrupt entry still a placeholder) |
+| `src/isa.c` | Instruction set, trap and interrupt entry |
 | `src/interrupt.c` | Interrupt controller and routing between CPUs |
 | `src/device.c` | Common device interface, registry, I/O page map, device threads |
 | `src/machine.c` | The machine as a whole: run/stop control, breakpoints |
