@@ -8,6 +8,7 @@
 -pthread
 -Isrc
 -Ithird_party/berkeley-softfloat-3/source/include
+-Ithird_party/berkeley-softfloat-3/source/8086-SSE
 -DSOFTFLOAT_FAST_INT64
 -DLITTLEENDIAN
 -DTHREAD_LOCAL=_Thread_local

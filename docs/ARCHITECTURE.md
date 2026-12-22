@@ -221,7 +221,7 @@ the following words of a multi-word value are tagged 15 (invalid).
   not defined yet).
 - Only call and return instructions may handle **activation and interrupt
   records**:
-  ST and every instruction in `80`-`90` give a type error on one.
+  ST and every instruction in `80`-`91` give a type error on one.
 
 ## 6. Procedure calls
 
@@ -497,8 +497,8 @@ FP ->  FP+0 .. FP+5   interrupt record  (tag 8)
 To retry a trapping instruction (after mapping a missing page, for
 example) or to resume an interrupted program, the handler returns with
 **RET**. The information is discarded with the rest of the interrupt
-stack frame. Future handlers may instead kill the task, or push a deferred
-trap handler (**not yet defined**).
+stack frame. What else a handler does, such as ending the task, is up to
+the operating system.
 
 Because a trap from user mode switches stacks, a stack overflow on the
 user's stack can be handled normally: its handler runs on the interrupt
@@ -616,6 +616,7 @@ instruction trap.
 | `8E` | XOR | | Pop the source and XOR it into the next item down |
 | `8F` | CMP | | Compare the next item down with the source; pop both, keep only the flags |
 | `90` | MUL | | Pop the source and multiply the next item down by it |
+| `91` | FMAD | | Multiply the top two items and add the product to the third; pop the top two |
 | `C0` | LDCW | imm16 | Push a word constant |
 | `C1` | LDCL | imm32 | Push a double word constant |
 | `C2` | LDCSF | immF32 | Push a float32 constant |
@@ -918,6 +919,41 @@ results and traps work as for ADD.
 - Floats: IEEE multiply under the MCR rules
   ([section 8](#8-floating-point)).
 
+### FMAD
+
+FMAD (fused multiply-add) works like MUL followed by ADD. The stack holds
+the **addend**, the **multiplicand** and, on top, the **multiplier**:
+
+    before:  ... addend  multiplicand  multiplier   (top)
+    after:   ... addend + multiplicand × multiplier
+
+The result replaces the addend and keeps its type; the multiplicand and
+multiplier are popped. On any trap, including a type error, the stack is
+unchanged.
+
+- Types, as MUL then ADD would need them: the multiplier may be no wider
+  than the multiplicand, and the multiplicand no wider than the addend.
+  All three must be integers or all three floats; anything else is a type
+  error.
+- **Integers**: the product is computed as MUL computes it, at the
+  multiplicand's width (a word multiplier sign-extended), then
+  sign-extended to the addend's width and added as ADD adds. N and Z come
+  from the result. V is set if the multiply or the add overflowed as
+  signed numbers, and C if either overflowed as unsigned numbers, so an
+  overflowing product is never lost.
+- **Floats**: the multiplicand and multiplier are promoted to the addend's
+  type, then addend + multiplicand × multiplier is computed exactly and
+  **rounded once** (IEEE 754 fusedMultiplyAdd), under the MCR rules
+  ([section 8](#8-floating-point)). The result can therefore differ from
+  MUL then ADD, which rounds twice. All three float formats are fused,
+  float80 included.
+  - ∞ × 0, and an infinite product added to an infinity of the opposite
+    sign, raise invalid and give the default NaN.
+  - NaN operands propagate x86-style, the multiplicand checked first, then
+    the multiplier, then the addend.
+  - An exactly zero result is +0 (−0 when rounding toward minus infinity),
+    unless the product and the addend are zeros of the same sign.
+
 ### AND, OR, XOR
 
 Bitwise logic on integers, with ADD's operands and width rules: a word
@@ -978,8 +1014,8 @@ unchanged.
   - register access (PSW, MCR, PDP, CGTR, ISSEL:ISP, IX/ISEL, SP/FP/SSEL)
   - TLB flushing
   - compare-and-swap
-  - multiplication, division and shifts
+  - division and shifts
 - Formats of the character and BCD slices.
 - Starting secondary CPUs; inter-processor interrupts.
 - Hardware multitasking.
-- Recovering a double-faulted CPU, and deferred trap handlers.
+- Recovering a double-faulted CPU.

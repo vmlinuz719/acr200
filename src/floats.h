@@ -67,6 +67,13 @@ void float_arithmetic(float_operation_t operation, word_tag_t tag,
                       const word_t *first, const word_t *second, word_t *result);
 
 /*
+ * result = first * second + addend, rounded once (IEEE fusedMultiplyAdd);
+ * all four have type `tag`.
+ */
+void float_multiply_add(word_tag_t tag, const word_t *first, const word_t *second,
+                        const word_t *addend, word_t *result);
+
+/*
  * IEEE comparison of two floats of type `tag`. Exactly one of *less, *equal,
  * *greater and *unordered (a NaN operand) is set. +0 and -0 are equal. Only
  * a signalling NaN raises an exception (invalid).

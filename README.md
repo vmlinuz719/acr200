@@ -39,6 +39,7 @@ summary line; `make test` fails if any case does. A single suite runs with
 | Suite | Covers |
 |-------|--------|
 | `test_operations.py` | Stack, arithmetic and logic (`80`-`90`) on every type, flags, type errors |
+| `test_multiply_add.py` | FMAD: integers, special values, and random floats in every rounding mode against an exact reference |
 | `test_branches.py` | BR and the conditional branches against all 16 flag combinations |
 | `test_loops.py` | SOBGTR and AOBLEQ: counters, displacements, flags, branching |
 | `test_conversions.py` | CVTW to CVTEF: truncation, saturation, rounding, exceptions, the floating-point trap |
@@ -54,6 +55,7 @@ running the emulator and parsing what it prints.
 |------|----------|
 | `src/acr200.h` | Basic types, architectural constants, tags, `WORD_BIT()` |
 | `src/floats.c` | IEEE float values in memory (x87 layout for float80) to and from SoftFloat types |
+| `src/float80_multiply_add.c` | Fused multiply-add for float80, which SoftFloat lacks |
 | `src/activation.c` | Activation and interrupt record layouts (pack and unpack) |
 | `src/memory.c` | Physical memory (word + tag in one atomic cell), I/O page dispatch, DMA, compare-and-swap |
 | `src/mmu.c` | Two-level page translation and per-CPU TLB |

@@ -28,6 +28,12 @@ SOFTFLOAT_BUILD_OPTIONS = -DSOFTFLOAT_ROUND_ODD -DINLINE_LEVEL=5 -DSOFTFLOAT_FAS
 
 CFLAGS += $(SOFTFLOAT_CFLAGS)
 
+# float80_multiply_add.c uses SoftFloat's internal rounding and NaN routines,
+# so it also needs the headers of the specialization the library was built
+# with (8086-SSE: x86 NaN rules, for Linux-x86_64-GCC and most other builds).
+SOFTFLOAT_SPECIALIZATION ?= 8086-SSE
+build/float80_multiply_add.o: CFLAGS += -I$(SOFTFLOAT_DIR)/source/$(SOFTFLOAT_SPECIALIZATION)
+
 # ---- ACR 200 --------------------------------------------------------------------
 
 SOURCES = \
@@ -43,6 +49,7 @@ SOURCES = \
 	src/util.c \
 	src/tags.c \
 	src/floats.c \
+	src/float80_multiply_add.c \
 	src/activation.c \
 	src/devices/tty.c \
 	src/devices/rtc.c \

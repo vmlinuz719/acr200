@@ -38,6 +38,7 @@
  *   8E     XOR     pop the top item and XOR it into the next one down
  *   8F     CMP     like SUB, but keep only the flags: both operands are popped
  *   90     MUL     pop the top item and multiply the next one down by it
+ *   91     FMAD    multiply the top two items and add the product to the third
  *   C0     LDCW    push an inline word constant             tag word
  *   C1     LDCL    push an inline double word constant      tag double word
  *   C2     LDCSF   push an inline IEEE binary32 constant    tag float32
@@ -97,6 +98,7 @@
 #define OPCODE_XOR   0x8E
 #define OPCODE_CMP   0x8F
 #define OPCODE_MUL   0x90
+#define OPCODE_FMAD  0x91
 #define OPCODE_LDCW  0xC0
 #define OPCODE_LDCL  0xC1
 #define OPCODE_LDCSF 0xC2
@@ -612,7 +614,7 @@ static cpu_step_result_t execute_swap(cpu_t *cpu, uint8_t opcode)
     return STEP_CONTINUE;
 }
 
-/* ---- Arithmetic and logic (82-86, 8A-90) ----------------------------------
+/* ---- Arithmetic and logic (82-86, 8A-91) ----------------------------------
  *
  * Two-operand instructions (ADD, SUB, AND, OR, XOR, CMP); the one-operand
  * ones (INC, DEC, COM, NEG, TST) are further down.
@@ -1032,6 +1034,87 @@ static cpu_step_result_t execute_multiply(cpu_t *cpu, uint8_t opcode)
 {
     (void)opcode;
     return two_operand_instruction(cpu, OPERATION_MULTIPLY);
+}
+
+/*
+ * FMAD: the stack holds the addend, the multiplicand and, on top, the
+ * multiplier. The result, addend + multiplicand * multiplier, replaces the
+ * addend; the other two are popped. It works as MUL then ADD would: the
+ * multiplier may be no wider than the multiplicand, the multiplicand no
+ * wider than the addend, and all three must be integers or all floats.
+ */
+static cpu_step_result_t integer_multiply_add(cpu_t *cpu, const stack_value_t *multiplier,
+                                              const stack_value_t *multiplicand, const stack_value_t *addend)
+{
+    /*
+     * The product is kept at the multiplicand's width, as MUL keeps it, then
+     * added at the addend's width. V and C report an overflow in either step.
+     */
+    unsigned product_bits = multiplicand->word_count * 16;
+    unsigned sum_bits = addend->word_count * 16;
+    integer_result_t product = multiply_integers(integer_value_of(multiplicand),
+                                                 sign_extend_to(multiplier, product_bits), product_bits);
+
+    uint32_t widened_product = product.number;
+    if (product_bits < sum_bits) {
+        widened_product = (uint32_t)sign_extend_number(product.number, product_bits) & width_mask_for(sum_bits);
+    }
+    integer_result_t sum = add_integers(integer_value_of(addend), widened_product, 0, sum_bits);
+    sum.overflow = sum.overflow || product.overflow;
+    sum.carry = sum.carry || product.carry;
+
+    unsigned words_to_pop = multiplier->word_count + multiplicand->word_count;
+    return finish_integer_result(cpu, words_to_pop, addend, &sum);
+}
+
+/* Float FMAD: one rounding, after promoting both factors to the addend's type. */
+static cpu_step_result_t float_multiply_add_instruction(cpu_t *cpu, const stack_value_t *multiplier,
+                                                        const stack_value_t *multiplicand,
+                                                        const stack_value_t *addend)
+{
+    stack_value_t result;
+    result.tag = addend->tag;
+    result.word_count = addend->word_count;
+
+    float_operation_begin(cpu->math_control);
+    word_t promoted_multiplicand[MAXIMUM_STACK_VALUE_WORDS];
+    word_t promoted_multiplier[MAXIMUM_STACK_VALUE_WORDS];
+    float_promote(multiplicand->tag, multiplicand->words, addend->tag, promoted_multiplicand);
+    float_promote(multiplier->tag, multiplier->words, addend->tag, promoted_multiplier);
+    float_multiply_add(addend->tag, promoted_multiplicand, promoted_multiplier, addend->words, result.words);
+
+    unsigned words_to_pop = multiplier->word_count + multiplicand->word_count;
+    return finish_float_result(cpu, words_to_pop, &result);
+}
+
+static cpu_step_result_t execute_fused_multiply_add(cpu_t *cpu, uint8_t opcode)
+{
+    (void)opcode;
+    stack_value_t multiplier;
+    stack_value_t multiplicand;
+    stack_value_t addend;
+    trap_t trap;
+
+    if (!read_two_operands(cpu, &multiplier, &multiplicand, &trap)
+        || !cpu_read_stack_value(cpu, multiplier.word_count + multiplicand.word_count, addend.words,
+                                 &addend.word_count, &addend.tag, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+
+    if (multiplier.word_count > multiplicand.word_count || multiplicand.word_count > addend.word_count) {
+        return raise_type_error(cpu); /* narrowing */
+    }
+    bool all_integers = is_integer_type(multiplier.tag) && is_integer_type(multiplicand.tag)
+                        && is_integer_type(addend.tag);
+    bool all_floats = is_float_type(multiplier.tag) && is_float_type(multiplicand.tag)
+                      && is_float_type(addend.tag);
+    if (all_integers) {
+        return integer_multiply_add(cpu, &multiplier, &multiplicand, &addend);
+    }
+    if (all_floats) {
+        return float_multiply_add_instruction(cpu, &multiplier, &multiplicand, &addend);
+    }
+    return raise_type_error(cpu);
 }
 
 /* CMP: compare the destination with the source, pop both, keep the flags. */
@@ -2007,6 +2090,7 @@ void isa_initialize(void)
     opcode_table[OPCODE_XOR] = execute_xor;
     opcode_table[OPCODE_CMP] = execute_compare;
     opcode_table[OPCODE_MUL] = execute_multiply;
+    opcode_table[OPCODE_FMAD] = execute_fused_multiply_add;
 
     opcode_table[OPCODE_LDCW] = execute_load_constant;
     opcode_table[OPCODE_LDCL] = execute_load_constant;

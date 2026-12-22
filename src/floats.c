@@ -5,6 +5,7 @@
 #include "floats.h"
 
 #include "cpu.h"
+#include "float80_multiply_add.h"
 
 /* Join `word_count` words, least significant first, into one number. */
 static uint64_t join_word_sequence(const word_t *words, unsigned word_count)
@@ -192,6 +193,24 @@ void float_arithmetic(float_operation_t operation, word_tag_t tag,
         extFloat80_t a = float80_from_words(first);
         extFloat80_t b = float80_from_words(second);
         extFloat80_t answer = operation == FLOAT_MULTIPLY ? extF80_mul(a, b) : extF80_add(a, b);
+        float80_to_words(answer, result);
+    }
+}
+
+void float_multiply_add(word_tag_t tag, const word_t *first, const word_t *second,
+                        const word_t *addend, word_t *result)
+{
+    if (tag == TAG_FLOAT_32) {
+        float32_t answer = f32_mulAdd(float32_from_words(first), float32_from_words(second),
+                                      float32_from_words(addend));
+        float32_to_words(answer, result);
+    } else if (tag == TAG_FLOAT_64) {
+        float64_t answer = f64_mulAdd(float64_from_words(first), float64_from_words(second),
+                                      float64_from_words(addend));
+        float64_to_words(answer, result);
+    } else if (tag == TAG_FLOAT_80) {
+        extFloat80_t answer = float80_multiply_add(float80_from_words(first), float80_from_words(second),
+                                                   float80_from_words(addend));
         float80_to_words(answer, result);
     }
 }
