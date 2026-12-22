@@ -52,13 +52,13 @@ typedef uint32_t virtual_address_t;  /* 24 significant bits */
  * The memory system, the MMU, devices and DMA never check them. A store
  * always overwrites the tags of the words it writes with the stored value's
  * type (see cpu_store_value). Words that
- * come from outside the CPU (DMA, the console's deposit and load) are
- * tagged TAG_WORD.
+ * come from outside the CPU (DMA, the console's load, and its deposit
+ * unless given a tag) are tagged TAG_WORD.
  *
  * Floats are IEEE 754 (binary32, binary64 and 80-bit extended), computed
  * with Berkeley SoftFloat (third_party/berkeley-softfloat-3). The formats of
- * the two slices are not defined yet; activation records are described in
- * activation.h.
+ * the two slices are not defined yet; activation and interrupt records are
+ * described in activation.h.
  */
 typedef enum {
     TAG_WORD              = 0x0, /* 16-bit word or near pointer */

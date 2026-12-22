@@ -25,6 +25,7 @@ INTERRUPT_STACK_SEGMENT = 2
 USER_FRAME_POINTER = 0x1234
 
 CLOCK_VECTOR = 0x44
+SYSTEM_CALL_GATE = 0x20  # gate 2080, as in the system call example in docs/ARCHITECTURE.md
 CLOCK_LEVEL = 6
 CLOCK_CONTROL_ADDRESS = 0xFF010
 CLOCK_RELOAD_ADDRESS = 0xFF011
@@ -72,7 +73,7 @@ def common_setup():
     commands += gate_commands(TRAP_TYPE_ERROR, 0x0310)
     commands += gate_commands(9, 0x0330)                      # call gate not present or not callable
     commands += gate_commands(10, 0x0320, callable_gate=True)  # also a software trap: CALLF 2058
-    commands += gate_commands(12, 0x0400, callable_gate=True)  # a system call: CALLF 2060
+    commands += gate_commands(SYSTEM_CALL_GATE, 0x0400, callable_gate=True)  # a system call: CALLF 2080
     commands += gate_commands(CLOCK_VECTOR, 0x0500)           # an interrupt gate, not callable
     commands += gate_commands(TRAP_DIVIDE_BY_ZERO, 0x0340)
     commands += deposit_syllables(handler_address(0x0340), [OPCODE_HALT])
@@ -140,7 +141,7 @@ def scenarios():
         stopped_at="00:0101.0",
         registers={"ssel": 0, "sp": 0, "fp": USER_FRAME_POINTER, "psw": 0x0009, "pc": 0x0101, "cb": 0}))
 
-    # A system call (CALLF 2060) with one argument, 5, returning 6 in the slot the caller
+    # A system call (CALLF 2080) with one argument, 5, returning 6 in the slot the caller
     # reserved. The handler finds the caller's stack through the record's old SSEL:SP:
     #   LD.L FP+3; LD.W via pointer (the argument); INC;
     #   LD.L FP+3; LDCW 1; ADD (pointer to the result slot); ST via pointer; RETDL 0
@@ -151,7 +152,7 @@ def scenarios():
     result.append(Scenario(
         "system call with an argument and a result",
         deposit_syllables(PROGRAM_ADDRESS, [OPCODE_LOAD_ZERO_WORD] + word(5).push_syllables()
-                          + callf(PRIVILEGED_GATE_BASE + 12) + [OPCODE_HALT])
+                          + callf(PRIVILEGED_GATE_BASE + SYSTEM_CALL_GATE) + [OPCODE_HALT])
         + deposit_syllables(handler_address(0x0400), system_call_handler)
         + ["d psw 0", f"d pc 0x{PROGRAM_ADDRESS:X}", "step 11"],
         stopped_at="00:0103.0",

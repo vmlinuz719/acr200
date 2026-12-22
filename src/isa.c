@@ -11,7 +11,7 @@
  *   00     HLT     halt this CPU (privileged)
  *   01-07  ST      pop a value and store it (addressing mode = low 3 bits)
  *   08-3F  LD      typed load: 00mmmttt, mode mmm 1-7, type ttt 0-4
- *   40     RET     return: SP = FP, then pop the activation record there
+ *   40     RET     return: SP = FP, then pop the activation or interrupt record there
  *   41     RETDL   RET, then remove imm8 + 1 more words (the arguments)
  *   42     CALLS   call the procedure whose address is popped off the stack
  *   43     JMP     jump to the address popped off the stack
@@ -19,8 +19,8 @@
  *   50     BR      branch (relative, displacement in syllables)
  *   52-5D  Bcc     conditional branches: BEQL BNEQ BLSS BGEQ BLEQ BGTR BLSSU
  *                  BGEQU BLEQU BGTRU BVS BVC (51 is reserved)
- *   5E     SOBGTR  subtract 1 from the word at FP + dispA, branch dispB if > 0
- *   5F     AOBLEQ  add 1 to the word at FP + dispA, branch dispB if <= 0
+ *   5E     SOBGTR  subtract 1 from the counter at FP + dispA, branch dispB if > 0
+ *   5F     AOBLEQ  add 1 to the counter at FP + dispA, branch dispB if <= 0
  *   80     CPY     push a copy of the top stack item
  *   81     DLT     delete the top stack item
  *   82     INC     add 1 to the top item
@@ -67,8 +67,9 @@
  * Traps are precise: when an instruction traps, the code address goes back
  * to its first syllable, so the instruction can be restarted (for example
  * after the stack has been grown). Trap n enters its handler like CALLF
- * 2048 + n; see isa_take_trap() below. Hardware interrupts still stop the
- * machine with a message, because their entry is not defined yet.
+ * 2048 + n, and a hardware interrupt with vector v enters gate 2048 + v,
+ * both on the interrupt stack; see isa_take_trap() and isa_take_interrupt()
+ * below.
  */
 #include "isa.h"
 

@@ -177,8 +177,9 @@ the following words of a multi-word value are tagged 15 (invalid).
   value's type (type tag on the first word, 15 on the rest).
 - A load (LD) ignores the tags in memory: the instruction says which type
   to read, and the value is pushed with that type. Memory tags cannot be
-  trusted, because words written from outside the CPU (DMA, the console's
-  `deposit` and `load`) are all tagged 0.
+  trusted, because words written from outside the CPU are tagged 0: by DMA,
+  by the console's `load`, and by its `deposit` unless it is given a
+  `tag=`.
 
 **Pointers**
 
@@ -197,7 +198,11 @@ the following words of a multi-word value are tagged 15 (invalid).
     destination is sign-extended (CVTLU zero-extends a word instead). A word added to a far pointer is
     therefore treated as signed.
   - A float source is promoted to the destination's float type.
-- Narrowing (a source longer than the destination) is a type error.
+- Narrowing (a source longer than the destination) is a type error. FMAD
+  applies this to each step: the multiplier no wider than the
+  multiplicand, the multiplicand no wider than the addend. The amount of a
+  shift or rotate is not combined with the value, so it may be either
+  width.
 - Mixing integers and floats is a type error; converting between them
   needs an explicit conversion (CVTW, CVTWU, CVTL, CVTLU, CVTSF, CVTDF,
   CVTEF).
@@ -362,7 +367,7 @@ at FP+3 as a far pointer:
 ```
 caller (user mode):  D0          LDZW         reserve a word result
                      C0 00 05    LDCW 5       the argument
-                     F8 0B       CALLF 2059   a privileged gate with P and C set
+                     F8 20       CALLF 2080   a privileged gate with P and C set
 callee:              21 03       LD.L FP+3    the caller's SSEL:SP (far pointer)
                      18          LD.W via it  the argument
                      82          INC
@@ -372,6 +377,10 @@ callee:              21 03       LD.L FP+3    the caller's SSEL:SP (far pointer)
                      03          ST via it
                      41 00       RETDL 0      back to the caller's stack, removing 1 argument word
 ```
+
+(Gate 2080 is 2048 + `20`, which no trap and none of the standard device
+vectors use: see [trap numbers](#trap-numbers) and the device vectors in
+the README.)
 
 RETDL through an interrupt record first restores the caller's stack, then
 removes the arguments from it, leaving the result on top.
@@ -516,9 +525,9 @@ stack.
 | 5 | 2053 | Instruction fetch from no-execute page | The address accessed |
 | 6 | 2054 | Illegal instruction | The instruction's word |
 | 7 | 2055 | Privileged instruction in user mode | The instruction's word |
-| 8 | 2056 | Type error | The stack item at fault |
+| 8 | 2056 | Type error | The top of the stack; for SOBGTR and AOBLEQ the counter, for RET and RETDL the word at FP |
 | 9 | 2057 | Call gate not present, or not callable by CALLF | The gate entry |
-| 10 | 2058 | Floating-point exception (unmasked) | The destination operand |
+| 10 | 2058 | Floating-point exception (unmasked) | The destination operand (the addend for FMAD); for an instruction with one operand, that operand |
 | 11 | 2059 | Integer divide by zero (DIV, RMD) | The divisor |
 
 ### Double faults
@@ -701,7 +710,7 @@ value, *i* an index, *p* a pointer, *a* a far pointer):
 
 ST pops a value and stores it at the address given by its mode, with its
 tags (the type tag on the first word, 15 on the rest). Storing an
-activation record is a type error. The store is all or nothing, flags are
+activation or interrupt record is a type error. The store is all or nothing, flags are
 not changed, and on any trap the stack and IX are unchanged. Mode 1
 advances ISEL:IX past the stored value.
 
@@ -799,6 +808,11 @@ that runs *n* times (for *n* > 0) ends with a single 3-syllable
 instruction, `5E dd bb`. [examples/fib.md](../examples/fib.md) uses it
 that way, with the procedure's argument as the counter.
 
+AOBLEQ with a branch displacement of 0 (`5F dd 00`) goes on to the next
+instruction whether or not the branch is taken, so it is in effect a
+3-syllable "add 1 to a frame slot". [examples/collatz.md](../examples/collatz.md)
+counts with it that way.
+
 ### Conversions overview
 
 Every conversion replaces the top item with a value of its target type:
@@ -864,7 +878,7 @@ Each replaces the top item with a float of its target type:
 ### Stack operations (CPY, DLT, CPYP, DLTP, SWP)
 
 These work on whole values: each item's tag gives its size. A reserved or
-invalid tag, or an activation record, is a type error. DLT reads only the
+invalid tag, or an activation or interrupt record, is a type error. DLT reads only the
 top item's first word. CPYP turns [*a*, *b*, ...] (top first) into
 [*a*, *b*, *a*, *b*, ...]; the two items may differ in size. CPYP, DLTP
 and SWP are all or nothing: if anything faults, the stack is unchanged.
@@ -1103,7 +1117,8 @@ unchanged.
 - Floats: compared with zero as CMP compares floats: N if negative, Z if
   +0 or −0, V if a NaN, C cleared. A signalling NaN raises invalid (trap 10
   if unmasked).
-- Any other type (an activation record, a slice) is a type error.
+- Any other type (an activation or interrupt record, a slice) is a type
+  error.
 
 ## 11. Not yet defined
 
@@ -1111,6 +1126,7 @@ unchanged.
   - register access (PSW, MCR, PDP, CGTR, ISSEL:ISP, IX/ISEL, SP/FP/SSEL)
   - TLB flushing
   - compare-and-swap
+  - unsigned division (DIV and RMD are signed)
 - Formats of the character and BCD slices.
 - Starting secondary CPUs; inter-processor interrupts.
 - Hardware multitasking.
