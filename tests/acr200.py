@@ -44,6 +44,7 @@ OPCODE_LOAD_CONSTANT_WORD = 0xC0
 TRAP_ILLEGAL_INSTRUCTION = 6
 TRAP_TYPE_ERROR = 8
 TRAP_FLOATING_POINT = 10
+TRAP_DIVIDE_BY_ZERO = 11
 
 
 # ---- Values ----------------------------------------------------------------

@@ -39,6 +39,7 @@ OPCODE_INCREMENT = 0x82
 OPCODE_COPY = 0x80
 OPCODE_ADD = 0x8A
 OPCODE_COMPARE = 0x8F
+OPCODE_DIVIDE = 0x92
 OPCODE_STORE_VIA_POINTER = 0x03
 OPCODE_LOAD_WORD_VIA_POINTER = 0x18       # LD mode 3, type word
 OPCODE_LOAD_DOUBLE_WORD_FROM_FRAME = 0x21 # LD mode 4, type double word
@@ -73,6 +74,8 @@ def common_setup():
     commands += gate_commands(10, 0x0320, callable_gate=True)  # also a software trap: CALLF 2058
     commands += gate_commands(12, 0x0400, callable_gate=True)  # a system call: CALLF 2060
     commands += gate_commands(CLOCK_VECTOR, 0x0500)           # an interrupt gate, not callable
+    commands += gate_commands(TRAP_DIVIDE_BY_ZERO, 0x0340)
+    commands += deposit_syllables(handler_address(0x0340), [OPCODE_HALT])
     commands += deposit_syllables(handler_address(0x0310), [OPCODE_HALT])
     commands += deposit_syllables(handler_address(0x0330), [OPCODE_HALT])
     return commands
@@ -203,6 +206,18 @@ def scenarios():
         stopped_at="00:0100.0",
         registers={"sp": 0, "ssel": 0, "psw": 0},
         double_fault=True))
+
+    # An integer divide by zero from user mode: LDCW 7; LDCW 0; DIV at 00:0101.0. The
+    # information is the divisor's address, the user stack is left as it was.
+    result.append(Scenario(
+        "integer divide by zero",
+        deposit_syllables(PROGRAM_ADDRESS, word(7).push_syllables() + word(0).push_syllables() + [OPCODE_DIVIDE])
+        + ["d psw 0", f"go 0x{PROGRAM_ADDRESS:X}"],
+        stopped_at="01:0340.1",
+        registers={"ssel": 2, "sp": 0xFFF8},
+        memory={interrupt_stack(0xFFF8): interrupt_record(0x0103, USER_FRAME_POINTER, 0, 0xFFFE, 0, 0)
+                + double_word(0x00FFFE).memory_image(),
+                0xFFFE: word(0).memory_image() + word(7).memory_image()}))
 
     # A user CALLF to the clock's interrupt gate (not callable) raises trap 9, reporting the
     # gate entry's address.

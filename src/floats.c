@@ -182,17 +182,35 @@ void float_arithmetic(float_operation_t operation, word_tag_t tag,
     if (tag == TAG_FLOAT_32) {
         float32_t a = float32_from_words(first);
         float32_t b = float32_from_words(second);
-        float32_t answer = operation == FLOAT_MULTIPLY ? f32_mul(a, b) : f32_add(a, b);
+        float32_t answer;
+        switch (operation) {
+        case FLOAT_MULTIPLY:  answer = f32_mul(a, b); break;
+        case FLOAT_DIVIDE:    answer = f32_div(a, b); break;
+        case FLOAT_REMAINDER: answer = f32_rem(a, b); break;
+        default:              answer = f32_add(a, b); break;
+        }
         float32_to_words(answer, result);
     } else if (tag == TAG_FLOAT_64) {
         float64_t a = float64_from_words(first);
         float64_t b = float64_from_words(second);
-        float64_t answer = operation == FLOAT_MULTIPLY ? f64_mul(a, b) : f64_add(a, b);
+        float64_t answer;
+        switch (operation) {
+        case FLOAT_MULTIPLY:  answer = f64_mul(a, b); break;
+        case FLOAT_DIVIDE:    answer = f64_div(a, b); break;
+        case FLOAT_REMAINDER: answer = f64_rem(a, b); break;
+        default:              answer = f64_add(a, b); break;
+        }
         float64_to_words(answer, result);
     } else if (tag == TAG_FLOAT_80) {
         extFloat80_t a = float80_from_words(first);
         extFloat80_t b = float80_from_words(second);
-        extFloat80_t answer = operation == FLOAT_MULTIPLY ? extF80_mul(a, b) : extF80_add(a, b);
+        extFloat80_t answer;
+        switch (operation) {
+        case FLOAT_MULTIPLY:  answer = extF80_mul(a, b); break;
+        case FLOAT_DIVIDE:    answer = extF80_div(a, b); break;
+        case FLOAT_REMAINDER: answer = extF80_rem(a, b); break;
+        default:              answer = extF80_add(a, b); break;
+        }
         float80_to_words(answer, result);
     }
 }

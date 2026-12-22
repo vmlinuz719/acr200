@@ -127,6 +127,7 @@ typedef enum {
     TRAP_TYPE_ERROR,             /* instruction got operands of incompatible types */
     TRAP_CALL_GATE_NOT_PRESENT,  /* a gate entry not present, or (for CALLF) not callable */
     TRAP_FLOATING_POINT,         /* an unmasked floating-point exception */
+    TRAP_DIVIDE_BY_ZERO,         /* integer DIV or RMD by zero */
 } trap_reason_t;
 
 typedef struct {

@@ -39,6 +39,8 @@
  *   8F     CMP     like SUB, but keep only the flags: both operands are popped
  *   90     MUL     pop the top item and multiply the next one down by it
  *   91     FMAD    multiply the top two items and add the product to the third
+ *   92     DIV     pop the top item and divide the next one down by it
+ *   93     RMD     pop the top item; the next one down becomes its remainder by it
  *   C0     LDCW    push an inline word constant             tag word
  *   C1     LDCL    push an inline double word constant      tag double word
  *   C2     LDCSF   push an inline IEEE binary32 constant    tag float32
@@ -99,6 +101,8 @@
 #define OPCODE_CMP   0x8F
 #define OPCODE_MUL   0x90
 #define OPCODE_FMAD  0x91
+#define OPCODE_DIV   0x92
+#define OPCODE_RMD   0x93
 #define OPCODE_LDCW  0xC0
 #define OPCODE_LDCL  0xC1
 #define OPCODE_LDCSF 0xC2
@@ -614,7 +618,7 @@ static cpu_step_result_t execute_swap(cpu_t *cpu, uint8_t opcode)
     return STEP_CONTINUE;
 }
 
-/* ---- Arithmetic and logic (82-86, 8A-91) ----------------------------------
+/* ---- Arithmetic and logic (82-86, 8A-93) ----------------------------------
  *
  * Two-operand instructions (ADD, SUB, AND, OR, XOR, CMP); the one-operand
  * ones (INC, DEC, COM, NEG, TST) are further down.
@@ -653,6 +657,8 @@ typedef enum {
     OPERATION_OR,
     OPERATION_XOR,
     OPERATION_MULTIPLY,
+    OPERATION_DIVIDE,
+    OPERATION_REMAINDER,
 } two_operand_operation_t;
 
 typedef struct {
@@ -831,6 +837,37 @@ static integer_result_t multiply_integers(uint32_t first, uint32_t second, unsig
     return result;
 }
 
+/*
+ * Signed division, the quotient truncated toward zero, so the remainder has
+ * the dividend's sign (or is zero). The divisor is not zero. The only
+ * overflow is the most negative number divided by -1: the quotient wraps to
+ * the most negative number with V set, and the remainder is 0. C is cleared.
+ */
+static integer_result_t divide_integers(uint32_t dividend, uint32_t divisor, unsigned bit_count, bool want_remainder)
+{
+    int64_t signed_dividend = sign_extend_number(dividend, bit_count);
+    int64_t signed_divisor = sign_extend_number(divisor, bit_count);
+    int64_t quotient = signed_dividend / signed_divisor;  /* C also truncates toward zero */
+    int64_t remainder = signed_dividend % signed_divisor;
+
+    int64_t answer = want_remainder ? remainder : quotient;
+    integer_result_t result = make_integer_result((uint32_t)answer & width_mask_for(bit_count), bit_count);
+    if (!want_remainder) {
+        result.overflow = quotient != sign_extend_number(result.number, bit_count);
+    }
+    return result;
+}
+
+/* The trap for an integer DIV or RMD by zero, reporting the divisor's address. */
+static cpu_step_result_t raise_divide_by_zero(cpu_t *cpu)
+{
+    trap_t trap;
+    trap.reason = TRAP_DIVIDE_BY_ZERO;
+    trap.faulting_address = cpu_stack_address(cpu, 0);
+    trap.instruction_address = cpu->instruction_address;
+    return isa_take_trap(cpu, trap);
+}
+
 static cpu_step_result_t integer_arithmetic_instruction(cpu_t *cpu, two_operand_operation_t operation,
                                                         const stack_value_t *source,
                                                         const stack_value_t *destination)
@@ -843,6 +880,11 @@ static cpu_step_result_t integer_arithmetic_instruction(cpu_t *cpu, two_operand_
     uint32_t destination_number = integer_value_of(destination);
     uint32_t source_number = sign_extend_to(source, bit_count);
     integer_result_t result = { 0 };
+
+    bool is_division = operation == OPERATION_DIVIDE || operation == OPERATION_REMAINDER;
+    if (is_division && source_number == 0) {
+        return raise_divide_by_zero(cpu);
+    }
 
     switch (operation) {
     case OPERATION_ADD:
@@ -863,6 +905,12 @@ static cpu_step_result_t integer_arithmetic_instruction(cpu_t *cpu, two_operand_
         break;
     case OPERATION_MULTIPLY:
         result = multiply_integers(destination_number, source_number, bit_count);
+        break;
+    case OPERATION_DIVIDE:
+        result = divide_integers(destination_number, source_number, bit_count, false);
+        break;
+    case OPERATION_REMAINDER:
+        result = divide_integers(destination_number, source_number, bit_count, true);
         break;
     }
 
@@ -933,6 +981,10 @@ static cpu_step_result_t float_arithmetic_instruction(cpu_t *cpu, two_operand_op
     float_operation_t float_operation = FLOAT_ADD;
     if (operation == OPERATION_MULTIPLY) {
         float_operation = FLOAT_MULTIPLY;
+    } else if (operation == OPERATION_DIVIDE) {
+        float_operation = FLOAT_DIVIDE;
+    } else if (operation == OPERATION_REMAINDER) {
+        float_operation = FLOAT_REMAINDER;
     }
     float_arithmetic(float_operation, destination->tag, destination->words, promoted_source, result.words);
     return finish_float_result(cpu, source->word_count, &result);
@@ -988,7 +1040,10 @@ static cpu_step_result_t two_operand_instruction(cpu_t *cpu, two_operand_operati
         if (operation == OPERATION_COMPARE) {
             return float_compare_instruction(cpu, &source, &destination);
         }
-        if (operation != OPERATION_ADD && operation != OPERATION_SUBTRACT && operation != OPERATION_MULTIPLY) {
+        bool is_float_arithmetic = operation == OPERATION_ADD || operation == OPERATION_SUBTRACT
+                                   || operation == OPERATION_MULTIPLY || operation == OPERATION_DIVIDE
+                                   || operation == OPERATION_REMAINDER;
+        if (!is_float_arithmetic) {
             return raise_type_error(cpu); /* no bitwise logic on floats */
         }
         return float_arithmetic_instruction(cpu, operation, &source, &destination);
@@ -1034,6 +1089,20 @@ static cpu_step_result_t execute_multiply(cpu_t *cpu, uint8_t opcode)
 {
     (void)opcode;
     return two_operand_instruction(cpu, OPERATION_MULTIPLY);
+}
+
+/* DIV: pop the divisor and divide the dividend, the next item down, by it. */
+static cpu_step_result_t execute_divide(cpu_t *cpu, uint8_t opcode)
+{
+    (void)opcode;
+    return two_operand_instruction(cpu, OPERATION_DIVIDE);
+}
+
+/* RMD: pop the divisor and replace the dividend with the remainder. */
+static cpu_step_result_t execute_remainder(cpu_t *cpu, uint8_t opcode)
+{
+    (void)opcode;
+    return two_operand_instruction(cpu, OPERATION_REMAINDER);
 }
 
 /*
@@ -2091,6 +2160,8 @@ void isa_initialize(void)
     opcode_table[OPCODE_CMP] = execute_compare;
     opcode_table[OPCODE_MUL] = execute_multiply;
     opcode_table[OPCODE_FMAD] = execute_fused_multiply_add;
+    opcode_table[OPCODE_DIV] = execute_divide;
+    opcode_table[OPCODE_RMD] = execute_remainder;
 
     opcode_table[OPCODE_LDCW] = execute_load_constant;
     opcode_table[OPCODE_LDCL] = execute_load_constant;
@@ -2154,6 +2225,7 @@ static unsigned trap_number(trap_reason_t reason)
     case TRAP_TYPE_ERROR:             return 8;
     case TRAP_CALL_GATE_NOT_PRESENT:  return 9;
     case TRAP_FLOATING_POINT:         return 10;
+    case TRAP_DIVIDE_BY_ZERO:         return 11;
     case TRAP_NONE:                   break;
     }
     return 0;

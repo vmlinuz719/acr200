@@ -221,7 +221,7 @@ the following words of a multi-word value are tagged 15 (invalid).
   not defined yet).
 - Only call and return instructions may handle **activation and interrupt
   records**:
-  ST and every instruction in `80`-`91` give a type error on one.
+  ST and every instruction in `80`-`93` give a type error on one.
 
 ## 6. Procedure calls
 
@@ -519,6 +519,7 @@ stack.
 | 8 | 2056 | Type error | The stack item at fault |
 | 9 | 2057 | Call gate not present, or not callable by CALLF | The gate entry |
 | 10 | 2058 | Floating-point exception (unmasked) | The destination operand |
+| 11 | 2059 | Integer divide by zero (DIV, RMD) | The divisor |
 
 ### Double faults
 
@@ -617,6 +618,8 @@ instruction trap.
 | `8F` | CMP | | Compare the next item down with the source; pop both, keep only the flags |
 | `90` | MUL | | Pop the source and multiply the next item down by it |
 | `91` | FMAD | | Multiply the top two items and add the product to the third; pop the top two |
+| `92` | DIV | | Pop the divisor and divide the next item down by it |
+| `93` | RMD | | Pop the divisor and replace the next item down with the remainder |
 | `C0` | LDCW | imm16 | Push a word constant |
 | `C1` | LDCL | imm32 | Push a double word constant |
 | `C2` | LDCSF | immF32 | Push a float32 constant |
@@ -954,6 +957,33 @@ unchanged.
   - An exactly zero result is +0 (−0 when rounding toward minus infinity),
     unless the product and the addend are zeros of the same sign.
 
+### DIV and RMD
+
+DIV divides the next item down (the **dividend**) by the popped source
+(the **divisor**), and RMD replaces the dividend with the remainder.
+Operands, types, results and traps work as for ADD: the result keeps the
+dividend's type.
+
+- **Integers** are divided as signed numbers (a word divisor is
+  sign-extended), the quotient **truncated toward zero**. The remainder is
+  dividend − quotient × divisor, so it has the dividend's sign or is zero:
+  −7 DIV 2 = −3 and −7 RMD 2 = −1.
+  - N and Z come from the result; C is cleared.
+  - V is set only for the most negative number DIV −1, whose quotient
+    does not fit: the result is the most negative number. RMD gives 0
+    there, with V clear.
+  - A **zero divisor** raises trap 11 (integer divide by zero) before
+    anything is written, so the stack is unchanged.
+  - There is no unsigned division yet.
+- **Floats**, under the MCR rules ([section 8](#8-floating-point)):
+  - DIV is the IEEE division. A finite nonzero number divided by zero
+    raises divide-by-zero and gives a signed infinity; 0 / 0 and ∞ / ∞
+    raise invalid.
+  - RMD is the **IEEE remainder**: x − n × y, where n is x / y rounded to
+    the nearest integer, ties to even, so the result lies within ±y/2
+    (7 RMD 2 = −1, 5 RMD 2 = 1). It is always exact. A zero divisor or an
+    infinite dividend raises invalid.
+
 ### AND, OR, XOR
 
 Bitwise logic on integers, with ADD's operands and width rules: a word
@@ -1014,7 +1044,7 @@ unchanged.
   - register access (PSW, MCR, PDP, CGTR, ISSEL:ISP, IX/ISEL, SP/FP/SSEL)
   - TLB flushing
   - compare-and-swap
-  - division and shifts
+  - shifts
 - Formats of the character and BCD slices.
 - Starting secondary CPUs; inter-processor interrupts.
 - Hardware multitasking.

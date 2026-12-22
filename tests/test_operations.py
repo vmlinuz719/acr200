@@ -1,12 +1,13 @@
 """
-Tests for the stack, arithmetic and logic instructions, opcodes 80-90.
+Tests for the stack, arithmetic and logic instructions, opcodes 80-90, 92 and 93.
 
 Each case pushes its operands with load-constant instructions on top of a
 marker word, runs one instruction and halts, then checks the stack from SP
 to the end of memory and the flags. The PSW starts with N, Z, V and C all
 set, so an instruction that leaves the flags alone shows 1 1 1 1.
 
-A case that expects a type error checks that the stack is unchanged.
+A case that expects a trap (a type error, or an integer divide by zero)
+checks that the stack is unchanged.
 """
 
 from acr200 import *
@@ -28,11 +29,15 @@ OPCODE_OR = 0x8D
 OPCODE_XOR = 0x8E
 OPCODE_COMPARE = 0x8F
 OPCODE_MULTIPLY = 0x90
+OPCODE_DIVIDE = 0x92
+OPCODE_REMAINDER = 0x93
 
 MARKER = word(0x7777)
 FLAGS_UNCHANGED = (1, 1, 1, 1)
 STARTING_PSW = PSW_SUPERVISOR | PSW_FLAGS
 TYPE_ERROR = "type error"
+DIVIDE_BY_ZERO = "divide by zero"
+TRAP_FOR_OUTCOME = {TYPE_ERROR: TRAP_TYPE_ERROR, DIVIDE_BY_ZERO: TRAP_DIVIDE_BY_ZERO}
 
 INTERESTING_NUMBERS = {
     16: [0, 1, 2, 0x1234, 0x7FFF, 0x8000, 0xFFFE, 0xFFFF],
@@ -67,6 +72,21 @@ def reference_multiply(first, second, bit_count):
     return result, negative_and_zero(result, bit_count) + (overflow, carry)
 
 
+def reference_divide(dividend, divisor, bit_count, want_remainder):
+    """Signed, truncating toward zero; DIVIDE_BY_ZERO for a zero divisor."""
+    if divisor == 0:
+        return DIVIDE_BY_ZERO
+    numerator, denominator = signed(dividend, bit_count), signed(divisor, bit_count)
+    quotient = abs(numerator) // abs(denominator)
+    if (numerator < 0) != (denominator < 0):
+        quotient = -quotient
+    remainder = numerator - quotient * denominator
+    answer = remainder if want_remainder else quotient
+    result = answer & ((1 << bit_count) - 1)
+    overflow = int(answer != signed(result, bit_count))
+    return result, negative_and_zero(result, bit_count) + (overflow, 0)
+
+
 def reference_logic(result, bit_count):
     return result, negative_and_zero(result, bit_count) + (0, 0)
 
@@ -74,19 +94,23 @@ def reference_logic(result, bit_count):
 # ---- Building the cases ------------------------------------------------------
 
 class Case:
-    def __init__(self, name, commands, expected_stack, expected_flags, expect_type_error):
+    def __init__(self, name, commands, expected_stack, expected_flags, expected_trap):
         self.name = name
         self.commands = commands
         self.expected_stack = expected_stack
         self.expected_flags = expected_flags
-        self.expect_type_error = expect_type_error
+        self.expected_trap = expected_trap  # a trap number, or None
 
 
 def pushed_operands_case(name, operands, opcode, results, flags=FLAGS_UNCHANGED):
-    """Push the marker and the operands, run `opcode`, expect `results` (or TYPE_ERROR) on the marker."""
+    """
+    Push the marker and the operands, run `opcode`, and expect `results` on
+    the marker, or a trap (TYPE_ERROR, DIVIDE_BY_ZERO) that changes nothing.
+    """
     stack_before = stack_image([MARKER] + operands)
-    expect_type_error = results == TYPE_ERROR
-    if expect_type_error:
+    expected_trap = None
+    if isinstance(results, str):
+        expected_trap = TRAP_FOR_OUTCOME[results]
         expected_stack = stack_before
     else:
         expected_stack = stack_image([MARKER] + results)
@@ -98,7 +122,7 @@ def pushed_operands_case(name, operands, opcode, results, flags=FLAGS_UNCHANGED)
 
     commands = ["reset"] + deposit_syllables(PROGRAM_ADDRESS, program)
     commands += [f"d psw 0x{STARTING_PSW:04X}", f"go 0x{PROGRAM_ADDRESS:X}"]
-    return Case(name, commands, expected_stack, flags, expect_type_error)
+    return Case(name, commands, expected_stack, flags, expected_trap)
 
 
 def memory_stack_case(name, stack, opcode):
@@ -107,7 +131,7 @@ def memory_stack_case(name, stack, opcode):
     commands = ["reset"] + deposit_memory_image(base, stack)
     commands += deposit_syllables(PROGRAM_ADDRESS, [opcode, OPCODE_HALT])
     commands += [f"d sp 0x{base:X}", f"d psw 0x{STARTING_PSW:04X}", f"go 0x{PROGRAM_ADDRESS:X}"]
-    return Case(name, commands, stack, FLAGS_UNCHANGED, True)
+    return Case(name, commands, stack, FLAGS_UNCHANGED, TRAP_TYPE_ERROR)
 
 
 def integer_cases():
@@ -143,9 +167,16 @@ def integer_cases():
                         ("OR", OPCODE_OR, reference_logic(number | extended, bit_count)),
                         ("XOR", OPCODE_XOR, reference_logic(number ^ extended, bit_count)),
                         ("MUL", OPCODE_MULTIPLY, reference_multiply(number, extended, bit_count)),
+                        ("DIV", OPCODE_DIVIDE, reference_divide(number, extended, bit_count, False)),
+                        ("RMD", OPCODE_REMAINDER, reference_divide(number, extended, bit_count, True)),
                     ]
-                    for mnemonic, opcode, (result, flags) in two_operand:
-                        cases.append(pushed_operands_case(f"{mnemonic} {pair_label}", [operand, source], opcode,
+                    for mnemonic, opcode, outcome in two_operand:
+                        name = f"{mnemonic} {pair_label}"
+                        if outcome == DIVIDE_BY_ZERO:
+                            cases.append(pushed_operands_case(name, [operand, source], opcode, DIVIDE_BY_ZERO))
+                            continue
+                        result, flags = outcome
+                        cases.append(pushed_operands_case(name, [operand, source], opcode,
                                                           [integer(result, bit_count)], flags))
                     compare_flags = reference_subtract(number, extended, bit_count)[1]
                     cases.append(pushed_operands_case(f"CMP {pair_label}", [operand, source], OPCODE_COMPARE,
@@ -193,6 +224,20 @@ def float_cases():
         pushed_operands_case("float MUL", [float64(1.5), float32(-2.0)], OPCODE_MULTIPLY, [float64(-3.0)], (1, 0, 0, 0)),
         pushed_operands_case("float MUL to -0", [float32(0.0), float32(-2.0)], OPCODE_MULTIPLY, [float32(-0.0)], (1, 1, 0, 0)),
         pushed_operands_case("float80 MUL", [float80(2.0), float80(2.0)], OPCODE_MULTIPLY, [float80(4.0)], (0, 0, 0, 0)),
+        # DIV rounds as MCR says; RMD is the IEEE remainder (quotient to nearest, ties to even).
+        pushed_operands_case("float DIV", [float64(7.0), float32(2.0)], OPCODE_DIVIDE, [float64(3.5)], (0, 0, 0, 0)),
+        pushed_operands_case("float32 DIV rounds", [float32(1.0), float32(3.0)], OPCODE_DIVIDE,
+                             [float32(1.0 / 3.0)], (0, 0, 0, 0)),
+        pushed_operands_case("float80 DIV", [float80(-1.0), float80(4.0)], OPCODE_DIVIDE, [float80(-0.25)], (1, 0, 0, 0)),
+        pushed_operands_case("float DIV by zero", [float64(-1.0), float64(0.0)], OPCODE_DIVIDE,
+                             [float64(-math.inf)], (1, 0, 0, 0)),
+        pushed_operands_case("float RMD 7 by 2", [float64(7.0), float64(2.0)], OPCODE_REMAINDER, [float64(-1.0)], (1, 0, 0, 0)),
+        pushed_operands_case("float RMD 5 by 2", [float64(5.0), float64(2.0)], OPCODE_REMAINDER, [float64(1.0)], (0, 0, 0, 0)),
+        pushed_operands_case("float RMD -5.5 by 2", [float32(-5.5), float32(2.0)], OPCODE_REMAINDER,
+                             [float32(0.5)], (0, 0, 0, 0)),
+        pushed_operands_case("float80 RMD 10 by 3", [float80(10.0), float80(3.0)], OPCODE_REMAINDER, [float80(1.0)], (0, 0, 0, 0)),
+        pushed_operands_case("float RMD by zero", [float64(1.0), float64(0.0)], OPCODE_REMAINDER,
+                             [float64_from_bits(0xFFF8000000000000)], (0, 0, 0, 0)),
         pushed_operands_case("float CMP", [float32(1.0), float32(3.0)], OPCODE_COMPARE, [], (1, 0, 0, 0)),
         pushed_operands_case("float TST", [float32(-1.0)], OPCODE_TEST, [], (1, 0, 0, 0)),
         # A word source is sign-extended before multiplying.
@@ -207,7 +252,7 @@ def type_error_cases():
     cases = []
     for opcode in (OPCODE_AND, OPCODE_OR, OPCODE_XOR):
         cases.append(pushed_operands_case(f"logic on floats {opcode:X}", [a_float, a_float], opcode, TYPE_ERROR))
-    for opcode in (OPCODE_AND, OPCODE_OR, OPCODE_XOR, OPCODE_MULTIPLY):
+    for opcode in (OPCODE_AND, OPCODE_OR, OPCODE_XOR, OPCODE_MULTIPLY, OPCODE_DIVIDE, OPCODE_REMAINDER):
         cases.append(pushed_operands_case(f"integer and float {opcode:X}", [a_word, a_float], opcode, TYPE_ERROR))
         cases.append(pushed_operands_case(f"narrowing {opcode:X}", [a_word, a_double_word], opcode, TYPE_ERROR))
 
@@ -216,8 +261,9 @@ def type_error_cases():
     interrupt_record = [(0x200, TAG_INTERRUPT_RECORD)] + [(0, TAG_CONTINUATION)] * 5
     record_opcodes = [OPCODE_COPY, OPCODE_DELETE, OPCODE_INCREMENT, OPCODE_DECREMENT, OPCODE_COMPLEMENT,
                       OPCODE_NEGATE, OPCODE_TEST, OPCODE_COPY_PAIR, OPCODE_DELETE_PAIR, OPCODE_SWAP,
-                      OPCODE_MULTIPLY]
-    pair_opcodes = (OPCODE_COPY_PAIR, OPCODE_DELETE_PAIR, OPCODE_SWAP, OPCODE_MULTIPLY)
+                      OPCODE_MULTIPLY, OPCODE_DIVIDE, OPCODE_REMAINDER]
+    pair_opcodes = (OPCODE_COPY_PAIR, OPCODE_DELETE_PAIR, OPCODE_SWAP, OPCODE_MULTIPLY, OPCODE_DIVIDE,
+                    OPCODE_REMAINDER)
     for record_name, record in (("activation", activation_record), ("interrupt", interrupt_record)):
         for opcode in record_opcodes:
             cases.append(memory_stack_case(f"{record_name} record on top, {opcode:X}",
@@ -245,7 +291,7 @@ def main():
         if stack_pointer == 0:
             stack_pointer = STACK_END  # an empty stack
         stack = result.words(STACK_END - len(case.expected_stack), STACK_END - 1)
-        expected_trap = TRAP_TYPE_ERROR if case.expect_type_error else None
+        expected_trap = case.expected_trap
         passed = (stack == case.expected_stack
                   and stack_pointer == STACK_END - len(case.expected_stack)
                   and result.flags() == tuple(case.expected_flags)

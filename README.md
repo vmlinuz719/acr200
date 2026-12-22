@@ -38,13 +38,13 @@ summary line; `make test` fails if any case does. A single suite runs with
 
 | Suite | Covers |
 |-------|--------|
-| `test_operations.py` | Stack, arithmetic and logic (`80`-`90`) on every type, flags, type errors |
+| `test_operations.py` | Stack, arithmetic and logic (`80`-`90`, `92`-`93`) on every type, flags, type errors, divide by zero |
 | `test_multiply_add.py` | FMAD: integers, special values, and random floats in every rounding mode against an exact reference |
 | `test_branches.py` | BR and the conditional branches against all 16 flag combinations |
 | `test_loops.py` | SOBGTR and AOBLEQ: counters, displacements, flags, branching |
 | `test_conversions.py` | CVTW to CVTEF: truncation, saturation, rounding, exceptions, the floating-point trap |
 | `test_fibonacci.py` | The example in `examples/fib.ini`, for n = 0 to 47 |
-| `test_interrupt_stack.py` | Traps, system calls, hardware interrupts, nested traps and double faults |
+| `test_interrupt_stack.py` | Traps (including divide by zero), system calls, hardware interrupts, nested traps and double faults |
 
 `tests/acr200.py` holds the shared helpers: typed values, program building,
 running the emulator and parsing what it prints.

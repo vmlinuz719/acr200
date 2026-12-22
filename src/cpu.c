@@ -556,6 +556,7 @@ const char *trap_reason_name(trap_reason_t reason)
     case TRAP_TYPE_ERROR:             return "type error";
     case TRAP_CALL_GATE_NOT_PRESENT:  return "call gate not present or not callable";
     case TRAP_FLOATING_POINT:         return "floating-point exception";
+    case TRAP_DIVIDE_BY_ZERO:         return "integer divide by zero";
     }
     return "unknown trap";
 }
