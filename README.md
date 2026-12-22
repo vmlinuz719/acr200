@@ -44,6 +44,7 @@ summary line; `make test` fails if any case does. A single suite runs with
 | `test_loops.py` | SOBGTR and AOBLEQ: counters, displacements, flags, branching |
 | `test_conversions.py` | CVTW to CVTEF: truncation, saturation, rounding, exceptions, the floating-point trap |
 | `test_fibonacci.py` | The example in `examples/fib.ini`, for n = 0 to 47 |
+| `test_collatz.py` | The example in `examples/collatz.ini`, for every n from 0 to 65535 |
 | `test_interrupt_stack.py` | Traps (including divide by zero), system calls, hardware interrupts, nested traps and double faults |
 
 `tests/acr200.py` holds the shared helpers: typed values, program building,
@@ -75,6 +76,8 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 - [examples/fib.md](examples/fib.md): a Fibonacci procedure, runnable with
   `./acr200 examples/fib.ini`.
+- [examples/collatz.md](examples/collatz.md): counts the Collatz steps from
+  an unsigned word to 1, runnable with `./acr200 examples/collatz.ini`.
 
 ## Emulator notes
 
