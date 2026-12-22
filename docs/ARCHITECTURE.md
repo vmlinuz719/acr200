@@ -108,7 +108,8 @@ addresses as `CSEL:PC.CB`, for example `01:0300.1`.
 
 | Bits | Name | Meaning |
 |---|---|---|
-| 0-7 | | Interrupt priority (values above 15 act as 15) |
+| 0-3 | | Interrupt priority, 0-15 |
+| 4-7 | | Reserved |
 | 8 | SVE | Supervisor mode |
 | 9 | EIE | External interrupt enable |
 | 10 | VME | Virtual memory enable |
@@ -445,7 +446,7 @@ defined**.
 - 16 hardware interrupt priority levels, 0 (lowest) to 15 (highest).
   Devices request at levels 1-15.
 - A CPU takes a request only while EIE is set, and only if the request's
-  level is above the CPU's priority (PSW bits 0-7).
+  level is above the CPU's priority (PSW bits 0-3).
 - Among the running CPUs that could take a request, it goes to the one with
   the lowest priority; if several share that priority, to the one with the
   lowest CPU number.

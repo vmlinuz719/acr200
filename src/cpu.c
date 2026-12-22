@@ -11,7 +11,6 @@
 #include "memory.h"
 #include "mmu.h"
 
-#define MAXIMUM_PRIORITY (INTERRUPT_LEVEL_COUNT - 1)
 
 void cpu_initialize(cpu_t *cpu, int cpu_id)
 {
@@ -138,11 +137,7 @@ void cpu_set_psw_flag(cpu_t *cpu, word_t flag_mask, bool set)
 
 int cpu_get_priority(cpu_t *cpu)
 {
-    int priority = (cpu_get_psw(cpu) & PSW_PRIORITY_MASK) >> PSW_PRIORITY_SHIFT;
-    if (priority > MAXIMUM_PRIORITY) {
-        priority = MAXIMUM_PRIORITY;
-    }
-    return priority;
+    return (cpu_get_psw(cpu) & PSW_PRIORITY_MASK) >> PSW_PRIORITY_SHIFT;
 }
 
 void cpu_set_priority(cpu_t *cpu, int priority)

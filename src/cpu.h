@@ -37,8 +37,8 @@
 #include "acr200.h"
 
 /* ---- Program status word, bits numbered from the MSB ---- */
-#define PSW_PRIORITY_SHIFT     8      /* bits 0-7: interrupt priority */
-#define PSW_PRIORITY_MASK      0xFF00u
+#define PSW_PRIORITY_SHIFT     12     /* bits 0-3: interrupt priority (bits 4-7 reserved) */
+#define PSW_PRIORITY_MASK      0xF000u
 #define PSW_SUPERVISOR         WORD_BIT(8)  /* SVE: supervisor mode */
 #define PSW_INTERRUPT_ENABLE   WORD_BIT(9)  /* EIE: external interrupt enable */
 #define PSW_VIRTUAL_MEMORY     WORD_BIT(10) /* VME: virtual memory enable */
@@ -191,7 +191,7 @@ void cpu_set_psw(cpu_t *cpu, word_t psw);
 bool cpu_psw_flag(cpu_t *cpu, word_t flag_mask);
 void cpu_set_psw_flag(cpu_t *cpu, word_t flag_mask, bool set);
 
-/* Interrupt priority from PSW bits 0-7. Values above 15 act as 15. */
+/* Interrupt priority, 0-15, from PSW bits 0-3. */
 int cpu_get_priority(cpu_t *cpu);
 void cpu_set_priority(cpu_t *cpu, int priority);
 

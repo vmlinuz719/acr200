@@ -6,7 +6,7 @@
  * until a CPU acknowledges it or the device cancels it.
  *
  * Routing: a CPU may take a request whose level is above its current
- * priority (PSW bits 0-7), and only while EIE is set in its PSW. Among all
+ * priority (PSW bits 0-3), and only while EIE is set in its PSW. Among all
  * running CPUs that could take it, the request goes to
  * the one with the lowest priority; if several share that priority, it goes
  * to the one with the lowest CPU id.
