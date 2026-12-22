@@ -144,6 +144,9 @@ A mask bit set to 1 masks its exception (no trap). See
   memory off, priority 0.
 - MCR = `03E0`: all floating-point exceptions masked, round to nearest.
 - Every other register is 0, so execution starts at `00:0000` syllable 0.
+  In particular IST is clear and ISSEL:ISP is `00:0000`: software must set
+  up the interrupt stack before the first trap or interrupt (see
+  [section 7](#the-interrupt-stack)).
 - CPU 0 runs; the other CPUs stay halted (starting them is **not yet
   defined**).
 
@@ -407,6 +410,45 @@ changed. On any trap, SP, FP and the stack are unchanged.
 - Handlers run in supervisor mode on the **interrupt stack**, and return
   with RET, which restores everything the interrupted code had: code
   address, FP, stack and the whole PSW (flags, priority, EIE, mode).
+
+### The interrupt stack
+
+Each CPU has an **interrupt stack** for handlers, separate from the
+stacks programs run on, as the HP 3000's Interrupt Control Stack was.
+
+- **Where it is:** ISSEL:ISP (privileged registers, one pair per CPU) is
+  the *base* of the interrupt stack, the address just above its first
+  word: the stack grows down from there like any other. Entering and
+  leaving handlers never changes ISSEL:ISP.
+- **Who uses it:** traps, hardware interrupts and calls through
+  privileged gates. Ordinary calls stay on the caller's stack.
+- **PSW.IST** (bit 7) says whether the CPU is running on the interrupt
+  stack:
+  - entry with IST **clear** switches to the empty interrupt stack, at
+    ISSEL:ISP, and sets IST;
+  - entry with IST **set** (a trap inside a handler, or a higher-priority
+    interrupt) pushes onto the current interrupt stack without switching;
+  - RET through an interrupt record restores the saved PSW, so IST
+    returns to what it was: clear again when the outermost handler
+    returns to the interrupted program.
+- **What it protects:** supervisor data never goes on a program's stack,
+  and a stack overflow on a program's stack can be handled, because its
+  handler runs on the interrupt stack.
+
+The operating system must:
+
+- set ISSEL:ISP on every CPU before enabling interrupts or allowing a
+  trap, since at reset it is `00:0000`;
+- keep the interrupt stack's pages **resident, writable and
+  supervisor-only**, and large enough for the deepest nesting it allows
+  (each entry takes 8 words: a 6-word interrupt record and 2 words of
+  information, or 6 for a privileged call). A fault while pushing onto it
+  is a [double fault](#double-faults);
+- not clear IST while running on the interrupt stack: the next entry
+  would start again at ISSEL:ISP and overwrite the live frames.
+
+How a task switch moves between interrupt-stack frames of different tasks
+is part of hardware multitasking, which is **not yet defined**.
 
 ### Interrupt records
 
