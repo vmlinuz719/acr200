@@ -279,7 +279,12 @@ static cpu_step_result_t execute_return_and_delete(cpu_t *cpu, uint8_t opcode)
  * of imm12, then the low 8 bits. imm12 selects an entry in the call gate
  * table, which starts at the virtual page in CGTR. Each entry is two words:
  *   word 0  PC of the procedure
- *   word 1  bits 0-6 reserved, bit 7 Present, bits 8-15 CSEL of the procedure
+ *   word 1  bits 0-5 reserved, bit 6 Present, bit 7 Callable (C),
+ *           bits 8-15 CSEL of the procedure
+ * CALLF may only use a gate whose C bit is set; traps and interrupts enter
+ * their gates regardless. A gate that is not present, or not callable by
+ * CALLF, raises trap 9 with the entry's address, so the handler can read the
+ * entry to see which.
  * Entries 2048-4095 are privileged: calling through one enters supervisor
  * mode. They should be kept in read-only pages (a software convention).
  *
@@ -304,7 +309,8 @@ static cpu_step_result_t execute_return_and_delete(cpu_t *cpu, uint8_t opcode)
 
 #define CALL_GATE_ENTRY_WORDS        2
 #define CALL_GATE_FIRST_PRIVILEGED   2048
-#define CALL_GATE_PRESENT            WORD_BIT(7)
+#define CALL_GATE_PRESENT            WORD_BIT(6)
+#define CALL_GATE_CALLABLE           WORD_BIT(7)
 #define CALL_GATE_CODE_SELECTOR_MASK 0x00FFu
 
 /*
@@ -420,8 +426,8 @@ static bool enter_privileged(cpu_t *cpu, uint8_t procedure_selector, word_t proc
  * the record cannot be pushed.
  */
 /* Read call gate `gate_index`. Returns false, with *trap filled in, if it
-   cannot be read or is not present. */
-static bool read_call_gate(cpu_t *cpu, unsigned gate_index, uint8_t *procedure_selector,
+   cannot be read, is not present, or (for CALLF) is not callable. */
+static bool read_call_gate(cpu_t *cpu, unsigned gate_index, bool from_callf, uint8_t *procedure_selector,
                            word_t *procedure_counter, trap_t *trap)
 {
     virtual_address_t table_address = (virtual_address_t)cpu->call_gate_table_page << PAGE_NUMBER_SHIFT;
@@ -440,6 +446,12 @@ static bool read_call_gate(cpu_t *cpu, unsigned gate_index, uint8_t *procedure_s
         trap->instruction_address = cpu->instruction_address;
         return false;
     }
+    if (from_callf && (gate_control.value & CALL_GATE_CALLABLE) == 0) {
+        trap->reason = TRAP_CALL_GATE_NOT_PRESENT;
+        trap->faulting_address = entry_address;
+        trap->instruction_address = cpu->instruction_address;
+        return false;
+    }
 
     *procedure_selector = (uint8_t)(gate_control.value & CALL_GATE_CODE_SELECTOR_MASK);
     *procedure_counter = gate_counter.value;
@@ -451,7 +463,7 @@ static bool enter_call_gate(cpu_t *cpu, unsigned gate_index, trap_t *trap)
 {
     uint8_t procedure_selector;
     word_t procedure_counter;
-    if (!read_call_gate(cpu, gate_index, &procedure_selector, &procedure_counter, trap)) {
+    if (!read_call_gate(cpu, gate_index, true, &procedure_selector, &procedure_counter, trap)) {
         return false;
     }
     if (gate_index >= CALL_GATE_FIRST_PRIVILEGED) {
@@ -2037,7 +2049,7 @@ static bool enter_handler(cpu_t *cpu, unsigned offset, const word_t *information
 {
     uint8_t procedure_selector;
     word_t procedure_counter;
-    if (!read_call_gate(cpu, CALL_GATE_FIRST_PRIVILEGED + offset, &procedure_selector, &procedure_counter,
+    if (!read_call_gate(cpu, CALL_GATE_FIRST_PRIVILEGED + offset, false, &procedure_selector, &procedure_counter,
                         entry_trap)) {
         return false;
     }

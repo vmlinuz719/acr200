@@ -554,7 +554,7 @@ const char *trap_reason_name(trap_reason_t reason)
     case TRAP_ILLEGAL_INSTRUCTION:    return "illegal instruction";
     case TRAP_PRIVILEGED_INSTRUCTION: return "privileged instruction";
     case TRAP_TYPE_ERROR:             return "type error";
-    case TRAP_CALL_GATE_NOT_PRESENT:  return "call gate not present";
+    case TRAP_CALL_GATE_NOT_PRESENT:  return "call gate not present or not callable";
     case TRAP_FLOATING_POINT:         return "floating-point exception";
     }
     return "unknown trap";

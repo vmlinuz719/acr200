@@ -256,8 +256,13 @@ entry *n* is at CGTR's page address + 2*n*.
 | Word | Contents |
 |---|---|
 | 0 | PC of the procedure |
-| 1 | Bits 0-6 reserved, bit 7 Present, bits 8-15 CSEL of the procedure |
+| 1 | Bits 0-5 reserved, bit 6 Present (P), bit 7 Callable (C), bits 8-15 CSEL of the procedure |
 
+- CALLF may only target an entry whose **C** (Callable) bit is set, in
+  either range. Traps and hardware interrupts enter their entries whether
+  C is set or not, so an operating system leaves C clear on the entries of
+  its trap and interrupt handlers: an application cannot then fake a trap
+  or an interrupt by calling them.
 - Entries **0-2047** are ordinary far calls.
 - Entries **2048-4095** are privileged: calling through one enters
   supervisor mode on the interrupt stack, as a trap does (section 7). They
@@ -274,7 +279,9 @@ entry *n* is at CGTR's page address + 2*n*.
 ### CALLF imm12
 
 1. Read gate entry imm12. A page fault occurs if the entry is not paged
-   in; the **call gate not present** trap if its Present bit is clear.
+   in; trap 9 (**call gate not present or not callable**) if its P or C
+   bit is clear. The trap reports the entry's address, so its handler can
+   read the entry to see which.
 2. For an **ordinary** gate (0-2047): push an activation record (return to
    the syllable after the CALLF, the caller's FP and CSEL), set FP to point
    at it, and jump to the gate's CSEL:PC at syllable 0. The stack is not
@@ -352,7 +359,7 @@ at FP+3 as a far pointer:
 ```
 caller (user mode):  D0          LDZW         reserve a word result
                      C0 00 05    LDCW 5       the argument
-                     F8 0B       CALLF 2059   a privileged gate
+                     F8 0B       CALLF 2059   a privileged gate with P and C set
 callee:              21 03       LD.L FP+3    the caller's SSEL:SP (far pointer)
                      18          LD.W via it  the argument
                      82          INC
@@ -395,8 +402,8 @@ changed. On any trap, SP, FP and the stack are unchanged.
   exception is the MCR's last-exception field, which records why a
   floating-point operation trapped.
 - Trap *n* enters the handler at gate **2048 + n**; a hardware interrupt
-  with vector *v* enters the handler at gate **2048 + v**. Software raises
-  trap *n* with CALLF 2048 + *n*.
+  with vector *v* enters the handler at gate **2048 + v**. Software can
+  raise trap *n* with CALLF 2048 + *n* only if that gate's C bit is set.
 - Handlers run in supervisor mode on the **interrupt stack**, and return
   with RET, which restores everything the interrupted code had: code
   address, FP, stack and the whole PSW (flags, priority, EIE, mode).
@@ -468,7 +475,7 @@ stack.
 | 6 | 2054 | Illegal instruction | The instruction's word |
 | 7 | 2055 | Privileged instruction in user mode | The instruction's word |
 | 8 | 2056 | Type error | The stack item at fault |
-| 9 | 2057 | Call gate not present | The gate entry |
+| 9 | 2057 | Call gate not present, or not callable by CALLF | The gate entry |
 | 10 | 2058 | Floating-point exception (unmasked) | The destination operand |
 
 ### Double faults

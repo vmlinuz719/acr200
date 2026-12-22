@@ -125,7 +125,7 @@ typedef enum {
     TRAP_ILLEGAL_INSTRUCTION,
     TRAP_PRIVILEGED_INSTRUCTION, /* supervisor-only instruction in user mode */
     TRAP_TYPE_ERROR,             /* instruction got operands of incompatible types */
-    TRAP_CALL_GATE_NOT_PRESENT,  /* CALLF through a gate entry whose Present bit is clear */
+    TRAP_CALL_GATE_NOT_PRESENT,  /* a gate entry not present, or (for CALLF) not callable */
     TRAP_FLOATING_POINT,         /* an unmasked floating-point exception */
 } trap_reason_t;
 
