@@ -111,44 +111,6 @@ void *cpu_thread_main(void *argument)
 
 /* ---- Registers -------------------------------------------------------------- */
 
-word_t cpu_get_psw(cpu_t *cpu)
-{
-    return atomic_load_explicit(&cpu->program_status_word, memory_order_relaxed);
-}
-
-void cpu_set_psw(cpu_t *cpu, word_t psw)
-{
-    atomic_store_explicit(&cpu->program_status_word, psw, memory_order_relaxed);
-}
-
-bool cpu_psw_flag(cpu_t *cpu, word_t flag_mask)
-{
-    return (cpu_get_psw(cpu) & flag_mask) != 0;
-}
-
-void cpu_set_psw_flag(cpu_t *cpu, word_t flag_mask, bool set)
-{
-    word_t psw = cpu_get_psw(cpu);
-    if (set) {
-        psw |= flag_mask;
-    } else {
-        psw &= (word_t)~flag_mask;
-    }
-    cpu_set_psw(cpu, psw);
-}
-
-int cpu_get_priority(cpu_t *cpu)
-{
-    return (cpu_get_psw(cpu) & PSW_PRIORITY_MASK) >> PSW_PRIORITY_SHIFT;
-}
-
-void cpu_set_priority(cpu_t *cpu, int priority)
-{
-    word_t psw = cpu_get_psw(cpu) & (word_t)~PSW_PRIORITY_MASK;
-    psw |= (word_t)((priority << PSW_PRIORITY_SHIFT) & PSW_PRIORITY_MASK);
-    cpu_set_psw(cpu, psw);
-}
-
 code_address_t cpu_get_code_address(cpu_t *cpu)
 {
     unsigned code_byte = cpu_psw_flag(cpu, PSW_CODE_BYTE) ? 1 : 0;
@@ -265,13 +227,24 @@ bool cpu_write_memory(cpu_t *cpu, virtual_address_t address, tagged_word_t value
 }
 
 /*
- * Stores are all or nothing: first check that every word can be written,
- * then write them. The check loads the translations into the TLB, so the
- * writes find them there.
+ * Stores are all or nothing: first every word is translated and checked,
+ * and only then are any written. The physical addresses found by the check
+ * are kept in a write plan, so the writes go straight to them instead of
+ * translating every word a second time.
  */
-static bool check_value_is_writable(cpu_t *cpu, virtual_address_t address, address_wrap_t wrap,
-                                    unsigned word_count, trap_t *trap)
+#define MAXIMUM_WRITE_WORDS (2 * MAXIMUM_STACK_VALUE_WORDS) /* SWP and CPYP write two values */
+
+typedef struct {
+    unsigned word_count;
+    virtual_address_t virtual_addresses[MAXIMUM_WRITE_WORDS];  /* for reporting a fault */
+    physical_address_t physical_addresses[MAXIMUM_WRITE_WORDS];
+} write_plan_t;
+
+/* Translate and check `word_count` words from `address`, filling in `plan`. */
+static bool plan_write(cpu_t *cpu, virtual_address_t address, address_wrap_t wrap,
+                       unsigned word_count, write_plan_t *plan, trap_t *trap)
 {
+    plan->word_count = word_count;
     for (unsigned word_index = 0; word_index < word_count; word_index++) {
         virtual_address_t word_address = value_word_address(address, word_index, wrap);
         physical_address_t physical_address;
@@ -283,6 +256,28 @@ static bool check_value_is_writable(cpu_t *cpu, virtual_address_t address, addre
             fill_in_trap(cpu, trap, reason, word_address);
             return false;
         }
+        plan->virtual_addresses[word_index] = word_address;
+        plan->physical_addresses[word_index] = physical_address;
+    }
+    return true;
+}
+
+/*
+ * Write a value with its tags through a plan, starting at word `first_word`
+ * of the planned area. Only a device register that disappeared since the
+ * check can still fail here.
+ */
+static bool write_through_plan(cpu_t *cpu, const write_plan_t *plan, unsigned first_word,
+                               const word_t *words, unsigned word_count, word_tag_t type_tag, trap_t *trap)
+{
+    for (unsigned word_index = 0; word_index < word_count; word_index++) {
+        unsigned plan_index = first_word + word_index;
+        tagged_word_t tagged = make_tagged_word(words[word_index], tag_for_word_of_value(type_tag, word_index));
+        trap_reason_t reason = trap_for_memory_status(physical_write(plan->physical_addresses[plan_index], tagged));
+        if (reason != TRAP_NONE) {
+            fill_in_trap(cpu, trap, reason, plan->virtual_addresses[plan_index]);
+            return false;
+        }
     }
     return true;
 }
@@ -290,18 +285,11 @@ static bool check_value_is_writable(cpu_t *cpu, virtual_address_t address, addre
 bool cpu_store_value(cpu_t *cpu, virtual_address_t address, address_wrap_t wrap,
                      const word_t *words, unsigned word_count, word_tag_t type_tag, trap_t *trap)
 {
-    if (!check_value_is_writable(cpu, address, wrap, word_count, trap)) {
+    write_plan_t plan;
+    if (!plan_write(cpu, address, wrap, word_count, &plan, trap)) {
         return false;
     }
-
-    for (unsigned word_index = 0; word_index < word_count; word_index++) {
-        word_tag_t tag = tag_for_word_of_value(type_tag, word_index);
-        virtual_address_t word_address = value_word_address(address, word_index, wrap);
-        if (!cpu_write_memory(cpu, word_address, make_tagged_word(words[word_index], tag), trap)) {
-            return false;
-        }
-    }
-    return true;
+    return write_through_plan(cpu, &plan, 0, words, word_count, type_tag, trap);
 }
 
 bool cpu_load_words(cpu_t *cpu, virtual_address_t address, address_wrap_t wrap,
@@ -451,16 +439,16 @@ bool cpu_swap_top_values(cpu_t *cpu, trap_t *trap)
     }
 
     /* All or nothing: check the whole area both values occupy before writing either. */
-    if (!check_value_is_writable(cpu, top, WRAP_AT_16_BITS, top_size + second_size, trap)) {
+    write_plan_t plan;
+    if (!plan_write(cpu, top, WRAP_AT_16_BITS, top_size + second_size, &plan, trap)) {
         return false;
     }
 
     /* The old second item goes on top; the old top item goes right below it. */
-    virtual_address_t new_second = value_word_address(top, second_size, WRAP_AT_16_BITS);
-    if (!cpu_store_value(cpu, top, WRAP_AT_16_BITS, second_value, second_size, second_tag, trap)) {
+    if (!write_through_plan(cpu, &plan, 0, second_value, second_size, second_tag, trap)) {
         return false;
     }
-    return cpu_store_value(cpu, new_second, WRAP_AT_16_BITS, top_value, top_size, top_tag, trap);
+    return write_through_plan(cpu, &plan, second_size, top_value, top_size, top_tag, trap);
 }
 
 bool cpu_copy_top_pair(cpu_t *cpu, trap_t *trap)
@@ -485,16 +473,16 @@ bool cpu_copy_top_pair(cpu_t *cpu, trap_t *trap)
        new SP, the copy of the second item right below it. */
     word_t new_stack_pointer = (word_t)(cpu->stack_pointer - top_size - second_size);
     virtual_address_t new_top = selector_address(cpu->stack_selector, new_stack_pointer);
-    virtual_address_t new_second = value_word_address(new_top, top_size, WRAP_AT_16_BITS);
 
     /* All or nothing: check the whole area before writing either copy. */
-    if (!check_value_is_writable(cpu, new_top, WRAP_AT_16_BITS, top_size + second_size, trap)) {
+    write_plan_t plan;
+    if (!plan_write(cpu, new_top, WRAP_AT_16_BITS, top_size + second_size, &plan, trap)) {
         return false;
     }
-    if (!cpu_store_value(cpu, new_second, WRAP_AT_16_BITS, second_value, second_size, second_tag, trap)) {
+    if (!write_through_plan(cpu, &plan, top_size, second_value, second_size, second_tag, trap)) {
         return false;
     }
-    if (!cpu_store_value(cpu, new_top, WRAP_AT_16_BITS, top_value, top_size, top_tag, trap)) {
+    if (!write_through_plan(cpu, &plan, 0, top_value, top_size, top_tag, trap)) {
         return false;
     }
     cpu->stack_pointer = new_stack_pointer;

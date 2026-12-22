@@ -192,14 +192,48 @@ void *cpu_thread_main(void *argument);
 
 /* ---- Registers ---- */
 
-word_t cpu_get_psw(cpu_t *cpu);
-void cpu_set_psw(cpu_t *cpu, word_t psw);
-bool cpu_psw_flag(cpu_t *cpu, word_t flag_mask);
-void cpu_set_psw_flag(cpu_t *cpu, word_t flag_mask, bool set);
+/*
+ * The PSW accessors are inline: every instruction reads PSW flags many times
+ * (fetching syllables, translating addresses, checking for interrupts).
+ */
+static inline word_t cpu_get_psw(cpu_t *cpu)
+{
+    return atomic_load_explicit(&cpu->program_status_word, memory_order_relaxed);
+}
+
+static inline void cpu_set_psw(cpu_t *cpu, word_t psw)
+{
+    atomic_store_explicit(&cpu->program_status_word, psw, memory_order_relaxed);
+}
+
+static inline bool cpu_psw_flag(cpu_t *cpu, word_t flag_mask)
+{
+    return (cpu_get_psw(cpu) & flag_mask) != 0;
+}
+
+static inline void cpu_set_psw_flag(cpu_t *cpu, word_t flag_mask, bool set)
+{
+    word_t psw = cpu_get_psw(cpu);
+    if (set) {
+        psw |= flag_mask;
+    } else {
+        psw &= (word_t)~flag_mask;
+    }
+    cpu_set_psw(cpu, psw);
+}
 
 /* Interrupt priority, 0-15, from PSW bits 0-3. */
-int cpu_get_priority(cpu_t *cpu);
-void cpu_set_priority(cpu_t *cpu, int priority);
+static inline int cpu_get_priority(cpu_t *cpu)
+{
+    return (cpu_get_psw(cpu) & PSW_PRIORITY_MASK) >> PSW_PRIORITY_SHIFT;
+}
+
+static inline void cpu_set_priority(cpu_t *cpu, int priority)
+{
+    word_t psw = cpu_get_psw(cpu) & (word_t)~PSW_PRIORITY_MASK;
+    psw |= (word_t)((priority << PSW_PRIORITY_SHIFT) & PSW_PRIORITY_MASK);
+    cpu_set_psw(cpu, psw);
+}
 
 code_address_t cpu_get_code_address(cpu_t *cpu);
 void cpu_set_code_address(cpu_t *cpu, code_address_t address);

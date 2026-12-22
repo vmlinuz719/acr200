@@ -95,10 +95,10 @@ static trap_reason_t check_access_rights(word_t page_table_entry, access_type_t 
 trap_reason_t mmu_translate(cpu_t *cpu, virtual_address_t virtual_address,
                             access_type_t access, physical_address_t *physical_address)
 {
-    bool supervisor = cpu_psw_flag(cpu, PSW_SUPERVISOR);
     virtual_address &= VIRTUAL_ADDRESS_MASK;
 
-    /* With virtual memory off (VME clear), virtual addresses are physical and must fit in 20 bits. */
+    /* With virtual memory off (VME clear), virtual addresses are physical and
+       must fit in 20 bits. This is checked first: it is the common case. */
     if (!cpu_psw_flag(cpu, PSW_VIRTUAL_MEMORY)) {
         if (virtual_address >= PHYSICAL_ADDRESS_SPACE_WORDS) {
             return TRAP_BUS_ERROR;
@@ -106,6 +106,8 @@ trap_reason_t mmu_translate(cpu_t *cpu, virtual_address_t virtual_address,
         *physical_address = virtual_address;
         return TRAP_NONE;
     }
+
+    bool supervisor = cpu_psw_flag(cpu, PSW_SUPERVISOR);
 
     uint16_t virtual_page_number = (uint16_t)(virtual_address >> PAGE_NUMBER_SHIFT);
     unsigned word_in_page = virtual_address & PAGE_OFFSET_MASK;
