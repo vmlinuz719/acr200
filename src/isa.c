@@ -43,6 +43,7 @@
  *   93     RMD     pop the top item; the next one down becomes its remainder by it
  *   94     ASHL    pop a shift amount and shift the next item down arithmetically
  *   95     LSHL    pop a shift amount and shift the next item down logically
+ *   96     ROTL    pop a rotate amount and rotate the next item down
  *   C0     LDCW    push an inline word constant             tag word
  *   C1     LDCL    push an inline double word constant      tag double word
  *   C2     LDCSF   push an inline IEEE binary32 constant    tag float32
@@ -107,6 +108,7 @@
 #define OPCODE_RMD   0x93
 #define OPCODE_ASHL  0x94
 #define OPCODE_LSHL  0x95
+#define OPCODE_ROTL  0x96
 #define OPCODE_LDCW  0xC0
 #define OPCODE_LDCL  0xC1
 #define OPCODE_LDCSF 0xC2
@@ -622,7 +624,7 @@ static cpu_step_result_t execute_swap(cpu_t *cpu, uint8_t opcode)
     return STEP_CONTINUE;
 }
 
-/* ---- Arithmetic and logic (82-86, 8A-95) ----------------------------------
+/* ---- Arithmetic and logic (82-86, 8A-96) ----------------------------------
  *
  * Two-operand instructions (ADD, SUB, AND, OR, XOR, CMP); the one-operand
  * ones (INC, DEC, COM, NEG, TST) are further down.
@@ -1161,6 +1163,35 @@ static integer_result_t shift_logical(uint32_t number, int64_t amount, unsigned 
 }
 
 /*
+ * ROTL: as LSHL, but the bits moved out of one end come back in at the
+ * other. Rotating by the width leaves the value as it was, so only the
+ * amount modulo the width matters. N and Z come from the result and V is
+ * cleared. C receives the last bit rotated out, which is where it landed:
+ * the result's bit 0 after a left rotate, its top bit after a right one.
+ * It is cleared for an amount of 0.
+ */
+static integer_result_t rotate(uint32_t number, int64_t amount, unsigned bit_count)
+{
+    uint32_t mask = width_mask_for(bit_count);
+    int64_t left_distance = amount % (int64_t)bit_count;  /* -width < left_distance < width */
+    if (left_distance < 0) {
+        left_distance += bit_count;                       /* right by n is left by width - n */
+    }
+
+    uint32_t rotated = number;
+    if (left_distance != 0) {
+        rotated = ((number << left_distance) | (number >> (bit_count - left_distance))) & mask;
+    }
+    integer_result_t result = make_integer_result(rotated, bit_count);
+    if (amount > 0) {
+        result.carry = (rotated & 1u) != 0;
+    } else if (amount < 0) {
+        result.carry = (rotated >> (bit_count - 1)) != 0;
+    }
+    return result;
+}
+
+/*
  * The last bit a shift moves out of the value: the one C receives. None
  * (0) for an amount of 0. Past the width the shift goes on moving out fill
  * bits: zeros, or for ASHL to the right, copies of the sign bit.
@@ -1186,8 +1217,8 @@ static bool last_bit_shifted_out(uint32_t number, int64_t amount, unsigned bit_c
     return (number >> (distance - 1)) & 1u;
 }
 
-/* ASHL and LSHL: pop the shift amount and shift the integer below it. C gets
-   the last bit shifted out. */
+/* ASHL, LSHL and ROTL: pop the amount and shift or rotate the integer below
+   it. For the shifts, C gets the last bit shifted out. */
 static cpu_step_result_t execute_shift(cpu_t *cpu, uint8_t opcode)
 {
     stack_value_t amount;
@@ -1203,14 +1234,17 @@ static cpu_step_result_t execute_shift(cpu_t *cpu, uint8_t opcode)
 
     int64_t signed_amount = sign_extend_number(integer_value_of(&amount), amount.word_count * 16);
     unsigned bit_count = value.word_count * 16;
+    uint32_t number = integer_value_of(&value);
     integer_result_t result;
-    if (opcode == OPCODE_ASHL) {
-        result = shift_arithmetic(integer_value_of(&value), signed_amount, bit_count);
+    if (opcode == OPCODE_ROTL) {
+        result = rotate(number, signed_amount, bit_count);
+    } else if (opcode == OPCODE_ASHL) {
+        result = shift_arithmetic(number, signed_amount, bit_count);
+        result.carry = last_bit_shifted_out(number, signed_amount, bit_count, true);
     } else {
-        result = shift_logical(integer_value_of(&value), signed_amount, bit_count);
+        result = shift_logical(number, signed_amount, bit_count);
+        result.carry = last_bit_shifted_out(number, signed_amount, bit_count, false);
     }
-    bool fill_with_sign = opcode == OPCODE_ASHL;
-    result.carry = last_bit_shifted_out(integer_value_of(&value), signed_amount, bit_count, fill_with_sign);
     return finish_integer_result(cpu, amount.word_count, &value, &result);
 }
 
@@ -2273,6 +2307,7 @@ void isa_initialize(void)
     opcode_table[OPCODE_RMD] = execute_remainder;
     opcode_table[OPCODE_ASHL] = execute_shift;
     opcode_table[OPCODE_LSHL] = execute_shift;
+    opcode_table[OPCODE_ROTL] = execute_shift;
 
     opcode_table[OPCODE_LDCW] = execute_load_constant;
     opcode_table[OPCODE_LDCL] = execute_load_constant;
