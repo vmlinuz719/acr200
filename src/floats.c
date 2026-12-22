@@ -178,17 +178,21 @@ void float_from_integer(int32_t value, word_tag_t to_tag, word_t *to_words)
 void float_arithmetic(float_operation_t operation, word_tag_t tag,
                       const word_t *first, const word_t *second, word_t *result)
 {
-    (void)operation; /* FLOAT_ADD is the only operation so far */
-
     if (tag == TAG_FLOAT_32) {
-        float32_t sum = f32_add(float32_from_words(first), float32_from_words(second));
-        float32_to_words(sum, result);
+        float32_t a = float32_from_words(first);
+        float32_t b = float32_from_words(second);
+        float32_t answer = operation == FLOAT_MULTIPLY ? f32_mul(a, b) : f32_add(a, b);
+        float32_to_words(answer, result);
     } else if (tag == TAG_FLOAT_64) {
-        float64_t sum = f64_add(float64_from_words(first), float64_from_words(second));
-        float64_to_words(sum, result);
+        float64_t a = float64_from_words(first);
+        float64_t b = float64_from_words(second);
+        float64_t answer = operation == FLOAT_MULTIPLY ? f64_mul(a, b) : f64_add(a, b);
+        float64_to_words(answer, result);
     } else if (tag == TAG_FLOAT_80) {
-        extFloat80_t sum = extF80_add(float80_from_words(first), float80_from_words(second));
-        float80_to_words(sum, result);
+        extFloat80_t a = float80_from_words(first);
+        extFloat80_t b = float80_from_words(second);
+        extFloat80_t answer = operation == FLOAT_MULTIPLY ? extF80_mul(a, b) : extF80_add(a, b);
+        float80_to_words(answer, result);
     }
 }
 

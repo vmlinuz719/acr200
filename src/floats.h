@@ -39,6 +39,7 @@ void float80_to_words(extFloat80_t value, word_t *words);
 
 typedef enum {
     FLOAT_ADD,
+    FLOAT_MULTIPLY,
 } float_operation_t;
 
 /* Set up the rounding mode from `math_control` and clear the exception flags. */

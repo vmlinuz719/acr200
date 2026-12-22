@@ -221,7 +221,7 @@ the following words of a multi-word value are tagged 15 (invalid).
   not defined yet).
 - Only call and return instructions may handle **activation and interrupt
   records**:
-  ST and every instruction in `80`-`8F` give a type error on one.
+  ST and every instruction in `80`-`90` give a type error on one.
 
 ## 6. Procedure calls
 
@@ -615,6 +615,7 @@ instruction trap.
 | `8D` | OR | | Pop the source and OR it into the next item down |
 | `8E` | XOR | | Pop the source and XOR it into the next item down |
 | `8F` | CMP | | Compare the next item down with the source; pop both, keep only the flags |
+| `90` | MUL | | Pop the source and multiply the next item down by it |
 | `C0` | LDCW | imm16 | Push a word constant |
 | `C1` | LDCL | imm32 | Push a double word constant |
 | `C2` | LDCSF | immF32 | Push a float32 constant |
@@ -902,6 +903,20 @@ types, results and traps work as for ADD.
   of the true difference (so 0 − 8000 sets V).
 - Floats: the source's sign bit is flipped (also for a NaN), then the
   float add is done under the MCR rules.
+
+### MUL
+
+MUL multiplies the next item down by the popped source; operands, types,
+results and traps work as for ADD.
+
+- Integers: the product is computed after sign extension, and the low 16
+  or 32 bits (the destination's width) are kept. N and Z come from the
+  kept result. V is set when the signed product does not fit; C is set
+  when the unsigned product (both operands read as unsigned numbers of
+  that width) does not fit. The low half is the same either way, so one
+  instruction serves signed and unsigned code, which test V or C.
+- Floats: IEEE multiply under the MCR rules
+  ([section 8](#8-floating-point)).
 
 ### AND, OR, XOR
 

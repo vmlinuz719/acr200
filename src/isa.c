@@ -37,6 +37,7 @@
  *   8D     OR      pop the top item and OR it into the next one down
  *   8E     XOR     pop the top item and XOR it into the next one down
  *   8F     CMP     like SUB, but keep only the flags: both operands are popped
+ *   90     MUL     pop the top item and multiply the next one down by it
  *   C0     LDCW    push an inline word constant             tag word
  *   C1     LDCL    push an inline double word constant      tag double word
  *   C2     LDCSF   push an inline IEEE binary32 constant    tag float32
@@ -95,6 +96,7 @@
 #define OPCODE_OR    0x8D
 #define OPCODE_XOR   0x8E
 #define OPCODE_CMP   0x8F
+#define OPCODE_MUL   0x90
 #define OPCODE_LDCW  0xC0
 #define OPCODE_LDCL  0xC1
 #define OPCODE_LDCSF 0xC2
@@ -610,7 +612,7 @@ static cpu_step_result_t execute_swap(cpu_t *cpu, uint8_t opcode)
     return STEP_CONTINUE;
 }
 
-/* ---- Arithmetic and logic (82-86, 8A-8F) ----------------------------------
+/* ---- Arithmetic and logic (82-86, 8A-90) ----------------------------------
  *
  * Two-operand instructions (ADD, SUB, AND, OR, XOR, CMP); the one-operand
  * ones (INC, DEC, COM, NEG, TST) are further down.
@@ -648,6 +650,7 @@ typedef enum {
     OPERATION_AND,
     OPERATION_OR,
     OPERATION_XOR,
+    OPERATION_MULTIPLY,
 } two_operand_operation_t;
 
 typedef struct {
@@ -754,6 +757,16 @@ static uint32_t width_mask_for(unsigned bit_count)
     return bit_count == 32 ? 0xFFFFFFFFu : 0xFFFFu;
 }
 
+/* A number of the given width (16 or 32 bits) read as signed. */
+static int64_t sign_extend_number(uint32_t number, unsigned bit_count)
+{
+    uint32_t sign_bit = 1u << (bit_count - 1);
+    if ((number & sign_bit) != 0) {
+        return (int64_t)number - ((int64_t)1 << bit_count);
+    }
+    return (int64_t)number;
+}
+
 /* first + second + carry_in at the given width (16 or 32 bits), with all flags. */
 static integer_result_t add_integers(uint32_t first, uint32_t second, unsigned carry_in, unsigned bit_count)
 {
@@ -797,6 +810,25 @@ static cpu_step_result_t finish_integer_result(cpu_t *cpu, unsigned words_to_pop
     return STEP_CONTINUE;
 }
 
+/*
+ * first * second at the given width (16 or 32 bits), keeping the low half of
+ * the product. V: the signed product does not fit. C: the unsigned product
+ * does not fit (both operands read as unsigned numbers of that width).
+ */
+static integer_result_t multiply_integers(uint32_t first, uint32_t second, unsigned bit_count)
+{
+    uint32_t width_mask = width_mask_for(bit_count);
+    uint64_t unsigned_product = (uint64_t)first * second;
+    integer_result_t result = make_integer_result((uint32_t)unsigned_product & width_mask, bit_count);
+    result.carry = (unsigned_product >> bit_count) != 0;
+
+    int64_t signed_first = sign_extend_number(first, bit_count);
+    int64_t signed_second = sign_extend_number(second, bit_count);
+    int64_t signed_product = signed_first * signed_second;
+    result.overflow = signed_product != sign_extend_number(result.number, bit_count);
+    return result;
+}
+
 static cpu_step_result_t integer_arithmetic_instruction(cpu_t *cpu, two_operand_operation_t operation,
                                                         const stack_value_t *source,
                                                         const stack_value_t *destination)
@@ -826,6 +858,9 @@ static cpu_step_result_t integer_arithmetic_instruction(cpu_t *cpu, two_operand_
         break;
     case OPERATION_XOR:
         result = make_integer_result(destination_number ^ source_number, bit_count);
+        break;
+    case OPERATION_MULTIPLY:
+        result = multiply_integers(destination_number, source_number, bit_count);
         break;
     }
 
@@ -893,7 +928,11 @@ static cpu_step_result_t float_arithmetic_instruction(cpu_t *cpu, two_operand_op
     if (operation == OPERATION_SUBTRACT) {
         float_negate(destination->tag, promoted_source);
     }
-    float_arithmetic(FLOAT_ADD, destination->tag, destination->words, promoted_source, result.words);
+    float_operation_t float_operation = FLOAT_ADD;
+    if (operation == OPERATION_MULTIPLY) {
+        float_operation = FLOAT_MULTIPLY;
+    }
+    float_arithmetic(float_operation, destination->tag, destination->words, promoted_source, result.words);
     return finish_float_result(cpu, source->word_count, &result);
 }
 
@@ -947,7 +986,7 @@ static cpu_step_result_t two_operand_instruction(cpu_t *cpu, two_operand_operati
         if (operation == OPERATION_COMPARE) {
             return float_compare_instruction(cpu, &source, &destination);
         }
-        if (operation != OPERATION_ADD && operation != OPERATION_SUBTRACT) {
+        if (operation != OPERATION_ADD && operation != OPERATION_SUBTRACT && operation != OPERATION_MULTIPLY) {
             return raise_type_error(cpu); /* no bitwise logic on floats */
         }
         return float_arithmetic_instruction(cpu, operation, &source, &destination);
@@ -986,6 +1025,13 @@ static cpu_step_result_t execute_xor(cpu_t *cpu, uint8_t opcode)
 {
     (void)opcode;
     return two_operand_instruction(cpu, OPERATION_XOR);
+}
+
+/* MUL: pop the source and multiply the destination by it. */
+static cpu_step_result_t execute_multiply(cpu_t *cpu, uint8_t opcode)
+{
+    (void)opcode;
+    return two_operand_instruction(cpu, OPERATION_MULTIPLY);
 }
 
 /* CMP: compare the destination with the source, pop both, keep the flags. */
@@ -1960,6 +2006,7 @@ void isa_initialize(void)
     opcode_table[OPCODE_OR] = execute_or;
     opcode_table[OPCODE_XOR] = execute_xor;
     opcode_table[OPCODE_CMP] = execute_compare;
+    opcode_table[OPCODE_MUL] = execute_multiply;
 
     opcode_table[OPCODE_LDCW] = execute_load_constant;
     opcode_table[OPCODE_LDCL] = execute_load_constant;
