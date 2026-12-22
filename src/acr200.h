@@ -69,13 +69,14 @@ typedef enum {
     TAG_CHARACTER_SLICE   = 0x5, /* 8-bit character string slice */
     TAG_BCD_SLICE         = 0x6, /* 4-bit packed BCD slice */
     TAG_ACTIVATION_RECORD = 0x7, /* procedure call activation record */
-    /* 0x8 to 0xE are reserved */
+    TAG_INTERRUPT_RECORD  = 0x8, /* activation record of a trap, interrupt or privileged call */
+    /* 0x9 to 0xE are reserved */
     TAG_INVALID           = 0xF, /* invalid; also marks the later words of a multi-word value */
 } word_tag_t;
 
 #define TAG_MASK 0xFu
 
-/* Short name of a tag, e.g. "word" or "float32"; "reserved" for 8 to 14. */
+/* Short name of a tag, e.g. "word" or "float32"; "reserved" for 9 to 14. */
 const char *tag_name(word_tag_t tag);
 
 /*

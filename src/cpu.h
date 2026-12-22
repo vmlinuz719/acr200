@@ -14,6 +14,8 @@
  *   PSW        Program status word (see the PSW_ constants below).
  *   PDP        Page directory pointer: physical page number (12 bits) of
  *              the page directory.
+ *   ISSEL:ISP  Interrupt stack (privileged): where traps, interrupts and
+ *              privileged calls start their stack when PSW.IST is clear.
  *   CGTR       Call gate table register (privileged): virtual page number
  *              (16 bits) of the call gate table; see isa.c (CALLF).
  *   MCR        Floating-point math control register (unprivileged; see the
@@ -42,6 +44,7 @@
 #define PSW_SUPERVISOR         WORD_BIT(8)  /* SVE: supervisor mode */
 #define PSW_INTERRUPT_ENABLE   WORD_BIT(9)  /* EIE: external interrupt enable */
 #define PSW_VIRTUAL_MEMORY     WORD_BIT(10) /* VME: virtual memory enable */
+#define PSW_INTERRUPT_STACK    WORD_BIT(7)  /* IST: running on the interrupt stack */
 #define PSW_CODE_BYTE          WORD_BIT(11) /* CB: code byte select */
 #define PSW_NEGATIVE           WORD_BIT(12) /* N */
 #define PSW_ZERO               WORD_BIT(13) /* Z */
@@ -163,6 +166,8 @@ typedef struct cpu {
     word_t page_directory_pointer;      /* PDP */
     word_t math_control;                /* MCR */
     word_t call_gate_table_page;        /* CGTR */
+    word_t interrupt_stack_pointer;     /* ISP */
+    uint8_t interrupt_stack_selector;   /* ISSEL */
     void *current_task_context;  /* placeholder for hardware multitasking */
 
     /* ---- Emulator state ---- */
@@ -239,7 +244,7 @@ bool cpu_push_value(cpu_t *cpu, const word_t *words, unsigned word_count,
                     word_tag_t type_tag, trap_t *trap);
 
 /* Longest value the stack helpers handle: an 80-bit float. */
-#define MAXIMUM_STACK_VALUE_WORDS 5
+#define MAXIMUM_STACK_VALUE_WORDS 6
 
 /*
  * The stack helpers below find the top value's type from the tag of the

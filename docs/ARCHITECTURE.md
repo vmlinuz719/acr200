@@ -12,7 +12,7 @@ as implemented by the emulator in this repository. Items marked
 4. [Data types and tags](#4-data-types-and-tags)
 5. [The stack](#5-the-stack)
 6. [Procedure calls](#6-procedure-calls)
-7. [Traps](#7-traps)
+7. [Traps and interrupts](#7-traps-and-interrupts)
 8. [Floating point](#8-floating-point)
 9. [Interrupts and multiprocessing](#9-interrupts-and-multiprocessing)
 10. [Instruction set](#10-instruction-set)
@@ -89,6 +89,8 @@ instruction is **not yet defined**).
 | MCR | 16 | Math control register (floating point; unprivileged) |
 | PDP | 12 | Page directory pointer: physical page number of the page directory (privileged) |
 | CGTR | 16 | Call gate table register: virtual page number of the call gate table (privileged) |
+| ISP | 16 | Interrupt stack pointer (privileged, one per CPU) |
+| ISSEL | 8 | Interrupt stack selector: ISSEL:ISP is where traps, interrupts and privileged calls start their stack (privileged, one per CPU) |
 
 **Address arithmetic**
 
@@ -109,7 +111,8 @@ addresses as `CSEL:PC.CB`, for example `01:0300.1`.
 | Bits | Name | Meaning |
 |---|---|---|
 | 0-3 | | Interrupt priority, 0-15 |
-| 4-7 | | Reserved |
+| 4-6 | | Reserved |
+| 7 | IST | On the interrupt stack |
 | 8 | SVE | Supervisor mode |
 | 9 | EIE | External interrupt enable |
 | 10 | VME | Virtual memory enable |
@@ -159,7 +162,8 @@ the following words of a multi-word value are tagged 15 (invalid).
 | 5 | Character string slice | | 8-bit characters; format **not yet defined** |
 | 6 | Packed BCD slice | | 4-bit digits; format **not yet defined** |
 | 7 | Activation record | 3 | See [section 6](#activation-records) |
-| 8-14 | Reserved | | |
+| 8 | Interrupt record | 6 | See [section 7](#interrupt-records) |
+| 9-14 | Reserved | | |
 | 15 | Invalid | | Also marks the later words of a multi-word value |
 
 **When tags matter**
@@ -209,10 +213,11 @@ the following words of a multi-word value are tagged 15 (invalid).
 - Multi-word stores are **not atomic between CPUs**: another CPU may see
   some new words and some old ones. Shared data needs a lock built on
   compare-and-swap.
-- Popping a value whose top word has a reserved (8-14) or invalid (15) tag
+- Popping a value whose top word has a reserved (9-14) or invalid (15) tag
   is a type error, and so, for now, is popping a slice (their sizes are
   not defined yet).
-- Only call and return instructions may handle **activation records**:
+- Only call and return instructions may handle **activation and interrupt
+  records**:
   ST and every instruction in `80`-`8F` give a type error on one.
 
 ## 6. Procedure calls
@@ -231,8 +236,7 @@ Return control word:
 
 | Bits | Name | Meaning |
 |---|---|---|
-| 0-5 | | Reserved |
-| 6 | SR | Supervisor return: returning leaves supervisor mode |
+| 0-6 | | Reserved |
 | 7 | CB | Code byte to return to |
 | 8-15 | | Return CSEL |
 
@@ -256,8 +260,10 @@ entry *n* is at CGTR's page address + 2*n*.
 
 - Entries **0-2047** are ordinary far calls.
 - Entries **2048-4095** are privileged: calling through one enters
-  supervisor mode. They should be kept in read-only pages (a software
-  convention, not checked by hardware).
+  supervisor mode on the interrupt stack, as a trap does (section 7). They
+  should be kept in read-only pages (a software convention, not checked by
+  hardware). Entries 2048 + *n* are also the handlers for trap *n* and
+  interrupt vector *n*.
 - Entries are read with the caller's own access rights, so user code can
   update unprivileged entries (for example to link another code segment on
   the fly). The table pages a user program calls through must therefore be
@@ -269,15 +275,17 @@ entry *n* is at CGTR's page address + 2*n*.
 
 1. Read gate entry imm12. A page fault occurs if the entry is not paged
    in; the **call gate not present** trap if its Present bit is clear.
-2. Push an activation record: return to the syllable after the CALLF, the
-   caller's FP and CSEL, and SR set only if this call switches
-   from user to supervisor mode.
-3. Set FP to point at the new record.
-4. Jump to the gate's CSEL:PC at syllable 0. For a privileged entry, set
-   SVE.
+2. For an **ordinary** gate (0-2047): push an activation record (return to
+   the syllable after the CALLF, the caller's FP and CSEL), set FP to point
+   at it, and jump to the gate's CSEL:PC at syllable 0. The stack is not
+   switched and privilege does not change.
+3. For a **privileged** gate (2048-4095): enter the procedure as a trap
+   does, with an interrupt record on the interrupt stack (see
+   [section 7](#entering-a-handler)), but with no trap information. The
+   caller's arguments and result slot stay on the caller's stack; see
+   [system calls](#system-calls).
 
-The stack is not switched. Flags are not changed. If anything traps,
-nothing is changed.
+Flags are not changed. If anything traps, nothing is changed.
 
 ### CALLS
 
@@ -289,7 +297,7 @@ CALLS pops the call target and calls it:
 It then works like CALLF: the activation record takes the target's place on
 the stack (returning to the syllable after the CALLS, with the caller's FP
 and CSEL), FP points at it, and execution continues at the target, syllable
-0. CALLS does not change privilege, so SR is never set. Any other type as
+0. CALLS does not change privilege. Any other type as
 the target is a type error. Flags are not changed; on any trap nothing is
 changed.
 
@@ -332,24 +340,52 @@ callee:   20 04       LD word at FP+4 (a)
 ```
 
 A procedure without a result skips step 1, and one without arguments
-returns with plain RET. Trap handlers follow the same layout: the faulting
-address sits where an argument would, and the handler returns with RETDL 1.
+returns with plain RET.
+
+### System calls
+
+A procedure called through a privileged gate runs on the interrupt stack,
+so its caller's arguments and result slot are not above its own frame.
+They are on the caller's stack, whose top is saved in the interrupt record
+at FP+3 as a far pointer:
+
+```
+caller (user mode):  D0          LDZW         reserve a word result
+                     C0 00 05    LDCW 5       the argument
+                     F8 0B       CALLF 2059   a privileged gate
+callee:              21 03       LD.L FP+3    the caller's SSEL:SP (far pointer)
+                     18          LD.W via it  the argument
+                     82          INC
+                     21 03       LD.L FP+3
+                     C0 00 01    LDCW 1
+                     8A          ADD          far pointer to the result slot
+                     03          ST via it
+                     41 00       RETDL 0      back to the caller's stack, removing 1 argument word
+```
+
+RETDL through an interrupt record first restores the caller's stack, then
+removes the arguments from it, leaving the result on top.
 
 ### RET and RETDL imm8
 
 1. Set SP to FP, discarding anything above the current frame.
-2. Pop the activation record at FP (anything else there is a type error).
-3. Load CSEL, PC, CB and FP from the record; leave supervisor mode if SR
-   is set.
-4. RETDL only: remove imm8 + 1 more words (1 to 256), normally the caller's
-   arguments. They are removed as raw words, without being read or
-   tag-checked.
+2. Pop the activation or interrupt record at FP (anything else there is a
+   type error).
+3. Through an **activation record**: load CSEL, PC, CB and FP from it.
+4. Through an **interrupt record**: also restore the PSW and the old
+   SSEL:SP, which returns to the interrupted stack and discards everything
+   pushed since, including the trap or interrupt information. This is
+   only allowed in supervisor mode; in user mode it is a privileged-
+   instruction trap.
+5. RETDL only: then remove imm8 + 1 more words (1 to 256), normally the
+   caller's arguments. They are removed as raw words, without being read
+   or tag-checked.
 
 RET does no privilege check of its own: returning into a supervisor-only
 page in user mode faults on the next instruction fetch. Flags are not
 changed. On any trap, SP, FP and the stack are unchanged.
 
-## 7. Traps
+## 7. Traps and interrupts
 
 ### Behaviour
 
@@ -358,35 +394,66 @@ changed. On any trap, SP, FP and the stack are unchanged.
   (registers, flags, stack and memory are as before it started). The one
   exception is the MCR's last-exception field, which records why a
   floating-point operation trapped.
-- Trap *n* is taken like **CALLF 2048 + n**: the handler runs in supervisor
-  mode, with SR set in the activation record if the trap came from user
-  mode.
-- Software raises trap *n* with an ordinary CALLF 2048 + *n*.
-- EIE and the interrupt priority are not changed.
+- Trap *n* enters the handler at gate **2048 + n**; a hardware interrupt
+  with vector *v* enters the handler at gate **2048 + v**. Software raises
+  trap *n* with CALLF 2048 + *n*.
+- Handlers run in supervisor mode on the **interrupt stack**, and return
+  with RET, which restores everything the interrupted code had: code
+  address, FP, stack and the whole PSW (flags, priority, EIE, mode).
 
-### Trap entry
+### Interrupt records
 
-1. Go back to the first syllable of the trapping instruction.
-2. Push the **faulting address** as a double word.
-3. Enter gate 2048 + *n* as CALLF does. The activation record returns to
-   the trapping instruction.
+An interrupt record (tag 8) is the activation record of a trap, a hardware
+interrupt or a privileged call. Six words, tagged word on top:
 
-The handler finds the faulting address just below its activation record, at
-FP + 3. To retry the instruction (after mapping a missing page, for
-example) it returns with **RETDL 1**, which removes the two words. Future
-handlers may instead kill the task, or push a deferred trap handler (**not
-yet defined**).
+| Word | Contents |
+|---|---|
+| 0 | Return PC |
+| 1 | Return FP |
+| 2 | Return control: CB (bit 7), return CSEL (bits 8-15); bits 0-6 reserved |
+| 3 | Old SP |
+| 4 | Old SSEL (low byte); words 3-4 together form a far pointer to the old stack top |
+| 5 | PSW at the time of entry |
+
+### Entering a handler
+
+1. For a trap, go back to the first syllable of the trapping instruction.
+   (An interrupt is taken between instructions.)
+2. Choose the new stack: if PSW.IST is clear, the **interrupt stack**,
+   starting at ISSEL:ISP; if the CPU is already on it (IST set), the
+   current stack.
+3. On the new stack, push the trap or interrupt **information** as a double
+   word (not for privileged calls), then an **interrupt record** saving the
+   current code address, FP, SSEL:SP and PSW.
+4. Set FP to point at the record, set SVE and IST, and for a hardware
+   interrupt set the CPU's priority to the interrupt's level. EIE is not
+   changed, so higher levels can still interrupt.
+5. Continue at the gate's CSEL:PC, syllable 0.
+
+The information is:
+
+- for a trap: the faulting address (see [trap numbers](#trap-numbers));
+- for a hardware interrupt: the vector in the low word, the level in the
+  high word.
 
 Stack on entry to a handler (lower addresses at the top):
 
 ```
-FP ->  FP+0  return PC                 (tag 7: activation record)
-       FP+1  return FP
-       FP+2  return control (SR, CB, CSEL)
-       FP+3  faulting address, low     (tag 1: double word)
-       FP+4  faulting address, high
-       ...   the interrupted program's stack
+FP ->  FP+0 .. FP+5   interrupt record  (tag 8)
+       FP+6           information, low  (tag 1: double word)
+       FP+7           information, high
+       ...            the interrupt stack below (empty, or an outer handler)
 ```
+
+To retry a trapping instruction (after mapping a missing page, for
+example) or to resume an interrupted program, the handler returns with
+**RET**. The information is discarded with the rest of the interrupt
+stack frame. Future handlers may instead kill the task, or push a deferred
+trap handler (**not yet defined**).
+
+Because a trap from user mode switches stacks, a stack overflow on the
+user's stack can be handled normally: its handler runs on the interrupt
+stack.
 
 ### Trap numbers
 
@@ -407,10 +474,9 @@ FP ->  FP+0  return PC                 (tag 7: activation record)
 ### Double faults
 
 If entering a handler fails (its gate is not present or not mapped, or the
-stack overflows while pushing the trap frame), that is a double fault. The
-emulator currently stops the machine with a message and leaves the CPU as
-it was at the original trap. A proper double-fault mechanism is **not yet
-defined**.
+interrupt stack overflows), that is a double fault. The CPU **halts**, with
+its state as it was when the original trap or interrupt happened. On
+multiprocessor models another CPU will be able to recover it.
 
 ## 8. Floating point
 
@@ -450,8 +516,10 @@ defined**.
 - Among the running CPUs that could take a request, it goes to the one with
   the lowest priority; if several share that priority, to the one with the
   lowest CPU number.
-- **Interrupt entry is not yet defined**: the emulator currently stops the
-  machine when an interrupt is taken.
+- A device's interrupt **vector** *v* selects handler gate 2048 + *v*;
+  entry is as for a trap ([section 7](#entering-a-handler)), and the CPU's
+  priority becomes the interrupt's level until the handler returns.
+- Each CPU has its own interrupt stack (ISSEL:ISP).
 - The atomic primitive for multiprocessor synchronisation is
   **compare-and-swap** on a word and its tag; its instruction is **not yet
   defined**.
@@ -843,12 +911,11 @@ unchanged.
 ## 11. Not yet defined
 
 - Instructions for:
-  - register access (PSW, MCR, PDP, CGTR, IX/ISEL, SP/FP/SSEL)
+  - register access (PSW, MCR, PDP, CGTR, ISSEL:ISP, IX/ISEL, SP/FP/SSEL)
   - TLB flushing
   - compare-and-swap
   - multiplication, division and shifts
 - Formats of the character and BCD slices.
-- Hardware interrupt entry.
 - Starting secondary CPUs; inter-processor interrupts.
 - Hardware multitasking.
-- Double-fault handling and deferred trap handlers.
+- Recovering a double-faulted CPU, and deferred trap handlers.

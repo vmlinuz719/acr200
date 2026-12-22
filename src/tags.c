@@ -14,6 +14,7 @@ const char *tag_name(word_tag_t tag)
     case TAG_CHARACTER_SLICE:   return "charslice";
     case TAG_BCD_SLICE:         return "bcdslice";
     case TAG_ACTIVATION_RECORD: return "activation";
+    case TAG_INTERRUPT_RECORD:  return "interrupt";
     case TAG_INVALID:           return "invalid";
     }
     return "reserved";
@@ -28,6 +29,7 @@ unsigned tag_value_size_in_words(word_tag_t tag)
     case TAG_FLOAT_64:    return 4;
     case TAG_FLOAT_80:    return 5;
     case TAG_ACTIVATION_RECORD: return 3; /* see activation.h */
+    case TAG_INTERRUPT_RECORD:  return 6; /* see activation.h */
     default:              return 0; /* format not defined yet, reserved, or invalid */
     }
 }

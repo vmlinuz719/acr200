@@ -189,6 +189,8 @@ typedef enum {
     REGISTER_PDP,
     REGISTER_MCR,
     REGISTER_CGTR,
+    REGISTER_ISP,
+    REGISTER_ISSEL,
     REGISTER_COUNT,
 } register_id_t;
 
@@ -210,6 +212,8 @@ static const register_description_t registers[REGISTER_COUNT] = {
     [REGISTER_PDP]  = { "pdp",  PDP_PHYSICAL_PAGE_MASK },
     [REGISTER_MCR]  = { "mcr",  0xFFFF },
     [REGISTER_CGTR] = { "cgtr", 0xFFFF },
+    [REGISTER_ISP]  = { "isp",  0xFFFF },
+    [REGISTER_ISSEL] = { "issel", 0xFF },
 };
 
 /* Returns REGISTER_COUNT if `text` is not a register name. */
@@ -238,6 +242,8 @@ static uint32_t get_register(cpu_t *cpu, register_id_t register_id)
     case REGISTER_PDP:  return cpu->page_directory_pointer;
     case REGISTER_MCR:  return cpu->math_control;
     case REGISTER_CGTR: return cpu->call_gate_table_page;
+    case REGISTER_ISP:  return cpu->interrupt_stack_pointer;
+    case REGISTER_ISSEL: return cpu->interrupt_stack_selector;
     case REGISTER_COUNT: break;
     }
     return 0;
@@ -263,6 +269,8 @@ static bool set_register(cpu_t *cpu, register_id_t register_id, uint32_t value)
     case REGISTER_PDP:  cpu->page_directory_pointer = (word_t)value; break;
     case REGISTER_MCR:  cpu->math_control = (word_t)value; break;
     case REGISTER_CGTR: cpu->call_gate_table_page = (word_t)value; break;
+    case REGISTER_ISP:  cpu->interrupt_stack_pointer = (word_t)value; break;
+    case REGISTER_ISSEL: cpu->interrupt_stack_selector = (uint8_t)value; break;
     case REGISTER_COUNT: return false;
     }
 
@@ -281,7 +289,8 @@ static void print_register(cpu_t *cpu, register_id_t register_id)
 /* PSW flags: upper case when set, lower case when clear. */
 static void format_psw_flags(cpu_t *cpu, char *buffer, size_t buffer_size)
 {
-    snprintf(buffer, buffer_size, "%s %s %s CB=%d %c%c%c%c",
+    snprintf(buffer, buffer_size, "%s %s %s %s CB=%d %c%c%c%c",
+             cpu_psw_flag(cpu, PSW_INTERRUPT_STACK) ? "IST" : "ist",
              cpu_psw_flag(cpu, PSW_SUPERVISOR) ? "SVE" : "sve",
              cpu_psw_flag(cpu, PSW_INTERRUPT_ENABLE) ? "EIE" : "eie",
              cpu_psw_flag(cpu, PSW_VIRTUAL_MEMORY) ? "VME" : "vme",
@@ -306,7 +315,8 @@ static void show_cpu(cpu_t *cpu)
            cpu->stack_selector, cpu->stack_pointer, cpu->frame_pointer,
            cpu->index_selector, cpu->index, cpu->page_directory_pointer);
     printf("  PSW=%04X priority=%d %s\n", cpu_get_psw(cpu), cpu_get_priority(cpu), flags_text);
-    printf("  MCR=%04X CGTR=%04X\n", cpu->math_control, cpu->call_gate_table_page);
+    printf("  MCR=%04X CGTR=%04X ISSEL:ISP=%02X:%04X\n", cpu->math_control, cpu->call_gate_table_page,
+           cpu->interrupt_stack_selector, cpu->interrupt_stack_pointer);
 }
 
 /* ---- Commands ------------------------------------------------------------------ */
@@ -831,7 +841,7 @@ static bool command_help(int argument_count, char **arguments)
     printf("\nNumbers are decimal unless written 0x.. (hex), 0o.. (octal) or 0b.. (binary);\n"
            "a K or M suffix multiplies by 1024 or 1048576.\n"
            "Code addresses are [selector:]offset[.byte], e.g. 0x12:0x3400.1.\n"
-           "Registers: pc cb csel sp fp ssel ix isel psw pdp mcr cgtr.\n"
+           "Registers: pc cb csel sp fp ssel ix isel psw pdp mcr cgtr isp issel.\n"
            "Press Ctrl-E to stop a running machine.\n");
     return true;
 }

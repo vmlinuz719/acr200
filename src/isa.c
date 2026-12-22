@@ -64,9 +64,12 @@
  */
 #include "isa.h"
 
+#include <stdio.h>
+
 #include "activation.h"
 #include "floats.h"
 #include "machine.h"
+#include "mmu.h"
 
 #define OPCODE_COUNT 256
 
@@ -161,6 +164,12 @@ static cpu_step_result_t execute_nop(cpu_t *cpu, uint8_t opcode)
     return STEP_CONTINUE;
 }
 
+/* Activation and interrupt records: only call and return instructions may touch them. */
+static bool is_call_record(word_tag_t tag)
+{
+    return tag == TAG_ACTIVATION_RECORD || tag == TAG_INTERRUPT_RECORD;
+}
+
 /* Raise a type error that blames the instruction itself. */
 static cpu_step_result_t raise_type_error(cpu_t *cpu)
 {
@@ -178,10 +187,14 @@ static cpu_step_result_t raise_type_error(cpu_t *cpu)
  * returns through it: CSEL, PC, CB and FP are loaded from the record. Flags
  * are not changed.
  *
- * If the record's SR bit is set and the CPU is in supervisor mode, the
- * return also leaves supervisor mode (undoing a CALLF that entered it).
+ * Through an INTERRUPT RECORD (a trap, an interrupt or a privileged call),
+ * RET also restores the PSW and the old SSEL:SP, which switches back to the
+ * interrupted stack and discards everything pushed since, including the
+ * trap or interrupt information. RETDL then removes its imm8 + 1 words from
+ * that restored stack: the arguments of a privileged call. Returning through
+ * an interrupt record in user mode is a privileged-instruction trap.
  *
- * If anything other than an activation record is at FP, that is a type
+ * If anything other than an activation or interrupt record is at FP, that is a type
  * error, and SP, FP and the stack are left unchanged. RET does no privilege
  * check of its own: returning into a supervisor-only page in user mode
  * faults on the next instruction fetch, like any other user access to a
@@ -203,6 +216,22 @@ static cpu_step_result_t return_through_frame(cpu_t *cpu, unsigned argument_word
     if (!cpu_read_stack_value(cpu, frame_offset, words, &word_count, &type_tag, &trap)) {
         return isa_take_trap(cpu, trap);
     }
+    if (type_tag == TAG_INTERRUPT_RECORD) {
+        if (!cpu_psw_flag(cpu, PSW_SUPERVISOR)) {
+            return raise_trap(cpu, TRAP_PRIVILEGED_INSTRUCTION);
+        }
+        interrupt_record_t interrupt_record = interrupt_record_from_words(words);
+        cpu_set_psw(cpu, interrupt_record.program_status_word);
+        cpu->stack_selector = interrupt_record.old_stack_selector;
+        cpu->stack_pointer = (word_t)(interrupt_record.old_stack_pointer + argument_words);
+        cpu->frame_pointer = interrupt_record.return_frame_pointer;
+        cpu->code_selector = interrupt_record.return_code_selector;
+        cpu->program_counter = interrupt_record.return_program_counter;
+        cpu_set_psw_flag(cpu, PSW_CODE_BYTE, interrupt_record.return_code_byte);
+        /* The PSW may have changed VME or privilege; drop cached translations. */
+        mmu_flush_tlb(cpu);
+        return STEP_CONTINUE;
+    }
     if (type_tag != TAG_ACTIVATION_RECORD) {
         trap.reason = TRAP_TYPE_ERROR;
         trap.faulting_address = cpu_stack_address(cpu, frame_offset);
@@ -217,9 +246,6 @@ static cpu_step_result_t return_through_frame(cpu_t *cpu, unsigned argument_word
     cpu->code_selector = record.return_code_selector;
     cpu->program_counter = record.return_program_counter;
     cpu_set_psw_flag(cpu, PSW_CODE_BYTE, record.return_code_byte);
-    if (record.supervisor_return) {
-        cpu_set_psw_flag(cpu, PSW_SUPERVISOR, false);
-    }
     return STEP_CONTINUE;
 }
 
@@ -262,11 +288,18 @@ static cpu_step_result_t execute_return_and_delete(cpu_t *cpu, uint8_t opcode)
  * A page fault occurs if the entry is not paged in; "call gate not present"
  * if its Present bit is clear.
  *
- * CALLF pushes an activation record (return to the syllable after the CALLF,
- * the caller's FP and CSEL, SR set only when this call switches from
- * user to supervisor mode), sets FP to point at it, and jumps to the
- * procedure at byte 0 of its CSEL:PC. The stack is not switched. Flags are
- * not changed. On any trap nothing is changed.
+ * Through an ordinary gate (0-2047), CALLF pushes an activation record
+ * (return to the syllable after the CALLF, the caller's FP and CSEL), sets FP
+ * to point at it, and jumps to the procedure at byte 0 of its CSEL:PC.
+ *
+ * Through a privileged gate (2048-4095) it enters the procedure as a trap
+ * does (see enter_privileged): an interrupt record saving the whole PSW and
+ * the old SSEL:SP, on the interrupt stack unless the CPU is already on it,
+ * and supervisor mode. The caller's arguments stay on the caller's stack;
+ * the procedure reaches them through the old SSEL:SP saved at FP+3 (a far
+ * pointer) and returns with RETDL to remove them.
+ *
+ * Flags are not changed. On any trap nothing is changed.
  */
 
 #define CALL_GATE_ENTRY_WORDS        2
@@ -279,18 +312,16 @@ static cpu_step_result_t execute_return_and_delete(cpu_t *cpu, uint8_t opcode)
  * words are removed from the stack (a call target taken from the stack),
  * then an activation record is pushed that returns to the current
  * CSEL:PC/CB with the caller's FP. FP is set to point at it and execution
- * continues at procedure_selector:procedure_counter, syllable 0. If
- * `enter_supervisor` is set, supervisor mode is entered, and SR is set in
- * the record when that is a change from user mode. Returns false, with *trap
- * filled in and nothing changed, if the record cannot be pushed.
+ * continues at procedure_selector:procedure_counter, syllable 0. Returns
+ * false, with *trap filled in and nothing changed, if the record cannot be
+ * pushed.
  */
 static bool call_procedure(cpu_t *cpu, unsigned words_to_pop, uint8_t procedure_selector,
-                           word_t procedure_counter, bool enter_supervisor, trap_t *trap)
+                           word_t procedure_counter, trap_t *trap)
 {
     activation_record_t record;
     record.return_program_counter = cpu->program_counter;
     record.return_frame_pointer = cpu->frame_pointer;
-    record.supervisor_return = enter_supervisor && !cpu_psw_flag(cpu, PSW_SUPERVISOR);
     record.return_code_byte = cpu_psw_flag(cpu, PSW_CODE_BYTE);
     record.return_code_selector = cpu->code_selector;
 
@@ -312,9 +343,73 @@ static bool call_procedure(cpu_t *cpu, unsigned words_to_pop, uint8_t procedure_
     cpu->code_selector = procedure_selector;
     cpu->program_counter = procedure_counter;
     cpu_set_psw_flag(cpu, PSW_CODE_BYTE, false);
-    if (enter_supervisor) {
-        cpu_set_psw_flag(cpu, PSW_SUPERVISOR, true);
+    return true;
+}
+
+/*
+ * Enter a privileged procedure: the work shared by traps, hardware
+ * interrupts and privileged gates.
+ *
+ * If the CPU is not already on the interrupt stack (PSW.IST clear), the new
+ * frame goes on the interrupt stack, starting at ISSEL:ISP; otherwise on the
+ * current stack. First `information_words` words of trap or interrupt
+ * information are pushed (tagged `information_tag`), then an interrupt
+ * record returning to the current CSEL:PC/CB with the current FP, SSEL:SP
+ * and PSW. FP points at the record; supervisor mode and IST are set; if
+ * `new_priority` is not negative, it becomes the CPU's priority. Execution
+ * continues at procedure_selector:procedure_counter, syllable 0.
+ *
+ * Returns false, with *trap filled in and the CPU unchanged, if the frame
+ * cannot be pushed.
+ */
+static bool enter_privileged(cpu_t *cpu, uint8_t procedure_selector, word_t procedure_counter,
+                             const word_t *information, unsigned information_words,
+                             word_tag_t information_tag, int new_priority, trap_t *trap)
+{
+    bool switch_stacks = !cpu_psw_flag(cpu, PSW_INTERRUPT_STACK);
+    uint8_t new_selector = switch_stacks ? cpu->interrupt_stack_selector : cpu->stack_selector;
+    word_t new_top = switch_stacks ? cpu->interrupt_stack_pointer : cpu->stack_pointer;
+
+    interrupt_record_t record;
+    record.return_program_counter = cpu->program_counter;
+    record.return_frame_pointer = cpu->frame_pointer;
+    record.return_code_byte = cpu_psw_flag(cpu, PSW_CODE_BYTE);
+    record.return_code_selector = cpu->code_selector;
+    record.old_stack_pointer = cpu->stack_pointer;
+    record.old_stack_selector = cpu->stack_selector;
+    record.program_status_word = cpu_get_psw(cpu);
+    word_t record_words[INTERRUPT_RECORD_WORDS];
+    interrupt_record_to_words(&record, record_words);
+
+    /* The information goes just below the record (at FP + 6). */
+    word_t record_pointer = (word_t)(new_top - information_words - INTERRUPT_RECORD_WORDS);
+    virtual_address_t record_address = ((virtual_address_t)new_selector << 16) | record_pointer;
+    if (information_words > 0) {
+        virtual_address_t information_address = ((virtual_address_t)new_selector << 16)
+                                                | (word_t)(record_pointer + INTERRUPT_RECORD_WORDS);
+        if (!cpu_store_value(cpu, information_address, WRAP_AT_16_BITS, information, information_words,
+                             information_tag, trap)) {
+            return false;
+        }
     }
+    if (!cpu_store_value(cpu, record_address, WRAP_AT_16_BITS, record_words, INTERRUPT_RECORD_WORDS,
+                         TAG_INTERRUPT_RECORD, trap)) {
+        return false;
+    }
+
+    /* Enter the procedure. Nothing below can trap. */
+    cpu->stack_selector = new_selector;
+    cpu->stack_pointer = record_pointer;
+    cpu->frame_pointer = record_pointer;
+    cpu->code_selector = procedure_selector;
+    cpu->program_counter = procedure_counter;
+    word_t psw = cpu_get_psw(cpu) | PSW_SUPERVISOR | PSW_INTERRUPT_STACK;
+    psw &= (word_t)~PSW_CODE_BYTE;
+    cpu_set_psw(cpu, psw);
+    if (new_priority >= 0) {
+        cpu_set_priority(cpu, new_priority);
+    }
+    mmu_flush_tlb(cpu); /* privilege changed */
     return true;
 }
 
@@ -324,29 +419,45 @@ static bool call_procedure(cpu_t *cpu, unsigned words_to_pop, uint8_t procedure_
  * with *trap filled in and nothing changed, if the gate cannot be used or
  * the record cannot be pushed.
  */
-static bool enter_call_gate(cpu_t *cpu, unsigned gate_index, trap_t *trap)
+/* Read call gate `gate_index`. Returns false, with *trap filled in, if it
+   cannot be read or is not present. */
+static bool read_call_gate(cpu_t *cpu, unsigned gate_index, uint8_t *procedure_selector,
+                           word_t *procedure_counter, trap_t *trap)
 {
-    /* Read the gate entry. */
     virtual_address_t table_address = (virtual_address_t)cpu->call_gate_table_page << PAGE_NUMBER_SHIFT;
     virtual_address_t entry_address = (table_address + gate_index * CALL_GATE_ENTRY_WORDS) & VIRTUAL_ADDRESS_MASK;
-    tagged_word_t procedure_counter;
-    tagged_word_t procedure_control;
-    if (!cpu_read_memory(cpu, entry_address, ACCESS_READ, &procedure_counter, trap)) {
+    tagged_word_t gate_counter;
+    tagged_word_t gate_control;
+    if (!cpu_read_memory(cpu, entry_address, ACCESS_READ, &gate_counter, trap)) {
         return false;
     }
-    if (!cpu_read_memory(cpu, (entry_address + 1) & VIRTUAL_ADDRESS_MASK, ACCESS_READ, &procedure_control, trap)) {
+    if (!cpu_read_memory(cpu, (entry_address + 1) & VIRTUAL_ADDRESS_MASK, ACCESS_READ, &gate_control, trap)) {
         return false;
     }
-    if ((procedure_control.value & CALL_GATE_PRESENT) == 0) {
+    if ((gate_control.value & CALL_GATE_PRESENT) == 0) {
         trap->reason = TRAP_CALL_GATE_NOT_PRESENT;
         trap->faulting_address = entry_address;
         trap->instruction_address = cpu->instruction_address;
         return false;
     }
 
-    bool privileged_gate = gate_index >= CALL_GATE_FIRST_PRIVILEGED;
-    uint8_t procedure_selector = (uint8_t)(procedure_control.value & CALL_GATE_CODE_SELECTOR_MASK);
-    return call_procedure(cpu, 0, procedure_selector, procedure_counter.value, privileged_gate, trap);
+    *procedure_selector = (uint8_t)(gate_control.value & CALL_GATE_CODE_SELECTOR_MASK);
+    *procedure_counter = gate_counter.value;
+    return true;
+}
+
+/* CALLF through gate `gate_index`: ordinary gates call, privileged ones enter. */
+static bool enter_call_gate(cpu_t *cpu, unsigned gate_index, trap_t *trap)
+{
+    uint8_t procedure_selector;
+    word_t procedure_counter;
+    if (!read_call_gate(cpu, gate_index, &procedure_selector, &procedure_counter, trap)) {
+        return false;
+    }
+    if (gate_index >= CALL_GATE_FIRST_PRIVILEGED) {
+        return enter_privileged(cpu, procedure_selector, procedure_counter, NULL, 0, TAG_WORD, -1, trap);
+    }
+    return call_procedure(cpu, 0, procedure_selector, procedure_counter, trap);
 }
 
 static cpu_step_result_t execute_call_far(cpu_t *cpu, uint8_t opcode)
@@ -385,7 +496,7 @@ static cpu_step_result_t execute_copy(cpu_t *cpu, uint8_t opcode)
     if (!cpu_read_top_value(cpu, value, &word_count, &type_tag, &trap)) {
         return isa_take_trap(cpu, trap);
     }
-    if (type_tag == TAG_ACTIVATION_RECORD) {
+    if (is_call_record(type_tag)) {
         return raise_type_error(cpu);
     }
     if (!cpu_push_value(cpu, value, word_count, type_tag, &trap)) {
@@ -410,7 +521,7 @@ static cpu_step_result_t execute_copy_pair(cpu_t *cpu, uint8_t opcode)
     if (!cpu_stack_value_type(cpu, top_size, &second_tag, &second_size, &trap)) {
         return isa_take_trap(cpu, trap);
     }
-    if (top_tag == TAG_ACTIVATION_RECORD || second_tag == TAG_ACTIVATION_RECORD) {
+    if (is_call_record(top_tag) || is_call_record(second_tag)) {
         return raise_type_error(cpu);
     }
     if (!cpu_copy_top_pair(cpu, &trap)) {
@@ -430,7 +541,7 @@ static cpu_step_result_t execute_delete(cpu_t *cpu, uint8_t opcode)
     if (!cpu_stack_value_type(cpu, 0, &type_tag, &word_count, &trap)) {
         return isa_take_trap(cpu, trap);
     }
-    if (type_tag == TAG_ACTIVATION_RECORD) {
+    if (is_call_record(type_tag)) {
         return raise_type_error(cpu);
     }
     if (!cpu_drop_value(cpu, &trap)) {
@@ -455,7 +566,7 @@ static cpu_step_result_t execute_delete_pair(cpu_t *cpu, uint8_t opcode)
     if (!cpu_stack_value_type(cpu, top_size, &second_tag, &second_size, &trap)) {
         return isa_take_trap(cpu, trap);
     }
-    if (top_tag == TAG_ACTIVATION_RECORD || second_tag == TAG_ACTIVATION_RECORD) {
+    if (is_call_record(top_tag) || is_call_record(second_tag)) {
         return raise_type_error(cpu);
     }
     cpu->stack_pointer = (word_t)(cpu->stack_pointer + top_size + second_size);
@@ -478,7 +589,7 @@ static cpu_step_result_t execute_swap(cpu_t *cpu, uint8_t opcode)
     if (!cpu_stack_value_type(cpu, top_size, &second_tag, &second_size, &trap)) {
         return isa_take_trap(cpu, trap);
     }
-    if (top_tag == TAG_ACTIVATION_RECORD || second_tag == TAG_ACTIVATION_RECORD) {
+    if (is_call_record(top_tag) || is_call_record(second_tag)) {
         return raise_type_error(cpu);
     }
     if (!cpu_swap_top_values(cpu, &trap)) {
@@ -1175,7 +1286,7 @@ static cpu_step_result_t execute_store(cpu_t *cpu, uint8_t opcode)
                               &value.tag, &trap)) {
         return isa_take_trap(cpu, trap);
     }
-    if (value.tag == TAG_ACTIVATION_RECORD) {
+    if (is_call_record(value.tag)) {
         return raise_type_error(cpu);
     }
 
@@ -1202,7 +1313,7 @@ static cpu_step_result_t execute_store(cpu_t *cpu, uint8_t opcode)
  * in the current CSEL, a double word a far address (its low 24 bits). The
  * activation record takes the target's place on the stack and returns to
  * the syllable after the CALLS, with the caller's FP and CSEL. Privilege is
- * not changed, so SR is never set. Any other type as the target is a type
+ * not changed. Any other type as the target is a type
  * error. Flags are not changed; on any trap nothing is changed.
  */
 /*
@@ -1242,7 +1353,7 @@ static cpu_step_result_t execute_call_stack(cpu_t *cpu, uint8_t opcode)
     if (target_result != STEP_CONTINUE) {
         return target_result;
     }
-    if (!call_procedure(cpu, target.word_count, procedure_selector, procedure_counter, false, &trap)) {
+    if (!call_procedure(cpu, target.word_count, procedure_selector, procedure_counter, &trap)) {
         return isa_take_trap(cpu, trap);
     }
     return STEP_CONTINUE;
@@ -1869,23 +1980,22 @@ cpu_step_result_t isa_execute(cpu_t *cpu, uint8_t opcode)
 /*
  * Trap entry
  * ----------
- * Trap number n is taken like CALLF 2048 + n, a privileged gate, so the
- * handler runs in supervisor mode (with SR set in the activation record if
- * the trap came from user mode). Software raises a trap the same way, with
- * CALLF 2048 + n.
+ * Trap number n enters the handler at privileged gate 2048 + n, on the
+ * interrupt stack (see enter_privileged). Software raises a trap the same
+ * way, with CALLF 2048 + n.
  *
  * Traps are precise: the code address first goes back to the first syllable
- * of the trapping instruction, and that is where the activation record
+ * of the trapping instruction, and that is where the interrupt record
  * returns to, so RET re-runs the instruction (after a page fault has been
  * fixed, for example).
  *
- * Before the activation record, the faulting address is pushed as a double
- * word, so the handler finds it at FP + 3 and returns with RETDL 1 to remove
- * it. EIE and the interrupt priority are not changed.
+ * Below the interrupt record, the faulting address is pushed as a double
+ * word; the handler finds it at FP + 6. RET discards it with the rest of the
+ * frame. EIE and the interrupt priority are not changed.
  *
  * If entering the handler fails (its gate is not present or not mapped, or
- * the stack overflows), that is a double fault: for now it stops the machine
- * with a message, and the CPU is left as it was at the original trap.
+ * the interrupt stack overflows), that is a double fault: the CPU halts, left
+ * as it was at the original trap.
  */
 static unsigned trap_number(trap_reason_t reason)
 {
@@ -1906,41 +2016,73 @@ static unsigned trap_number(trap_reason_t reason)
     return 0;
 }
 
+/*
+ * A failure while entering a handler is a double fault. The CPU halts, with
+ * its state as it was when the original trap or interrupt happened; on a
+ * multiprocessor another CPU can recover it.
+ */
+static cpu_step_result_t double_fault(cpu_t *cpu, trap_t entry_trap, const char *what)
+{
+    char address_text[16];
+    format_code_address(cpu_get_code_address(cpu), address_text, sizeof address_text);
+    fprintf(stderr, "\ncpu%d: double fault: %s at %06X while entering the handler for %s; cpu%d halted at %s\n",
+            cpu->cpu_id, trap_reason_name(entry_trap.reason), entry_trap.faulting_address, what,
+            cpu->cpu_id, address_text);
+    return STEP_HALTED;
+}
+
+/* Find handler gate 2048 + `offset` and enter it. */
+static bool enter_handler(cpu_t *cpu, unsigned offset, const word_t *information, int new_priority,
+                          trap_t *entry_trap)
+{
+    uint8_t procedure_selector;
+    word_t procedure_counter;
+    if (!read_call_gate(cpu, CALL_GATE_FIRST_PRIVILEGED + offset, &procedure_selector, &procedure_counter,
+                        entry_trap)) {
+        return false;
+    }
+    return enter_privileged(cpu, procedure_selector, procedure_counter, information, 2, TAG_DOUBLE_WORD,
+                            new_priority, entry_trap);
+}
+
 cpu_step_result_t isa_take_trap(cpu_t *cpu, trap_t trap)
 {
     /* Precise traps: back up to the start of the instruction. */
     cpu_set_code_address(cpu, trap.instruction_address);
-    word_t stack_pointer_at_trap = cpu->stack_pointer;
 
     word_t faulting_address[2];
     faulting_address[0] = low_word_of(trap.faulting_address);
     faulting_address[1] = high_word_of(trap.faulting_address);
 
     trap_t entry_trap;
-    bool entered = cpu_push_value(cpu, faulting_address, 2, TAG_DOUBLE_WORD, &entry_trap);
-    if (entered) {
-        entered = enter_call_gate(cpu, CALL_GATE_FIRST_PRIVILEGED + trap_number(trap.reason), &entry_trap);
-    }
-    if (entered) {
+    if (enter_handler(cpu, trap_number(trap.reason), faulting_address, -1, &entry_trap)) {
         return STEP_CONTINUE;
     }
 
-    /* Double fault: undo the partial entry and stop. */
-    cpu->stack_pointer = stack_pointer_at_trap;
-    char instruction_text[16];
-    format_code_address(trap.instruction_address, instruction_text, sizeof instruction_text);
-    machine_request_stop("cpu%d: double fault: %s at %06X while entering the handler for trap %u "
-                         "(%s at address %06X, instruction at %s)",
-                         cpu->cpu_id, trap_reason_name(entry_trap.reason), entry_trap.faulting_address,
-                         trap_number(trap.reason), trap_reason_name(trap.reason),
-                         trap.faulting_address, instruction_text);
-    return STEP_STOP;
+    char what[96];
+    snprintf(what, sizeof what, "trap %u (%s at address %06X)", trap_number(trap.reason),
+             trap_reason_name(trap.reason), trap.faulting_address);
+    return double_fault(cpu, entry_trap, what);
 }
 
+/*
+ * A hardware interrupt is taken between instructions: device vector v selects
+ * handler gate 2048 + v (v below 2048). The information pushed is a double
+ * word: the vector in the low word and the level in the high word. The CPU's
+ * priority becomes the interrupt's level; EIE is not changed.
+ */
 cpu_step_result_t isa_take_interrupt(cpu_t *cpu, int level, word_t vector)
 {
-    cpu_set_priority(cpu, level);
-    machine_request_stop("cpu%d: interrupt at level %d, vector %04X; interrupt entry is not defined yet",
-                         cpu->cpu_id, level, vector);
-    return STEP_STOP;
+    word_t information[2];
+    information[0] = vector;
+    information[1] = (word_t)level;
+
+    trap_t entry_trap;
+    if (enter_handler(cpu, vector & 0x7FFu, information, level, &entry_trap)) {
+        return STEP_CONTINUE;
+    }
+
+    char what[64];
+    snprintf(what, sizeof what, "the interrupt at level %d (vector %04X)", level, vector);
+    return double_fault(cpu, entry_trap, what);
 }

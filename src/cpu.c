@@ -39,6 +39,8 @@ void cpu_reset(cpu_t *cpu)
     cpu->page_directory_pointer = 0;
     cpu->math_control = MCR_ALL_EXCEPTIONS_MASKED; /* round to nearest even, no exception recorded */
     cpu->call_gate_table_page = 0;
+    cpu->interrupt_stack_pointer = 0;
+    cpu->interrupt_stack_selector = 0;
     cpu_set_psw(cpu, PSW_SUPERVISOR);
     cpu->current_task_context = NULL;
 
