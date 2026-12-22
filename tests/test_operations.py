@@ -1,5 +1,5 @@
 """
-Tests for the stack, arithmetic and logic instructions, opcodes 80-90, 92 and 93.
+Tests for the stack, arithmetic and logic instructions, opcodes 80-90 and 92-94.
 
 Each case pushes its operands with load-constant instructions on top of a
 marker word, runs one instruction and halts, then checks the stack from SP
@@ -31,6 +31,7 @@ OPCODE_COMPARE = 0x8F
 OPCODE_MULTIPLY = 0x90
 OPCODE_DIVIDE = 0x92
 OPCODE_REMAINDER = 0x93
+OPCODE_ARITHMETIC_SHIFT = 0x94
 
 MARKER = word(0x7777)
 FLAGS_UNCHANGED = (1, 1, 1, 1)
@@ -85,6 +86,26 @@ def reference_divide(dividend, divisor, bit_count, want_remainder):
     result = answer & ((1 << bit_count) - 1)
     overflow = int(answer != signed(result, bit_count))
     return result, negative_and_zero(result, bit_count) + (overflow, 0)
+
+
+def reference_arithmetic_shift(number, amount, bit_count):
+    """
+    Shift one bit at a time: left fills with 0 and sets V whenever the sign bit
+    changes; right fills with the sign bit. C is always cleared.
+    """
+    mask = (1 << bit_count) - 1
+    sign_bit = 1 << (bit_count - 1)
+    overflow = 0
+    steps = min(abs(amount), bit_count + 1)  # past the width nothing changes any more
+    for _ in range(steps):
+        if amount > 0:
+            shifted = (number << 1) & mask
+            if (shifted & sign_bit) != (number & sign_bit):
+                overflow = 1
+        else:
+            shifted = (number >> 1) | (number & sign_bit)
+        number = shifted
+    return number, negative_and_zero(number, bit_count) + (overflow, 0)
 
 
 def reference_logic(result, bit_count):
@@ -184,6 +205,27 @@ def integer_cases():
     return cases
 
 
+def shift_cases():
+    values = {16: [0, 1, 0x4000, 0x7FFF, 0x8000, 0xC000, 0xFFFF, 0x1234],
+              32: [0, 1, 0x40000000, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF, 0x12345678, 0xFFFF8000]}
+    amounts = [(0, 16), (1, 16), (2, 16), (15, 16), (16, 16), (17, 16), (31, 16), (32, 16), (0x7FFF, 16),
+               (0xFFFF, 16), (0xFFFE, 16), (0xFFF1, 16), (0xFFF0, 16), (0xFFEF, 16), (0x8000, 16),
+               (33, 32), (0xFFFFFFE0, 32), (0x7FFFFFFF, 32), (0x80000000, 32), (0x10000, 32)]
+    cases = []
+    for bit_count in (16, 32):
+        for number in values[bit_count]:
+            for amount, amount_bits in amounts:
+                signed_amount = signed(amount, amount_bits)
+                result, flags = reference_arithmetic_shift(number, signed_amount, bit_count)
+                name = f"ASHL {number:X}/{bit_count} by {signed_amount}/{amount_bits}"
+                cases.append(pushed_operands_case(name, [integer(number, bit_count), integer(amount, amount_bits)],
+                                                  OPCODE_ARITHMETIC_SHIFT, [integer(result, bit_count)], flags))
+    # Integers only, for both the value and the amount.
+    cases.append(pushed_operands_case("ASHL float value", [float32(1.0), word(1)], OPCODE_ARITHMETIC_SHIFT, TYPE_ERROR))
+    cases.append(pushed_operands_case("ASHL float amount", [word(1), float32(1.0)], OPCODE_ARITHMETIC_SHIFT, TYPE_ERROR))
+    return cases
+
+
 def stack_operation_cases():
     small, middle, large = word(5), float64(1.5), double_word(0x12345678)
     return [
@@ -261,9 +303,9 @@ def type_error_cases():
     interrupt_record = [(0x200, TAG_INTERRUPT_RECORD)] + [(0, TAG_CONTINUATION)] * 5
     record_opcodes = [OPCODE_COPY, OPCODE_DELETE, OPCODE_INCREMENT, OPCODE_DECREMENT, OPCODE_COMPLEMENT,
                       OPCODE_NEGATE, OPCODE_TEST, OPCODE_COPY_PAIR, OPCODE_DELETE_PAIR, OPCODE_SWAP,
-                      OPCODE_MULTIPLY, OPCODE_DIVIDE, OPCODE_REMAINDER]
+                      OPCODE_MULTIPLY, OPCODE_DIVIDE, OPCODE_REMAINDER, OPCODE_ARITHMETIC_SHIFT]
     pair_opcodes = (OPCODE_COPY_PAIR, OPCODE_DELETE_PAIR, OPCODE_SWAP, OPCODE_MULTIPLY, OPCODE_DIVIDE,
-                    OPCODE_REMAINDER)
+                    OPCODE_REMAINDER, OPCODE_ARITHMETIC_SHIFT)
     for record_name, record in (("activation", activation_record), ("interrupt", interrupt_record)):
         for opcode in record_opcodes:
             cases.append(memory_stack_case(f"{record_name} record on top, {opcode:X}",
@@ -276,7 +318,7 @@ def type_error_cases():
 
 def main():
     binary = binary_from_arguments()
-    cases = integer_cases() + stack_operation_cases() + float_cases() + type_error_cases()
+    cases = integer_cases() + shift_cases() + stack_operation_cases() + float_cases() + type_error_cases()
 
     # Examine the PSW, SP and every word from the expected SP to the end of memory.
     command_lists = []

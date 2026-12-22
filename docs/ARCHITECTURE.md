@@ -221,7 +221,7 @@ the following words of a multi-word value are tagged 15 (invalid).
   not defined yet).
 - Only call and return instructions may handle **activation and interrupt
   records**:
-  ST and every instruction in `80`-`93` give a type error on one.
+  ST and every instruction in `80`-`94` give a type error on one.
 
 ## 6. Procedure calls
 
@@ -620,6 +620,7 @@ instruction trap.
 | `91` | FMAD | | Multiply the top two items and add the product to the third; pop the top two |
 | `92` | DIV | | Pop the divisor and divide the next item down by it |
 | `93` | RMD | | Pop the divisor and replace the next item down with the remainder |
+| `94` | ASHL | | Pop a signed shift amount and shift the next item down (left if positive, right if negative) |
 | `C0` | LDCW | imm16 | Push a word constant |
 | `C1` | LDCL | imm32 | Push a double word constant |
 | `C2` | LDCSF | immF32 | Push a float32 constant |
@@ -984,6 +985,25 @@ dividend's type.
     (7 RMD 2 = −1, 5 RMD 2 = 1). It is always exact. A zero divisor or an
     infinite dividend raises invalid.
 
+### ASHL
+
+ASHL (arithmetic shift left) pops a **shift amount** and shifts the item
+below it, which keeps its type. Both must be integers (word or double
+word); anything else is a type error. The amount is signed, and may be
+wider or narrower than the value.
+
+- A positive amount shifts left, filling the vacated bits with zeros.
+- A negative amount shifts right by its magnitude, filling the vacated bits
+  with copies of the sign bit (dividing by a power of 2, rounding toward
+  minus infinity).
+- An amount of the value's width or more shifts every bit out: left gives 0,
+  right gives all copies of the sign bit (0 or −1).
+- Flags: N if the result is negative, Z if it is zero, C cleared. V is set
+  if a left shift changes the sign bit at any point during the shift,
+  which is exactly when the result is not the value × 2^amount. A right
+  shift clears V.
+- On a trap the stack is unchanged.
+
 ### AND, OR, XOR
 
 Bitwise logic on integers, with ADD's operands and width rules: a word
@@ -1044,7 +1064,7 @@ unchanged.
   - register access (PSW, MCR, PDP, CGTR, ISSEL:ISP, IX/ISEL, SP/FP/SSEL)
   - TLB flushing
   - compare-and-swap
-  - shifts
+  - other shifts (logical, rotate)
 - Formats of the character and BCD slices.
 - Starting secondary CPUs; inter-processor interrupts.
 - Hardware multitasking.

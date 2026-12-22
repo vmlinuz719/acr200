@@ -41,6 +41,7 @@
  *   91     FMAD    multiply the top two items and add the product to the third
  *   92     DIV     pop the top item and divide the next one down by it
  *   93     RMD     pop the top item; the next one down becomes its remainder by it
+ *   94     ASHL    pop a shift amount and shift the next item down arithmetically
  *   C0     LDCW    push an inline word constant             tag word
  *   C1     LDCL    push an inline double word constant      tag double word
  *   C2     LDCSF   push an inline IEEE binary32 constant    tag float32
@@ -103,6 +104,7 @@
 #define OPCODE_FMAD  0x91
 #define OPCODE_DIV   0x92
 #define OPCODE_RMD   0x93
+#define OPCODE_ASHL  0x94
 #define OPCODE_LDCW  0xC0
 #define OPCODE_LDCL  0xC1
 #define OPCODE_LDCSF 0xC2
@@ -618,7 +620,7 @@ static cpu_step_result_t execute_swap(cpu_t *cpu, uint8_t opcode)
     return STEP_CONTINUE;
 }
 
-/* ---- Arithmetic and logic (82-86, 8A-93) ----------------------------------
+/* ---- Arithmetic and logic (82-86, 8A-94) ----------------------------------
  *
  * Two-operand instructions (ADD, SUB, AND, OR, XOR, CMP); the one-operand
  * ones (INC, DEC, COM, NEG, TST) are further down.
@@ -1103,6 +1105,61 @@ static cpu_step_result_t execute_remainder(cpu_t *cpu, uint8_t opcode)
 {
     (void)opcode;
     return two_operand_instruction(cpu, OPERATION_REMAINDER);
+}
+
+/*
+ * ASHL: pop a signed shift amount (a word or double word) and shift the
+ * integer below it, keeping its type. A positive amount shifts left, filling
+ * with zeros; a negative one shifts right, filling with copies of the sign
+ * bit. N and Z come from the result, C is cleared, and V is set if a left
+ * shift changes the sign bit at any point, which is when the result is not
+ * the value times 2^amount. Amounts of the width or more shift everything
+ * out: left gives 0, right gives all sign bits.
+ */
+static integer_result_t shift_arithmetic(uint32_t number, int64_t amount, unsigned bit_count)
+{
+    int64_t value = sign_extend_number(number, bit_count);
+    uint32_t mask = width_mask_for(bit_count);
+
+    if (amount >= 0) {
+        if (amount >= bit_count) {
+            integer_result_t result = make_integer_result(0, bit_count);
+            result.overflow = value != 0;
+            return result;
+        }
+        int64_t shifted = value * ((int64_t)1 << amount); /* |value| < 2^31 and amount < 32: no overflow */
+        integer_result_t result = make_integer_result((uint32_t)shifted & mask, bit_count);
+        result.overflow = shifted != sign_extend_number(result.number, bit_count);
+        return result;
+    }
+
+    int64_t distance = -amount;
+    if (distance >= bit_count) {
+        return make_integer_result(value < 0 ? mask : 0, bit_count);
+    }
+    /* Shift the magnitude of the complement for negative values, so that the
+       vacated bits fill with ones without relying on C's signed right shift. */
+    int64_t shifted = value >= 0 ? value >> distance : ~((~value) >> distance);
+    return make_integer_result((uint32_t)shifted & mask, bit_count);
+}
+
+static cpu_step_result_t execute_arithmetic_shift(cpu_t *cpu, uint8_t opcode)
+{
+    (void)opcode;
+    stack_value_t amount;
+    stack_value_t value;
+    trap_t trap;
+
+    if (!read_two_operands(cpu, &amount, &value, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    if (!is_integer_type(amount.tag) || !is_integer_type(value.tag)) {
+        return raise_type_error(cpu);
+    }
+
+    int64_t signed_amount = sign_extend_number(integer_value_of(&amount), amount.word_count * 16);
+    integer_result_t result = shift_arithmetic(integer_value_of(&value), signed_amount, value.word_count * 16);
+    return finish_integer_result(cpu, amount.word_count, &value, &result);
 }
 
 /*
@@ -2162,6 +2219,7 @@ void isa_initialize(void)
     opcode_table[OPCODE_FMAD] = execute_fused_multiply_add;
     opcode_table[OPCODE_DIV] = execute_divide;
     opcode_table[OPCODE_RMD] = execute_remainder;
+    opcode_table[OPCODE_ASHL] = execute_arithmetic_shift;
 
     opcode_table[OPCODE_LDCW] = execute_load_constant;
     opcode_table[OPCODE_LDCL] = execute_load_constant;
