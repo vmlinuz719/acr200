@@ -221,7 +221,7 @@ the following words of a multi-word value are tagged 15 (invalid).
   not defined yet).
 - Only call and return instructions may handle **activation and interrupt
   records**:
-  ST and every instruction in `80`-`96` give a type error on one.
+  ST and every instruction in `80`-`97` give a type error on one.
 
 ## 6. Procedure calls
 
@@ -623,6 +623,7 @@ instruction trap.
 | `94` | ASHL | | Pop a signed shift amount and shift the next item down (left if positive, right if negative) |
 | `95` | LSHL | | As ASHL, but a right shift fills with zeros |
 | `96` | ROTL | | Pop a signed rotate amount and rotate the next item down (left if positive, right if negative) |
+| `97` | ROTLC | | As ROTL, but through C: the value and C rotate together |
 | `C0` | LDCW | imm16 | Push a word constant |
 | `C1` | LDCL | imm32 | Push a double word constant |
 | `C2` | LDCSF | immF32 | Push a float32 constant |
@@ -1032,6 +1033,23 @@ the bits moved out of one end come back in at the other:
   lowest bit after a left rotate, its top bit after a right one. C is
   cleared only for an amount of 0: after a whole number of turns it still
   holds the last bit rotated out.
+
+### ROTLC
+
+ROTLC (rotate left through carry) works as ROTL, with the same operands and
+traps, but **C** takes part as one more bit above the value's top bit, so
+the value and C form a ring of width + 1 bits (17 or 33):
+
+- A left rotate moves the top bit into C and C into bit 0; a right rotate
+  moves bit 0 into C and C into the top bit.
+- Only the amount modulo width + 1 matters. An amount of 0, or a whole
+  number of turns, leaves the value and C as they were.
+- N if the result's top bit is set, Z if it is zero, V cleared, C the bit
+  left in it.
+
+A run of ROTLC by 1 (or −1) moves a bit from one item to the next, so
+values wider than a double word can be shifted a word or double word at a
+time.
 
 ### AND, OR, XOR
 

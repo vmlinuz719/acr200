@@ -1,5 +1,5 @@
 """
-Tests for the stack, arithmetic and logic instructions, opcodes 80-90 and 92-96.
+Tests for the stack, arithmetic and logic instructions, opcodes 80-90 and 92-97.
 
 Each case pushes its operands with load-constant instructions on top of a
 marker word, runs one instruction and halts, then checks the stack from SP
@@ -34,6 +34,7 @@ OPCODE_REMAINDER = 0x93
 OPCODE_ARITHMETIC_SHIFT = 0x94
 OPCODE_LOGICAL_SHIFT = 0x95
 OPCODE_ROTATE = 0x96
+OPCODE_ROTATE_THROUGH_CARRY = 0x97
 
 MARKER = word(0x7777)
 FLAGS_UNCHANGED = (1, 1, 1, 1)
@@ -144,6 +145,16 @@ def reference_rotate(number, amount, bit_count):
     return number, negative_and_zero(number, bit_count) + (0, carry)
 
 
+def reference_rotate_through_carry(number, carry, amount, bit_count):
+    """Rotate the value and C together one bit at a time; V is cleared."""
+    for _ in range(abs(amount) % (bit_count + 1)):
+        if amount > 0:
+            carry, number = number >> (bit_count - 1), ((number << 1) & ((1 << bit_count) - 1)) | carry
+        else:
+            carry, number = number & 1, (number >> 1) | (carry << (bit_count - 1))
+    return number, negative_and_zero(number, bit_count) + (0, carry)
+
+
 def reference_logic(result, bit_count):
     return result, negative_and_zero(result, bit_count) + (0, 0)
 
@@ -159,7 +170,7 @@ class Case:
         self.expected_trap = expected_trap  # a trap number, or None
 
 
-def pushed_operands_case(name, operands, opcode, results, flags=FLAGS_UNCHANGED):
+def pushed_operands_case(name, operands, opcode, results, flags=FLAGS_UNCHANGED, starting_psw=STARTING_PSW):
     """
     Push the marker and the operands, run `opcode`, and expect `results` on
     the marker, or a trap (TYPE_ERROR, DIVIDE_BY_ZERO) that changes nothing.
@@ -178,7 +189,7 @@ def pushed_operands_case(name, operands, opcode, results, flags=FLAGS_UNCHANGED)
     program += [opcode, OPCODE_HALT]
 
     commands = ["reset"] + deposit_syllables(PROGRAM_ADDRESS, program)
-    commands += [f"d psw 0x{STARTING_PSW:04X}", f"go 0x{PROGRAM_ADDRESS:X}"]
+    commands += [f"d psw 0x{starting_psw:04X}", f"go 0x{PROGRAM_ADDRESS:X}"]
     return Case(name, commands, expected_stack, flags, expected_trap)
 
 
@@ -260,8 +271,17 @@ def shift_cases():
                     result, flags = reference(number, signed_amount, bit_count)
                     name = f"{mnemonic} {number:X}/{bit_count} by {signed_amount}/{amount_bits}"
                     cases.append(pushed_operands_case(name, operands, opcode, [integer(result, bit_count)], flags))
+                # Rotate through carry, starting with C clear and with C set (N, Z and V set
+                # too: they must be replaced).
+                for carry_in in (0, 1):
+                    result, flags = reference_rotate_through_carry(number, carry_in, signed_amount, bit_count)
+                    name = f"ROTLC {number:X}/{bit_count} by {signed_amount}/{amount_bits} C={carry_in}"
+                    cases.append(pushed_operands_case(name, operands, OPCODE_ROTATE_THROUGH_CARRY,
+                                                      [integer(result, bit_count)], flags,
+                                                      PSW_SUPERVISOR | 0b1110 | carry_in))
     # Integers only, for both the value and the amount.
-    for mnemonic, opcode in (("ASHL", OPCODE_ARITHMETIC_SHIFT), ("LSHL", OPCODE_LOGICAL_SHIFT), ("ROTL", OPCODE_ROTATE)):
+    for mnemonic, opcode in (("ASHL", OPCODE_ARITHMETIC_SHIFT), ("LSHL", OPCODE_LOGICAL_SHIFT), ("ROTL", OPCODE_ROTATE),
+                             ("ROTLC", OPCODE_ROTATE_THROUGH_CARRY)):
         cases.append(pushed_operands_case(f"{mnemonic} float value", [float32(1.0), word(1)], opcode, TYPE_ERROR))
         cases.append(pushed_operands_case(f"{mnemonic} float amount", [word(1), float32(1.0)], opcode, TYPE_ERROR))
     return cases
@@ -345,10 +365,11 @@ def type_error_cases():
     record_opcodes = [OPCODE_COPY, OPCODE_DELETE, OPCODE_INCREMENT, OPCODE_DECREMENT, OPCODE_COMPLEMENT,
                       OPCODE_NEGATE, OPCODE_TEST, OPCODE_COPY_PAIR, OPCODE_DELETE_PAIR, OPCODE_SWAP,
                       OPCODE_MULTIPLY, OPCODE_DIVIDE, OPCODE_REMAINDER, OPCODE_ARITHMETIC_SHIFT,
-                      OPCODE_LOGICAL_SHIFT, OPCODE_ROTATE]
+                      OPCODE_LOGICAL_SHIFT, OPCODE_ROTATE,
+                      OPCODE_ROTATE_THROUGH_CARRY]
     pair_opcodes = (OPCODE_COPY_PAIR, OPCODE_DELETE_PAIR, OPCODE_SWAP, OPCODE_MULTIPLY, OPCODE_DIVIDE,
                     OPCODE_REMAINDER, OPCODE_ARITHMETIC_SHIFT, OPCODE_LOGICAL_SHIFT,
-                    OPCODE_ROTATE)
+                    OPCODE_ROTATE, OPCODE_ROTATE_THROUGH_CARRY)
     for record_name, record in (("activation", activation_record), ("interrupt", interrupt_record)):
         for opcode in record_opcodes:
             cases.append(memory_stack_case(f"{record_name} record on top, {opcode:X}",

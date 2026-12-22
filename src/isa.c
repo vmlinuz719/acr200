@@ -44,6 +44,7 @@
  *   94     ASHL    pop a shift amount and shift the next item down arithmetically
  *   95     LSHL    pop a shift amount and shift the next item down logically
  *   96     ROTL    pop a rotate amount and rotate the next item down
+ *   97     ROTLC   pop a rotate amount and rotate the next item down through C
  *   C0     LDCW    push an inline word constant             tag word
  *   C1     LDCL    push an inline double word constant      tag double word
  *   C2     LDCSF   push an inline IEEE binary32 constant    tag float32
@@ -109,6 +110,7 @@
 #define OPCODE_ASHL  0x94
 #define OPCODE_LSHL  0x95
 #define OPCODE_ROTL  0x96
+#define OPCODE_ROTLC 0x97
 #define OPCODE_LDCW  0xC0
 #define OPCODE_LDCL  0xC1
 #define OPCODE_LDCSF 0xC2
@@ -624,7 +626,7 @@ static cpu_step_result_t execute_swap(cpu_t *cpu, uint8_t opcode)
     return STEP_CONTINUE;
 }
 
-/* ---- Arithmetic and logic (82-86, 8A-96) ----------------------------------
+/* ---- Arithmetic and logic (82-86, 8A-97) ----------------------------------
  *
  * Two-operand instructions (ADD, SUB, AND, OR, XOR, CMP); the one-operand
  * ones (INC, DEC, COM, NEG, TST) are further down.
@@ -1192,6 +1194,32 @@ static integer_result_t rotate(uint32_t number, int64_t amount, unsigned bit_cou
 }
 
 /*
+ * ROTLC: rotate through carry. C joins the value as one more bit above its
+ * top, making a ring of width + 1 bits: a left rotate moves the top bit into
+ * C and C into bit 0, a right rotate the other way. Only the amount modulo
+ * width + 1 matters, and an amount of 0 leaves the value and C as they were.
+ * N and Z come from the result, V is cleared, and C is the bit left in it.
+ */
+static integer_result_t rotate_through_carry(uint32_t number, bool carry, int64_t amount, unsigned bit_count)
+{
+    unsigned ring_bits = bit_count + 1;
+    uint64_t ring_mask = ((uint64_t)1 << ring_bits) - 1;
+    uint64_t ring = ((uint64_t)carry << bit_count) | number;
+
+    int64_t left_distance = amount % (int64_t)ring_bits;  /* -ring_bits < left_distance < ring_bits */
+    if (left_distance < 0) {
+        left_distance += ring_bits;                       /* right by n is left by ring_bits - n */
+    }
+    if (left_distance != 0) {
+        ring = ((ring << left_distance) | (ring >> (ring_bits - left_distance))) & ring_mask;
+    }
+
+    integer_result_t result = make_integer_result((uint32_t)ring & width_mask_for(bit_count), bit_count);
+    result.carry = (ring >> bit_count) != 0;
+    return result;
+}
+
+/*
  * The last bit a shift moves out of the value: the one C receives. None
  * (0) for an amount of 0. Past the width the shift goes on moving out fill
  * bits: zeros, or for ASHL to the right, copies of the sign bit.
@@ -1217,7 +1245,7 @@ static bool last_bit_shifted_out(uint32_t number, int64_t amount, unsigned bit_c
     return (number >> (distance - 1)) & 1u;
 }
 
-/* ASHL, LSHL and ROTL: pop the amount and shift or rotate the integer below
+/* ASHL, LSHL, ROTL and ROTLC: pop the amount and shift or rotate the integer below
    it. For the shifts, C gets the last bit shifted out. */
 static cpu_step_result_t execute_shift(cpu_t *cpu, uint8_t opcode)
 {
@@ -1238,6 +1266,9 @@ static cpu_step_result_t execute_shift(cpu_t *cpu, uint8_t opcode)
     integer_result_t result;
     if (opcode == OPCODE_ROTL) {
         result = rotate(number, signed_amount, bit_count);
+    } else if (opcode == OPCODE_ROTLC) {
+        bool carry_in = (cpu_get_psw(cpu) & PSW_CARRY) != 0;
+        result = rotate_through_carry(number, carry_in, signed_amount, bit_count);
     } else if (opcode == OPCODE_ASHL) {
         result = shift_arithmetic(number, signed_amount, bit_count);
         result.carry = last_bit_shifted_out(number, signed_amount, bit_count, true);
@@ -2308,6 +2339,7 @@ void isa_initialize(void)
     opcode_table[OPCODE_ASHL] = execute_shift;
     opcode_table[OPCODE_LSHL] = execute_shift;
     opcode_table[OPCODE_ROTL] = execute_shift;
+    opcode_table[OPCODE_ROTLC] = execute_shift;
 
     opcode_table[OPCODE_LDCW] = execute_load_constant;
     opcode_table[OPCODE_LDCL] = execute_load_constant;
