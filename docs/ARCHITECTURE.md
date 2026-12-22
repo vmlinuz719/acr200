@@ -221,7 +221,7 @@ the following words of a multi-word value are tagged 15 (invalid).
   not defined yet).
 - Only call and return instructions may handle **activation and interrupt
   records**:
-  ST and every instruction in `80`-`94` give a type error on one.
+  ST and every instruction in `80`-`95` give a type error on one.
 
 ## 6. Procedure calls
 
@@ -621,6 +621,7 @@ instruction trap.
 | `92` | DIV | | Pop the divisor and divide the next item down by it |
 | `93` | RMD | | Pop the divisor and replace the next item down with the remainder |
 | `94` | ASHL | | Pop a signed shift amount and shift the next item down (left if positive, right if negative) |
+| `95` | LSHL | | As ASHL, but a right shift fills with zeros |
 | `C0` | LDCW | imm16 | Push a word constant |
 | `C1` | LDCL | imm32 | Push a double word constant |
 | `C2` | LDCSF | immF32 | Push a float32 constant |
@@ -998,11 +999,24 @@ wider or narrower than the value.
   minus infinity).
 - An amount of the value's width or more shifts every bit out: left gives 0,
   right gives all copies of the sign bit (0 or −1).
-- Flags: N if the result is negative, Z if it is zero, C cleared. V is set
-  if a left shift changes the sign bit at any point during the shift,
-  which is exactly when the result is not the value × 2^amount. A right
-  shift clears V.
+- Flags: N if the result is negative, Z if it is zero. V is set if a left
+  shift changes the sign bit at any point during the shift, which is
+  exactly when the result is not the value × 2^amount; a right shift
+  clears V. **C** receives the last bit shifted out, and is cleared for an
+  amount of 0. Past the width the shift goes on moving out fill bits, so C
+  is then 0 for a left shift and the sign bit for a right shift.
 - On a trap the stack is unchanged.
+
+### LSHL
+
+LSHL (logical shift left) works as ASHL, with the same operands, amounts
+and traps, but treats the value as unsigned bits:
+
+- Both directions fill the vacated bits with **zeros**, so a negative
+  amount is an unsigned division by a power of 2.
+- An amount of the value's width or more gives 0.
+- N if the result's top bit is set, Z if it is zero, V cleared. C receives
+  the last bit shifted out, as for ASHL (0 past the width, either way).
 
 ### AND, OR, XOR
 
@@ -1064,7 +1078,7 @@ unchanged.
   - register access (PSW, MCR, PDP, CGTR, ISSEL:ISP, IX/ISEL, SP/FP/SSEL)
   - TLB flushing
   - compare-and-swap
-  - other shifts (logical, rotate)
+  - rotates
 - Formats of the character and BCD slices.
 - Starting secondary CPUs; inter-processor interrupts.
 - Hardware multitasking.

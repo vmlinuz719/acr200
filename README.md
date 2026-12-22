@@ -38,7 +38,7 @@ summary line; `make test` fails if any case does. A single suite runs with
 
 | Suite | Covers |
 |-------|--------|
-| `test_operations.py` | Stack, arithmetic, logic and shifts (`80`-`90`, `92`-`94`) on every type, flags, type errors, divide by zero |
+| `test_operations.py` | Stack, arithmetic, logic and shifts (`80`-`90`, `92`-`95`) on every type, flags, type errors, divide by zero |
 | `test_multiply_add.py` | FMAD: integers, special values, and random floats in every rounding mode against an exact reference |
 | `test_branches.py` | BR and the conditional branches against all 16 flag combinations |
 | `test_loops.py` | SOBGTR and AOBLEQ: counters, displacements, flags, branching |

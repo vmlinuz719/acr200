@@ -42,6 +42,7 @@
  *   92     DIV     pop the top item and divide the next one down by it
  *   93     RMD     pop the top item; the next one down becomes its remainder by it
  *   94     ASHL    pop a shift amount and shift the next item down arithmetically
+ *   95     LSHL    pop a shift amount and shift the next item down logically
  *   C0     LDCW    push an inline word constant             tag word
  *   C1     LDCL    push an inline double word constant      tag double word
  *   C2     LDCSF   push an inline IEEE binary32 constant    tag float32
@@ -105,6 +106,7 @@
 #define OPCODE_DIV   0x92
 #define OPCODE_RMD   0x93
 #define OPCODE_ASHL  0x94
+#define OPCODE_LSHL  0x95
 #define OPCODE_LDCW  0xC0
 #define OPCODE_LDCL  0xC1
 #define OPCODE_LDCSF 0xC2
@@ -620,7 +622,7 @@ static cpu_step_result_t execute_swap(cpu_t *cpu, uint8_t opcode)
     return STEP_CONTINUE;
 }
 
-/* ---- Arithmetic and logic (82-86, 8A-94) ----------------------------------
+/* ---- Arithmetic and logic (82-86, 8A-95) ----------------------------------
  *
  * Two-operand instructions (ADD, SUB, AND, OR, XOR, CMP); the one-operand
  * ones (INC, DEC, COM, NEG, TST) are further down.
@@ -1111,10 +1113,10 @@ static cpu_step_result_t execute_remainder(cpu_t *cpu, uint8_t opcode)
  * ASHL: pop a signed shift amount (a word or double word) and shift the
  * integer below it, keeping its type. A positive amount shifts left, filling
  * with zeros; a negative one shifts right, filling with copies of the sign
- * bit. N and Z come from the result, C is cleared, and V is set if a left
- * shift changes the sign bit at any point, which is when the result is not
- * the value times 2^amount. Amounts of the width or more shift everything
- * out: left gives 0, right gives all sign bits.
+ * bit. N and Z come from the result, and V is set if a left shift changes
+ * the sign bit at any point, which is when the result is not the value
+ * times 2^amount. Amounts of the width or more shift everything out: left
+ * gives 0, right gives all sign bits. (C is set by execute_shift.)
  */
 static integer_result_t shift_arithmetic(uint32_t number, int64_t amount, unsigned bit_count)
 {
@@ -1143,9 +1145,51 @@ static integer_result_t shift_arithmetic(uint32_t number, int64_t amount, unsign
     return make_integer_result((uint32_t)shifted & mask, bit_count);
 }
 
-static cpu_step_result_t execute_arithmetic_shift(cpu_t *cpu, uint8_t opcode)
+/*
+ * LSHL: as ASHL, but the value is treated as unsigned bits: both directions
+ * fill the vacated bits with zeros. N and Z come from the result and V is
+ * cleared. Amounts of the width or more give 0. (C is set by execute_shift.)
+ */
+static integer_result_t shift_logical(uint32_t number, int64_t amount, unsigned bit_count)
 {
-    (void)opcode;
+    int64_t distance = amount >= 0 ? amount : -amount;
+    if (distance >= bit_count) {
+        return make_integer_result(0, bit_count);
+    }
+    uint32_t shifted = amount >= 0 ? number << distance : number >> distance;
+    return make_integer_result(shifted & width_mask_for(bit_count), bit_count);
+}
+
+/*
+ * The last bit a shift moves out of the value: the one C receives. None
+ * (0) for an amount of 0. Past the width the shift goes on moving out fill
+ * bits: zeros, or for ASHL to the right, copies of the sign bit.
+ */
+static bool last_bit_shifted_out(uint32_t number, int64_t amount, unsigned bit_count, bool fill_with_sign)
+{
+    uint32_t sign_bit = (uint32_t)1 << (bit_count - 1);
+    if (amount == 0) {
+        return false;
+    }
+    if (amount > 0) {
+        /* Shifting left by n moves out bit (width - n) last. */
+        if (amount > bit_count) {
+            return false;
+        }
+        return (number >> (bit_count - amount)) & 1u;
+    }
+    /* Shifting right by n moves out bit (n - 1) last. */
+    int64_t distance = -amount;
+    if (distance > bit_count) {
+        return fill_with_sign && (number & sign_bit) != 0;
+    }
+    return (number >> (distance - 1)) & 1u;
+}
+
+/* ASHL and LSHL: pop the shift amount and shift the integer below it. C gets
+   the last bit shifted out. */
+static cpu_step_result_t execute_shift(cpu_t *cpu, uint8_t opcode)
+{
     stack_value_t amount;
     stack_value_t value;
     trap_t trap;
@@ -1158,7 +1202,15 @@ static cpu_step_result_t execute_arithmetic_shift(cpu_t *cpu, uint8_t opcode)
     }
 
     int64_t signed_amount = sign_extend_number(integer_value_of(&amount), amount.word_count * 16);
-    integer_result_t result = shift_arithmetic(integer_value_of(&value), signed_amount, value.word_count * 16);
+    unsigned bit_count = value.word_count * 16;
+    integer_result_t result;
+    if (opcode == OPCODE_ASHL) {
+        result = shift_arithmetic(integer_value_of(&value), signed_amount, bit_count);
+    } else {
+        result = shift_logical(integer_value_of(&value), signed_amount, bit_count);
+    }
+    bool fill_with_sign = opcode == OPCODE_ASHL;
+    result.carry = last_bit_shifted_out(integer_value_of(&value), signed_amount, bit_count, fill_with_sign);
     return finish_integer_result(cpu, amount.word_count, &value, &result);
 }
 
@@ -2219,7 +2271,8 @@ void isa_initialize(void)
     opcode_table[OPCODE_FMAD] = execute_fused_multiply_add;
     opcode_table[OPCODE_DIV] = execute_divide;
     opcode_table[OPCODE_RMD] = execute_remainder;
-    opcode_table[OPCODE_ASHL] = execute_arithmetic_shift;
+    opcode_table[OPCODE_ASHL] = execute_shift;
+    opcode_table[OPCODE_LSHL] = execute_shift;
 
     opcode_table[OPCODE_LDCW] = execute_load_constant;
     opcode_table[OPCODE_LDCL] = execute_load_constant;

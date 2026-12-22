@@ -1,5 +1,5 @@
 """
-Tests for the stack, arithmetic and logic instructions, opcodes 80-90 and 92-94.
+Tests for the stack, arithmetic and logic instructions, opcodes 80-90 and 92-95.
 
 Each case pushes its operands with load-constant instructions on top of a
 marker word, runs one instruction and halts, then checks the stack from SP
@@ -32,6 +32,7 @@ OPCODE_MULTIPLY = 0x90
 OPCODE_DIVIDE = 0x92
 OPCODE_REMAINDER = 0x93
 OPCODE_ARITHMETIC_SHIFT = 0x94
+OPCODE_LOGICAL_SHIFT = 0x95
 
 MARKER = word(0x7777)
 FLAGS_UNCHANGED = (1, 1, 1, 1)
@@ -91,21 +92,38 @@ def reference_divide(dividend, divisor, bit_count, want_remainder):
 def reference_arithmetic_shift(number, amount, bit_count):
     """
     Shift one bit at a time: left fills with 0 and sets V whenever the sign bit
-    changes; right fills with the sign bit. C is always cleared.
+    changes; right fills with the sign bit. C is the last bit shifted out.
     """
     mask = (1 << bit_count) - 1
     sign_bit = 1 << (bit_count - 1)
     overflow = 0
+    carry = 0
     steps = min(abs(amount), bit_count + 1)  # past the width nothing changes any more
     for _ in range(steps):
         if amount > 0:
+            carry = int(number & sign_bit != 0)
             shifted = (number << 1) & mask
             if (shifted & sign_bit) != (number & sign_bit):
                 overflow = 1
         else:
+            carry = number & 1
             shifted = (number >> 1) | (number & sign_bit)
         number = shifted
-    return number, negative_and_zero(number, bit_count) + (overflow, 0)
+    return number, negative_and_zero(number, bit_count) + (overflow, carry)
+
+
+def reference_logical_shift(number, amount, bit_count):
+    """Shift one bit at a time, filling with 0 both ways. V is cleared; C is the last bit shifted out."""
+    mask = (1 << bit_count) - 1
+    carry = 0
+    for _ in range(min(abs(amount), bit_count + 1)):
+        if amount > 0:
+            carry = number >> (bit_count - 1)
+            number = (number << 1) & mask
+        else:
+            carry = number & 1
+            number >>= 1
+    return number, negative_and_zero(number, bit_count) + (0, carry)
 
 
 def reference_logic(result, bit_count):
@@ -216,13 +234,17 @@ def shift_cases():
         for number in values[bit_count]:
             for amount, amount_bits in amounts:
                 signed_amount = signed(amount, amount_bits)
-                result, flags = reference_arithmetic_shift(number, signed_amount, bit_count)
-                name = f"ASHL {number:X}/{bit_count} by {signed_amount}/{amount_bits}"
-                cases.append(pushed_operands_case(name, [integer(number, bit_count), integer(amount, amount_bits)],
-                                                  OPCODE_ARITHMETIC_SHIFT, [integer(result, bit_count)], flags))
+                operands = [integer(number, bit_count), integer(amount, amount_bits)]
+                shifts = [("ASHL", OPCODE_ARITHMETIC_SHIFT, reference_arithmetic_shift),
+                          ("LSHL", OPCODE_LOGICAL_SHIFT, reference_logical_shift)]
+                for mnemonic, opcode, reference in shifts:
+                    result, flags = reference(number, signed_amount, bit_count)
+                    name = f"{mnemonic} {number:X}/{bit_count} by {signed_amount}/{amount_bits}"
+                    cases.append(pushed_operands_case(name, operands, opcode, [integer(result, bit_count)], flags))
     # Integers only, for both the value and the amount.
-    cases.append(pushed_operands_case("ASHL float value", [float32(1.0), word(1)], OPCODE_ARITHMETIC_SHIFT, TYPE_ERROR))
-    cases.append(pushed_operands_case("ASHL float amount", [word(1), float32(1.0)], OPCODE_ARITHMETIC_SHIFT, TYPE_ERROR))
+    for mnemonic, opcode in (("ASHL", OPCODE_ARITHMETIC_SHIFT), ("LSHL", OPCODE_LOGICAL_SHIFT)):
+        cases.append(pushed_operands_case(f"{mnemonic} float value", [float32(1.0), word(1)], opcode, TYPE_ERROR))
+        cases.append(pushed_operands_case(f"{mnemonic} float amount", [word(1), float32(1.0)], opcode, TYPE_ERROR))
     return cases
 
 
@@ -303,9 +325,10 @@ def type_error_cases():
     interrupt_record = [(0x200, TAG_INTERRUPT_RECORD)] + [(0, TAG_CONTINUATION)] * 5
     record_opcodes = [OPCODE_COPY, OPCODE_DELETE, OPCODE_INCREMENT, OPCODE_DECREMENT, OPCODE_COMPLEMENT,
                       OPCODE_NEGATE, OPCODE_TEST, OPCODE_COPY_PAIR, OPCODE_DELETE_PAIR, OPCODE_SWAP,
-                      OPCODE_MULTIPLY, OPCODE_DIVIDE, OPCODE_REMAINDER, OPCODE_ARITHMETIC_SHIFT]
+                      OPCODE_MULTIPLY, OPCODE_DIVIDE, OPCODE_REMAINDER, OPCODE_ARITHMETIC_SHIFT,
+                      OPCODE_LOGICAL_SHIFT]
     pair_opcodes = (OPCODE_COPY_PAIR, OPCODE_DELETE_PAIR, OPCODE_SWAP, OPCODE_MULTIPLY, OPCODE_DIVIDE,
-                    OPCODE_REMAINDER, OPCODE_ARITHMETIC_SHIFT)
+                    OPCODE_REMAINDER, OPCODE_ARITHMETIC_SHIFT, OPCODE_LOGICAL_SHIFT)
     for record_name, record in (("activation", activation_record), ("interrupt", interrupt_record)):
         for opcode in record_opcodes:
             cases.append(memory_stack_case(f"{record_name} record on top, {opcode:X}",
