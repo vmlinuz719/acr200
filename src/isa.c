@@ -50,7 +50,9 @@
  *   C2     LDCSF   push an inline IEEE binary32 constant    tag float32
  *   C3     LDCDF   push an inline IEEE binary64 constant    tag float64
  *   C4     LDCEF   push an inline 80-bit extended constant  tag float80 (x87 layout)
- *   C5-C7          reserved
+ *   C5     SPLTR   split the record on top into its 3 or 6 separate words
+ *   C6     MKR     make an activation record of the top 3 words
+ *   C7     MKIR    make an interrupt record of the top 6 words (privileged)
  *   C8     CVTW    convert the top item to a signed word (V if it doesn't fit)
  *   C9     CVTWU   convert the top item to an unsigned word (C if it doesn't fit)
  *   CA     CVTL    convert the top item to a signed double word (V if it doesn't fit)
@@ -117,6 +119,9 @@
 #define OPCODE_LDCSF 0xC2
 #define OPCODE_LDCDF 0xC3
 #define OPCODE_LDCEF 0xC4
+#define OPCODE_SPLTR 0xC5
+#define OPCODE_MKR   0xC6
+#define OPCODE_MKIR  0xC7
 #define OPCODE_CVTW  0xC8
 #define OPCODE_CVTWU 0xC9
 #define OPCODE_CVTL  0xCA
@@ -181,7 +186,7 @@ static cpu_step_result_t execute_nop(cpu_t *cpu, uint8_t opcode)
     return STEP_CONTINUE;
 }
 
-/* Activation and interrupt records: only call and return instructions may touch them. */
+/* Activation and interrupt records: only calls, returns, SPLTR, MKR and MKIR handle them. */
 static bool is_call_record(word_tag_t tag)
 {
     return tag == TAG_ACTIVATION_RECORD || tag == TAG_INTERRUPT_RECORD;
@@ -509,8 +514,8 @@ static cpu_step_result_t execute_call_far(cpu_t *cpu, uint8_t opcode)
  *
  * These work on whole values: each item's tag gives its type and size.
  * None of them changes the flags. A reserved or invalid tag on an item they
- * read is a type error. So is an activation record: only call and return
- * instructions may handle those.
+ * read is a type error. So is an activation or interrupt record: SPLTR turns
+ * one into words that these can handle.
  */
 
 /* CPY: push a copy of the top item, with the same type. */
@@ -2267,6 +2272,81 @@ static cpu_step_result_t execute_load_constant(cpu_t *cpu, uint8_t opcode)
     return STEP_CONTINUE;
 }
 
+/* ---- Records (C5-C7) -----------------------------------------------------------
+ *
+ * SPLTR, MKR and MKIR convert between a call record on top of the stack and
+ * its separate words, in place: the words keep their bits (reserved ones
+ * too) and their order, with word 0 (the return PC) on top. Only the tags
+ * change; SP and the flags do not. If anything traps, nothing is changed.
+ */
+
+/* SPLTR: turn the activation or interrupt record on top into 3 or 6 words. */
+static cpu_step_result_t execute_split_record(cpu_t *cpu, uint8_t opcode)
+{
+    (void)opcode;
+    word_t record_words[MAXIMUM_STACK_VALUE_WORDS];
+    unsigned word_count;
+    word_tag_t type_tag;
+    trap_t trap;
+
+    if (!cpu_read_top_value(cpu, record_words, &word_count, &type_tag, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    if (!is_call_record(type_tag)) {
+        return raise_type_error(cpu);
+    }
+    if (!cpu_store_separate_words(cpu, cpu_stack_address(cpu, 0), WRAP_AT_16_BITS,
+                                  record_words, word_count, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    return STEP_CONTINUE;
+}
+
+/*
+ * Turn the top words of the stack into one record of type `record_tag`: the
+ * work shared by MKR and MKIR. A type error if any of them is not a word.
+ */
+static cpu_step_result_t make_record(cpu_t *cpu, word_tag_t record_tag)
+{
+    word_t record_words[MAXIMUM_STACK_VALUE_WORDS];
+    unsigned word_count = tag_value_size_in_words(record_tag);
+    trap_t trap;
+
+    for (unsigned word_index = 0; word_index < word_count; word_index++) {
+        tagged_word_t word;
+        if (!cpu_read_memory(cpu, cpu_stack_address(cpu, word_index), ACCESS_READ, &word, &trap)) {
+            return isa_take_trap(cpu, trap);
+        }
+        if (word.tag != TAG_WORD) {
+            return raise_type_error(cpu);
+        }
+        record_words[word_index] = word.value;
+    }
+
+    if (!cpu_store_value(cpu, cpu_stack_address(cpu, 0), WRAP_AT_16_BITS,
+                         record_words, word_count, record_tag, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    return STEP_CONTINUE;
+}
+
+/* MKR: make an activation record of the top three words. */
+static cpu_step_result_t execute_make_record(cpu_t *cpu, uint8_t opcode)
+{
+    (void)opcode;
+    return make_record(cpu, TAG_ACTIVATION_RECORD);
+}
+
+/* MKIR: make an interrupt record of the top six words. Privileged. */
+static cpu_step_result_t execute_make_interrupt_record(cpu_t *cpu, uint8_t opcode)
+{
+    (void)opcode;
+    if (!cpu_psw_flag(cpu, PSW_SUPERVISOR)) {
+        return raise_trap(cpu, TRAP_PRIVILEGED_INSTRUCTION);
+    }
+    return make_record(cpu, TAG_INTERRUPT_RECORD);
+}
+
 /* ---- Load Zero (D0-D4) --------------------------------------------------------
  *
  * LDZW, LDZL, LDZSF, LDZDF and LDZEF push a zero of the type in the low 3
@@ -2347,6 +2427,9 @@ void isa_initialize(void)
     opcode_table[OPCODE_LDCSF] = execute_load_constant;
     opcode_table[OPCODE_LDCDF] = execute_load_constant;
     opcode_table[OPCODE_LDCEF] = execute_load_constant;
+    opcode_table[OPCODE_SPLTR] = execute_split_record;
+    opcode_table[OPCODE_MKR] = execute_make_record;
+    opcode_table[OPCODE_MKIR] = execute_make_interrupt_record;
     opcode_table[OPCODE_CVTW] = execute_convert_word;
     opcode_table[OPCODE_CVTWU] = execute_convert_word_unsigned;
     opcode_table[OPCODE_CVTL] = execute_convert_long;

@@ -45,6 +45,7 @@ prints a summary line; `make test` fails if any case does. A single suite runs w
 | `test_conversions.py` | CVTW to CVTEF: truncation, saturation, rounding, exceptions, the floating-point trap |
 | `test_fibonacci.py` | The example in `examples/fib.ini`, for n = 0 to 47 |
 | `test_collatz.py` | The example in `examples/collatz.ini`, for every n from 0 to 65535 |
+| `test_records.py` | SPLTR, MKR and MKIR: round trips, returning through a made record, type errors, privilege, faults |
 | `test_interrupt_stack.py` | Traps (including divide by zero), system calls, hardware interrupts, nested traps and double faults |
 
 `tests/acr200.py` holds the shared helpers: typed values, program building,

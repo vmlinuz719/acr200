@@ -38,6 +38,7 @@ OPCODE_RETURN_AND_DELETE = 0x41
 OPCODE_TEST = 0x86
 OPCODE_INCREMENT = 0x82
 OPCODE_COPY = 0x80
+OPCODE_DELETE = 0x81
 OPCODE_ADD = 0x8A
 OPCODE_COMPARE = 0x8F
 OPCODE_DIVIDE = 0x92
@@ -46,6 +47,8 @@ OPCODE_LOAD_WORD_VIA_POINTER = 0x18       # LD mode 3, type word
 OPCODE_LOAD_DOUBLE_WORD_FROM_FRAME = 0x21 # LD mode 4, type double word
 OPCODE_LOAD_ZERO_WORD = 0xD0
 OPCODE_LOAD_CONSTANT_DOUBLE_WORD = 0xC1
+OPCODE_SPLIT_RECORD = 0xC5
+OPCODE_MAKE_INTERRUPT_RECORD = 0xC7
 
 
 def callf(gate):
@@ -140,6 +143,18 @@ def scenarios():
         software_trap + ["step 4"],
         stopped_at="00:0101.0",
         registers={"ssel": 0, "sp": 0, "fp": USER_FRAME_POINTER, "psw": 0x0009, "pc": 0x0101, "cb": 0}))
+
+    # The trap 6 handler replaces the return PC in its own interrupt record (the example in
+    # docs/ARCHITECTURE.md): SPLTR; DLT; LDCW 0200; MKIR; RET.
+    result.append(Scenario(
+        "handler edits its interrupt record",
+        deposit_syllables(PROGRAM_ADDRESS, [OPCODE_ILLEGAL])
+        + deposit_syllables(handler_address(0x0300),
+                            [OPCODE_SPLIT_RECORD, OPCODE_DELETE] + word(0x0200).push_syllables()
+                            + [OPCODE_MAKE_INTERRUPT_RECORD, OPCODE_RETURN])
+        + ["d psw 0x0009", f"d pc 0x{PROGRAM_ADDRESS:X}", "step 6"],
+        stopped_at="00:0200.0",
+        registers={"ssel": 0, "sp": 0, "fp": USER_FRAME_POINTER, "psw": 0x0009}))
 
     # A system call (CALLF 2080) with one argument, 5, returning 6 in the slot the caller
     # reserved. The handler finds the caller's stack through the record's old SSEL:SP:

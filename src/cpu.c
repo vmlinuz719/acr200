@@ -292,6 +292,21 @@ bool cpu_store_value(cpu_t *cpu, virtual_address_t address, address_wrap_t wrap,
     return write_through_plan(cpu, &plan, 0, words, word_count, type_tag, trap);
 }
 
+bool cpu_store_separate_words(cpu_t *cpu, virtual_address_t address, address_wrap_t wrap,
+                              const word_t *words, unsigned word_count, trap_t *trap)
+{
+    write_plan_t plan;
+    if (!plan_write(cpu, address, wrap, word_count, &plan, trap)) {
+        return false;
+    }
+    for (unsigned word_index = 0; word_index < word_count; word_index++) {
+        if (!write_through_plan(cpu, &plan, word_index, &words[word_index], 1, TAG_WORD, trap)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool cpu_load_words(cpu_t *cpu, virtual_address_t address, address_wrap_t wrap,
                     word_t *words, unsigned word_count, trap_t *trap)
 {

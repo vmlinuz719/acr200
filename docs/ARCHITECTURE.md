@@ -224,9 +224,11 @@ the following words of a multi-word value are tagged 15 (invalid).
 - Popping a value whose top word has a reserved (9-14) or invalid (15) tag
   is a type error, and so, for now, is popping a slice (their sizes are
   not defined yet).
-- Only call and return instructions may handle **activation and interrupt
-  records**:
-  ST and every instruction in `80`-`97` give a type error on one.
+- Only calls, returns, SPLTR, MKR and MKIR handle **activation and
+  interrupt records**: ST and every instruction in `80`-`97` give a type
+  error on one. [SPLTR](#records-spltr-mkr-mkir) turns a record into
+  separate words that they can handle, and MKR and MKIR turn the words back
+  into a record.
 
 ## 6. Procedure calls
 
@@ -638,7 +640,9 @@ instruction trap.
 | `C2` | LDCSF | immF32 | Push a float32 constant |
 | `C3` | LDCDF | immF64 | Push a float64 constant |
 | `C4` | LDCEF | immF80 | Push a float80 constant (x87 layout) |
-| `C5`-`C7` | | | Reserved |
+| `C5` | SPLTR | | Split the activation or interrupt record on top into its 3 or 6 words |
+| `C6` | MKR | | Make an activation record of the top 3 words |
+| `C7` | MKIR | | Make an interrupt record of the top 6 words. Privileged: in user mode it raises trap 7 |
 | `C8` | CVTW | | Convert the top item to a signed word; V if it doesn't fit |
 | `C9` | CVTWU | | Convert the top item to an unsigned word; C if it doesn't fit |
 | `CA` | CVTL | | Convert the top item to a signed double word; V if it doesn't fit |
@@ -710,8 +714,8 @@ value, *i* an index, *p* a pointer, *a* a far pointer):
 
 ST pops a value and stores it at the address given by its mode, with its
 tags (the type tag on the first word, 15 on the rest). Storing an
-activation or interrupt record is a type error. The store is all or nothing, flags are
-not changed, and on any trap the stack and IX are unchanged. Mode 1
+activation or interrupt record is a type error. The store is all or
+nothing, flags are not changed, and on any trap the stack and IX are unchanged. Mode 1
 advances ISEL:IX past the stored value.
 
 ### LD
@@ -896,6 +900,42 @@ reserving a typed slot for a procedure's result (see
 Push the inline constant with its type's tag. The bits are pushed exactly
 as written: a float constant is not normalised, and a signalling NaN stays
 signalling.
+
+### Records (SPLTR, MKR, MKIR)
+
+These convert between a record on top of the stack and its separate words:
+
+| Instruction | Top of the stack before | After |
+|---|---|---|
+| SPLTR | an [activation record](#activation-records) | 3 words |
+| SPLTR | an [interrupt record](#interrupt-records) | 6 words |
+| MKR | 3 words | an activation record |
+| MKIR | 6 words | an interrupt record |
+
+- The conversion is in place: only the tags change. The words keep their
+  order, with word 0 (the return PC) on top, so a program building a record
+  pushes its last word first. SP and the flags are not changed.
+- The contents are not checked, and reserved bits are kept as they are.
+- SPLTR gives a type error if the top item is not a record. MKR and MKIR
+  give one unless each of the 3 or 6 items is a word (tag 0); a double word
+  does not count as two words.
+- **MKIR is privileged**, checked before anything else. SPLTR and MKR are
+  not: a return through an activation record cannot change privilege.
+- All or nothing: if anything traps, the stack is unchanged.
+
+RET returns through the record at FP, not the one on top of the stack. On
+entry to a handler SP and FP both point at its interrupt record, so the
+handler can take that record apart, change it and return through it. This
+one resumes the interrupted program at PC `0200` (same CSEL and CB) instead
+of where it was:
+
+```
+C5          SPLTR        the record at FP becomes six words
+81          DLT          remove word 0, the return PC
+C0 02 00    LDCW 0200    the new return PC
+C7          MKIR         a record at FP again
+40          RET
+```
 
 ### ADD
 
