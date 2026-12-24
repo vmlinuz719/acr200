@@ -10,7 +10,7 @@
  * Defined so far:
  *   00     HLT     halt this CPU (privileged)
  *   01-07  ST      pop a value and store it (addressing mode = low 3 bits)
- *   08-3F  LD      typed load: 00mmmttt, mode mmm 1-7, type ttt 0-4
+ *   08-3F  LD      typed load: 00mmmttt, mode mmm 1-7, type ttt 0-4 or 6 (BCD slice)
  *   40     RET     return: SP = FP, then pop the activation or interrupt record there
  *   41     RETDL   RET, then remove imm8 + 1 more words (the arguments)
  *   42     CALLS   call the procedure whose address is popped off the stack
@@ -21,6 +21,7 @@
  *                  BGEQU BLEQU BGTRU BVS BVC (51 is reserved)
  *   5E     SOBGTR  subtract 1 from the counter at FP + dispA, branch dispB if > 0
  *   5F     AOBLEQ  add 1 to the counter at FP + dispA, branch dispB if <= 0
+ *   61     MKPS    pop a length and a pointer, push a signed packed BCD slice
  *   80     CPY     push a copy of the top stack item
  *   81     DLT     delete the top stack item
  *   82     INC     add 1 to the top item
@@ -60,6 +61,7 @@
  *   CC     CVTSF   convert the top item to float32
  *   CD     CVTDF   convert the top item to float64
  *   CE     CVTEF   convert the top item to float80
+ *   CF     CVTD    pop an integer and store it where the BCD slice below points
  *   D0-D4  LDZ     push a zero of the type in the low 3 bits: LDZW LDZL LDZSF
  *                  LDZDF LDZEF (D5-D7 reserved)
  *   E0     NOP     do nothing
@@ -78,6 +80,7 @@
 #include <stdio.h>
 
 #include "activation.h"
+#include "decimal.h"
 #include "floats.h"
 #include "machine.h"
 #include "mmu.h"
@@ -90,6 +93,7 @@
 #define OPCODE_RETDL 0x41
 #define OPCODE_CALLS 0x42
 #define OPCODE_JMP   0x43
+#define OPCODE_MKPS  0x61
 #define OPCODE_CPY   0x80
 #define OPCODE_DLT   0x81
 #define OPCODE_INC   0x82
@@ -129,6 +133,7 @@
 #define OPCODE_CVTSF 0xCC
 #define OPCODE_CVTDF 0xCD
 #define OPCODE_CVTEF 0xCE
+#define OPCODE_CVTD  0xCF
 
 /* Longest inline constant: an 80-bit float, 5 words. */
 #define MAXIMUM_CONSTANT_WORDS MAXIMUM_STACK_VALUE_WORDS
@@ -646,6 +651,7 @@ static cpu_step_result_t execute_swap(cpu_t *cpu, uint8_t opcode)
  * word source with a double word destination is sign-extended; a double
  * word source with a word destination is narrowing, so a type error. Mixing
  * integers and floats is a type error. Floats: see float_arithmetic_instruction().
+ * Two BCD slices: see decimal_arithmetic_instruction().
  *
  * SUB subtracts the source from the destination. For integers, C is set
  * when there is no borrow (the destination is at least the source, as
@@ -689,6 +695,15 @@ static bool is_integer_type(word_tag_t tag)
 static bool is_float_type(word_tag_t tag)
 {
     return tag == TAG_FLOAT_32 || tag == TAG_FLOAT_64 || tag == TAG_FLOAT_80;
+}
+
+/* The address a near pointer (word, relative to ISEL) or far pointer (double word) names. */
+static virtual_address_t pointer_address(cpu_t *cpu, const stack_value_t *pointer)
+{
+    if (pointer->word_count == 1) {
+        return ((virtual_address_t)cpu->index_selector << 16) | pointer->words[0];
+    }
+    return join_words(pointer->words[0], pointer->words[1]) & VIRTUAL_ADDRESS_MASK;
 }
 
 /* Read the source (top item) and the destination (the item below it). */
@@ -872,7 +887,7 @@ static integer_result_t divide_integers(uint32_t dividend, uint32_t divisor, uns
     return result;
 }
 
-/* The trap for an integer DIV or RMD by zero, reporting the divisor's address. */
+/* The trap for an integer or BCD DIV or RMD by zero, reporting the divisor's address. */
 static cpu_step_result_t raise_divide_by_zero(cpu_t *cpu)
 {
     trap_t trap;
@@ -1036,6 +1051,172 @@ static cpu_step_result_t float_compare_instruction(cpu_t *cpu, const stack_value
     return STEP_CONTINUE;
 }
 
+/* ---- Packed BCD ----------------------------------------------------------------
+ *
+ * A BCD slice on the stack points to a signed decimal number in memory (see
+ * decimal.h). ADD, SUB, MUL, DIV and RMD on two slices write the result over
+ * the destination's number in memory and leave the destination slice on the
+ * stack; CMP pops both slices and keeps only the flags.
+ *
+ * A result too long for the destination keeps its low digits and sets V. N
+ * and Z come from the number stored, C is cleared, and a zero is always
+ * stored as plus. A digit above 9 or a sign below A raises trap 12 with the
+ * address of the word that holds it. On any trap nothing is changed. Both
+ * numbers are read before the result is written, so they may overlap.
+ */
+
+/* Read the number a BCD slice points to. */
+static bool read_decimal(cpu_t *cpu, const stack_value_t *slice_value, decimal_t *number, trap_t *trap)
+{
+    bcd_slice_t slice = bcd_slice_from_words(slice_value->words);
+    word_t memory_words[BCD_MAXIMUM_MEMORY_WORDS];
+    if (!cpu_load_words(cpu, slice.base_address, WRAP_AT_24_BITS, memory_words,
+                        bcd_slice_memory_words(&slice), trap)) {
+        return false;
+    }
+
+    unsigned bad_word;
+    if (!decimal_unpack(&slice, memory_words, number, &bad_word)) {
+        trap->reason = TRAP_INVALID_DECIMAL;
+        trap->faulting_address = (slice.base_address + bad_word) & VIRTUAL_ADDRESS_MASK;
+        trap->instruction_address = cpu->instruction_address;
+        return false;
+    }
+    return true;
+}
+
+/* Store a result where `slice_value` points, pop `words_to_pop` words and set the flags. */
+static cpu_step_result_t finish_decimal_result(cpu_t *cpu, unsigned words_to_pop, const stack_value_t *slice_value,
+                                               decimal_t *result)
+{
+    bcd_slice_t slice = bcd_slice_from_words(slice_value->words);
+    bool overflow = decimal_truncate(result, slice.length);
+
+    word_t memory_words[BCD_MAXIMUM_MEMORY_WORDS];
+    word_t masks[BCD_MAXIMUM_MEMORY_WORDS];
+    decimal_pack(&slice, result, memory_words, masks);
+
+    trap_t trap;
+    if (!cpu_store_masked_words(cpu, slice.base_address, WRAP_AT_24_BITS, memory_words, masks,
+                                bcd_slice_memory_words(&slice), &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    cpu->stack_pointer = (word_t)(cpu->stack_pointer + words_to_pop);
+    set_arithmetic_flags(cpu, result->negative, decimal_is_zero(result), overflow, false);
+    return STEP_CONTINUE;
+}
+
+static cpu_step_result_t decimal_arithmetic_instruction(cpu_t *cpu, two_operand_operation_t operation,
+                                                        const stack_value_t *source,
+                                                        const stack_value_t *destination)
+{
+    decimal_t source_number;
+    decimal_t destination_number;
+    trap_t trap;
+    if (!read_decimal(cpu, source, &source_number, &trap)
+        || !read_decimal(cpu, destination, &destination_number, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+
+    decimal_t result;
+    decimal_t unused;
+    switch (operation) {
+    case OPERATION_ADD:
+        result = decimal_add(&destination_number, &source_number);
+        break;
+    case OPERATION_SUBTRACT:
+        source_number.negative = !source_number.negative;
+        result = decimal_add(&destination_number, &source_number);
+        break;
+    case OPERATION_MULTIPLY:
+        result = decimal_multiply(&destination_number, &source_number);
+        break;
+    case OPERATION_DIVIDE:
+    case OPERATION_REMAINDER:
+        if (decimal_is_zero(&source_number)) {
+            return raise_divide_by_zero(cpu);
+        }
+        if (operation == OPERATION_DIVIDE) {
+            decimal_divide(&destination_number, &source_number, &result, &unused);
+        } else {
+            decimal_divide(&destination_number, &source_number, &unused, &result);
+        }
+        break;
+    case OPERATION_COMPARE: {
+        int order = decimal_compare(&destination_number, &source_number);
+        cpu->stack_pointer = (word_t)(cpu->stack_pointer + source->word_count + destination->word_count);
+        set_arithmetic_flags(cpu, order < 0, order == 0, false, false);
+        return STEP_CONTINUE;
+    }
+    default:
+        return raise_type_error(cpu); /* no bitwise logic on BCD */
+    }
+    return finish_decimal_result(cpu, source->word_count, destination, &result);
+}
+
+/* CVTD: pop a signed integer and store it where the BCD slice below it points. */
+static cpu_step_result_t execute_convert_decimal(cpu_t *cpu, uint8_t opcode)
+{
+    (void)opcode;
+    stack_value_t source;
+    stack_value_t destination;
+    trap_t trap;
+    if (!read_two_operands(cpu, &source, &destination, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    if (!is_integer_type(source.tag) || destination.tag != TAG_BCD_SLICE) {
+        return raise_type_error(cpu);
+    }
+
+    decimal_t result = decimal_from_integer((int32_t)sign_extend_to(&source, 32));
+    return finish_decimal_result(cpu, source.word_count, &destination, &result);
+}
+
+/*
+ * MKPS: pop a length in digits (0-31, not counting the sign), then a near or
+ * far pointer, and push a BCD slice starting at the first digit of the word
+ * it names. A length out of range raises trap 13. No memory but the stack is
+ * read, and flags are not changed.
+ */
+static cpu_step_result_t execute_make_bcd_slice(cpu_t *cpu, uint8_t opcode)
+{
+    (void)opcode;
+    stack_value_t length;
+    stack_value_t pointer;
+    trap_t trap;
+    if (!read_two_operands(cpu, &length, &pointer, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    if (!is_integer_type(length.tag) || !is_integer_type(pointer.tag)) {
+        return raise_type_error(cpu);
+    }
+
+    /* Read as unsigned, a negative length is out of range too. */
+    uint32_t digit_count = integer_value_of(&length);
+    if (digit_count > BCD_SLICE_MAXIMUM_DIGITS) {
+        trap.reason = TRAP_SLICE_BOUNDS;
+        trap.faulting_address = cpu_stack_address(cpu, 0);
+        trap.instruction_address = cpu->instruction_address;
+        return isa_take_trap(cpu, trap);
+    }
+
+    bcd_slice_t slice;
+    slice.base_address = pointer_address(cpu, &pointer);
+    slice.base_digit = 0;
+    slice.length = digit_count;
+
+    stack_value_t result;
+    result.tag = TAG_BCD_SLICE;
+    result.word_count = BCD_SLICE_WORDS;
+    bcd_slice_to_words(&slice, result.words);
+
+    /* The operands take 2 to 4 words, so the slice always fits over them. */
+    if (!pop_and_store_result(cpu, length.word_count + pointer.word_count - BCD_SLICE_WORDS, &result, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    return STEP_CONTINUE;
+}
+
 /* Pop the source and combine it with the destination. */
 static cpu_step_result_t two_operand_instruction(cpu_t *cpu, two_operand_operation_t operation)
 {
@@ -1061,6 +1242,9 @@ static cpu_step_result_t two_operand_instruction(cpu_t *cpu, two_operand_operati
             return raise_type_error(cpu); /* no bitwise logic on floats */
         }
         return float_arithmetic_instruction(cpu, operation, &source, &destination);
+    }
+    if (source.tag == TAG_BCD_SLICE && destination.tag == TAG_BCD_SLICE) {
+        return decimal_arithmetic_instruction(cpu, operation, &source, &destination);
     }
     return raise_type_error(cpu);
 }
@@ -1377,8 +1561,9 @@ static cpu_step_result_t execute_compare(cpu_t *cpu, uint8_t opcode)
  * TST: pop a number and set the flags from it. Integers: N if negative, Z if
  * zero, V and C cleared. Floats are compared with zero as CMP compares
  * floats: N if negative, Z if +0 or -0, V if a NaN, C cleared; a signalling
- * NaN raises invalid (trap 10 if unmasked, with the stack unchanged). Any
- * other type is a type error.
+ * NaN raises invalid (trap 10 if unmasked, with the stack unchanged). A BCD
+ * slice: N and Z from the number it points to, V and C cleared. Any other type
+ * is a type error.
  */
 static cpu_step_result_t execute_test(cpu_t *cpu, uint8_t opcode)
 {
@@ -1412,6 +1597,13 @@ static cpu_step_result_t execute_test(cpu_t *cpu, uint8_t opcode)
             trap.instruction_address = cpu->instruction_address;
             return isa_take_trap(cpu, trap);
         }
+    } else if (value.tag == TAG_BCD_SLICE) {
+        decimal_t number;
+        if (!read_decimal(cpu, &value, &number, &trap)) {
+            return isa_take_trap(cpu, trap);
+        }
+        zero = decimal_is_zero(&number);
+        negative = number.negative && !zero;
     } else {
         return raise_type_error(cpu);
     }
@@ -1605,10 +1797,7 @@ static virtual_address_t effective_address(cpu_t *cpu, addressing_mode_t mode, i
     case MODE_SCALED_INDEX:
         return add_to_24_bit_address(index_address, (int64_t)value_size * signed_index_of(address_operand));
     case MODE_POINTER:
-        if (address_operand->word_count == 1) {
-            return ((virtual_address_t)cpu->index_selector << 16) | address_operand->words[0];
-        }
-        return integer_value_of(address_operand) & VIRTUAL_ADDRESS_MASK;
+        return pointer_address(cpu, address_operand);
     case MODE_FRAME:
         *wrap = WRAP_AT_16_BITS;
         return ((virtual_address_t)cpu->stack_selector << 16) | (word_t)(cpu->frame_pointer + displacement);
@@ -1964,8 +2153,8 @@ static cpu_step_result_t execute_load_address(cpu_t *cpu, uint8_t opcode)
  *
  * Opcodes 00mmmttt (bits from the MSB): mode mmm (1-7) in bits 2-4, type ttt
  * in bits 5-7. The modes are those of ST. The type codes are those of Load
- * Constant: 0 word, 1 double word, 2 float32, 3 float64, 4 float80; 5-7 are
- * reserved (illegal instruction).
+ * Constant: 0 word, 1 double word, 2 float32, 3 float64, 4 float80; and
+ * also 6 BCD slice. 5 and 7 are reserved (illegal instruction).
  *
  * The load reads as many words as the type needs, whatever their tags, and
  * pushes them tagged with the instruction's type. Memory tags are not
@@ -1988,6 +2177,7 @@ static word_tag_t type_for_type_code(unsigned type_code)
     case 2: return TAG_FLOAT_32;
     case 3: return TAG_FLOAT_64;
     case 4: return TAG_FLOAT_80;
+    case 6: return TAG_BCD_SLICE; /* LD only: there is no such Load Constant or Load Zero */
     }
     return TAG_INVALID;
 }
@@ -2045,6 +2235,7 @@ static cpu_step_result_t execute_load(cpu_t *cpu, uint8_t opcode)
  *   double word  low 16 bits     low 16 bits     unchanged        unchanged
  *   float        truncated toward zero (whatever the MCR says), then saturated
  *                to the target's range; a NaN gives 0 and is out of range
+ *   BCD slice    the low bits of the number it points to; CVTW and CVTL only
  *
  * Out of range means the value is not in the target's range: -32768..32767
  * for CVTW, 0..65535 for CVTWU (for a double word: its high word is not 0),
@@ -2120,6 +2311,12 @@ static cpu_step_result_t convert_to_integer(cpu_t *cpu, conversion_t conversion)
             out_of_range = true;
         }
         result = (uint32_t)number;
+    } else if (value.tag == TAG_BCD_SLICE && !unsigned_result) {
+        decimal_t number;
+        if (!read_decimal(cpu, &value, &number, &trap)) {
+            return isa_take_trap(cpu, trap);
+        }
+        out_of_range = !decimal_to_integer(&number, (int32_t)minimum, (int32_t)maximum, &result);
     } else {
         return raise_type_error(cpu);
     }
@@ -2397,6 +2594,8 @@ void isa_initialize(void)
     opcode_table[OPCODE_SOBGTR] = execute_loop_branch;
     opcode_table[OPCODE_AOBLEQ] = execute_loop_branch;
 
+    opcode_table[OPCODE_MKPS] = execute_make_bcd_slice;
+
     opcode_table[OPCODE_CPY] = execute_copy;
     opcode_table[OPCODE_DLT] = execute_delete;
     opcode_table[OPCODE_INC] = execute_one_operand;
@@ -2437,6 +2636,7 @@ void isa_initialize(void)
     opcode_table[OPCODE_CVTSF] = execute_convert_float;
     opcode_table[OPCODE_CVTDF] = execute_convert_float;
     opcode_table[OPCODE_CVTEF] = execute_convert_float;
+    opcode_table[OPCODE_CVTD] = execute_convert_decimal;
     for (int opcode = 0xD0; opcode <= 0xD4; opcode++) {
         opcode_table[opcode] = execute_load_zero;
     }
@@ -2488,6 +2688,8 @@ static unsigned trap_number(trap_reason_t reason)
     case TRAP_CALL_GATE_NOT_PRESENT:  return 9;
     case TRAP_FLOATING_POINT:         return 10;
     case TRAP_DIVIDE_BY_ZERO:         return 11;
+    case TRAP_INVALID_DECIMAL:        return 12;
+    case TRAP_SLICE_BOUNDS:           return 13;
     case TRAP_NONE:                   break;
     }
     return 0;

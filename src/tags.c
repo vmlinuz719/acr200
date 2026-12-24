@@ -28,6 +28,7 @@ unsigned tag_value_size_in_words(word_tag_t tag)
     case TAG_FLOAT_32:    return 2;
     case TAG_FLOAT_64:    return 4;
     case TAG_FLOAT_80:    return 5;
+    case TAG_BCD_SLICE:   return 2; /* see decimal.h */
     case TAG_ACTIVATION_RECORD: return 3; /* see activation.h */
     case TAG_INTERRUPT_RECORD:  return 6; /* see activation.h */
     default:              return 0; /* format not defined yet, reserved, or invalid */

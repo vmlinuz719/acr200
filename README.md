@@ -43,6 +43,7 @@ prints a summary line; `make test` fails if any case does. A single suite runs w
 | `test_branches.py` | BR and the conditional branches against all 16 flag combinations |
 | `test_loops.py` | SOBGTR and AOBLEQ: counters, displacements, flags, branching |
 | `test_conversions.py` | CVTW to CVTEF: truncation, saturation, rounding, exceptions, the floating-point trap |
+| `test_decimal.py` | Packed BCD slices: MKPS, CVTD, LD, arithmetic, CMP, TST, CVTW and CVTL against Python integers, invalid digits, faults |
 | `test_fibonacci.py` | The example in `examples/fib.ini`, for n = 0 to 47 |
 | `test_collatz.py` | The example in `examples/collatz.ini`, for every n from 0 to 65535 |
 | `test_records.py` | SPLTR, MKR and MKIR: round trips, returning through a made record, type errors, privilege, faults |
@@ -61,6 +62,7 @@ running the emulator and parsing what it prints.
 | `src/floats.c` | IEEE float values in memory (x87 layout for float80) to and from SoftFloat types |
 | `src/float80_multiply_add.c` | Fused multiply-add for float80, which SoftFloat lacks |
 | `src/activation.c` | Activation and interrupt record layouts (pack and unpack) |
+| `src/decimal.c` | Packed BCD slices and signed decimal arithmetic |
 | `src/memory.c` | Physical memory (word + tag in one atomic cell), I/O page dispatch, DMA, compare-and-swap |
 | `src/mmu.c` | Two-level page translation and per-CPU TLB |
 | `src/cpu.c` | CPU state, instruction cycle, CPU threads, memory access through the MMU |

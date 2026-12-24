@@ -51,6 +51,7 @@ SOURCES = \
 	src/floats.c \
 	src/float80_multiply_add.c \
 	src/activation.c \
+	src/decimal.c \
 	src/devices/tty.c \
 	src/devices/rtc.c \
 	src/devices/disk.c

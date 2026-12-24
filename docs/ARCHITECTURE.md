@@ -163,7 +163,7 @@ the following words of a multi-word value are tagged 15 (invalid).
 | 3 | float64 | 4 | IEEE 754 binary64 |
 | 4 | float80 | 5 | 80-bit extended, x87 layout: words 0-3 the 64-bit significand (explicit integer bit), word 4 sign and exponent |
 | 5 | Character string slice | | 8-bit characters; format **not yet defined** |
-| 6 | Packed BCD slice | | 4-bit digits; format **not yet defined** |
+| 6 | Packed BCD slice | 2 | Pointer to a signed packed decimal number; see [below](#packed-bcd-slices) |
 | 7 | Activation record | 3 | See [section 6](#activation-records) |
 | 8 | Interrupt record | 6 | See [section 7](#interrupt-records) |
 | 9-14 | Reserved | | |
@@ -190,7 +190,33 @@ the following words of a multi-word value are tagged 15 (invalid).
   stored least significant word first, so on the stack the offset is on
   top, at SP, and the word below holds the selector in its low byte.
 
-**Type rules for arithmetic**
+### Packed BCD slices
+
+A BCD slice points to a signed packed decimal number in memory:
+
+| Word | Bits | Contents |
+|---|---|---|
+| 0 | 0-15 | Base address, low 16 bits |
+| 1 | 0 | Reserved (ignored) |
+| 1 | 1-5 | Length in digits, 0-31, not counting the sign |
+| 1 | 6-7 | Base digit: which nibble of the base word is the first digit |
+| 1 | 8-15 | Base address, selector |
+
+- Nibbles are numbered from the most significant end: nibble 0 is bits 0-3
+  of the word, nibble 3 is bits 12-15.
+- The number is its digits, most significant first, then **one sign
+  nibble**: A, C, E and F are plus, B and D minus. Results are written with
+  C or D, and a zero result is always plus. For example the word `123D`,
+  with length 3 and base digit 0, is −123.
+- A number runs on into the following words as a 24-bit address, carrying
+  into the selector. It touches at most 9 words.
+- Writing a number changes only its own nibbles. Every word it touches
+  becomes tag 0. A word that is only partly written is updated atomically,
+  so another CPU's change to its other nibbles is not lost; the number as a
+  whole is not written atomically.
+- A slice is a pointer: copying it with CPY does not copy the number.
+
+### Type rules for arithmetic
 
 - An instruction given incompatible types raises a **type error** trap.
 - The only implicit conversions are:
@@ -203,6 +229,8 @@ the following words of a multi-word value are tagged 15 (invalid).
   multiplicand, the multiplicand no wider than the addend. The amount of a
   shift or rotate is not combined with the value, so it may be either
   width.
+- A BCD slice combines only with another BCD slice. CVTW, CVTL and CVTD
+  convert between BCD and integers.
 - Mixing integers and floats is a type error; converting between them
   needs an explicit conversion (CVTW, CVTWU, CVTL, CVTLU, CVTSF, CVTDF,
   CVTEF).
@@ -222,8 +250,8 @@ the following words of a multi-word value are tagged 15 (invalid).
   some new words and some old ones. Shared data needs a lock built on
   compare-and-swap.
 - Popping a value whose top word has a reserved (9-14) or invalid (15) tag
-  is a type error, and so, for now, is popping a slice (their sizes are
-  not defined yet).
+  is a type error, and so, for now, is popping a character slice (its size
+  is not defined yet).
 - Only calls, returns, SPLTR, MKR and MKIR handle **activation and
   interrupt records**: ST and every instruction in `80`-`97` give a type
   error on one. [SPLTR](#records-spltr-mkr-mkir) turns a record into
@@ -530,7 +558,9 @@ stack.
 | 8 | 2056 | Type error | The top of the stack; for SOBGTR and AOBLEQ the counter, for RET and RETDL the word at FP |
 | 9 | 2057 | Call gate not present, or not callable by CALLF | The gate entry |
 | 10 | 2058 | Floating-point exception (unmasked) | The destination operand (the addend for FMAD); for an instruction with one operand, that operand |
-| 11 | 2059 | Integer divide by zero (DIV, RMD) | The divisor |
+| 11 | 2059 | Integer or BCD divide by zero (DIV, RMD) | The divisor on the stack (for BCD, its slice) |
+| 12 | 2060 | Invalid decimal digit or sign | The word in memory holding the bad nibble |
+| 13 | 2061 | Slice length out of range (MKPS) | The length operand |
 
 ### Double faults
 
@@ -600,7 +630,7 @@ instruction trap.
 |---|---|---|---|
 | `00` | HLT | | Halt this CPU. Privileged: in user mode it raises trap 7 |
 | `01`-`07` | ST | mode, disp | Pop a value and store it; the low 3 bits select the addressing mode |
-| `08`-`3F` | LD | mode, type, disp | Typed load: `00mmmttt` (mode 1-7, type 0-4) |
+| `08`-`3F` | LD | mode, type, disp | Typed load: `00mmmttt` (mode 1-7, type 0-4 or 6) |
 | `40` | RET | | Return through the activation record at FP ([section 6](#ret-and-retdl-imm8)) |
 | `41` | RETDL | imm8 | RET, then remove imm8 + 1 more words |
 | `42` | CALLS | | Pop a word or far pointer and call that procedure ([section 6](#calls)) |
@@ -611,6 +641,7 @@ instruction trap.
 | `52`-`5D` | Bcc | disp | Conditional branches ([below](#branches)) |
 | `5E` | SOBGTR | dispA, dispB | Subtract 1 from the counter at FP + dispA; branch dispB if the result > 0 |
 | `5F` | AOBLEQ | dispA, dispB | Add 1 to the counter at FP + dispA; branch dispB if the result ≤ 0 |
+| `61` | MKPS | | Pop a length and a pointer and push a signed packed BCD slice |
 | `80` | CPY | | Push a copy of the top item |
 | `81` | DLT | | Delete the top item |
 | `82` | INC | | Add 1 to the top item |
@@ -650,6 +681,7 @@ instruction trap.
 | `CC` | CVTSF | | Convert the top item to float32 |
 | `CD` | CVTDF | | Convert the top item to float64 |
 | `CE` | CVTEF | | Convert the top item to float80 |
+| `CF` | CVTD | | Pop an integer and store it where the BCD slice below it points |
 | `D0` | LDZW | | Push a zero word |
 | `D1` | LDZL | | Push a zero double word |
 | `D2` | LDZSF | | Push a float32 zero |
@@ -731,7 +763,9 @@ Constant:
 | 2 | float32 | 2 |
 | 3 | float64 | 4 |
 | 4 | float80 | 5 |
-| 5-7 | reserved (illegal instruction) | |
+| 5 | reserved (illegal instruction) | |
+| 6 | packed BCD slice | 2 |
+| 7 | reserved (illegal instruction) | |
 
 So `08`-`0F` are mode 1, `10`-`17` mode 2, and so on up to `38`-`3F` for
 mode 7. (Mode 0 of this group is HLT and ST.)
@@ -743,8 +777,12 @@ For modes 2 and 3 the index or pointer is popped and the value pushed in
 its place. Mode 1 advances ISEL:IX past the value. Flags are not changed,
 and on any trap the stack and IX are unchanged.
 
+Loading a BCD slice pushes the slice, not the number it points to, and does
+not check either.
+
 Load Constant (`C0`-`C4`) is in effect a load with an immediate operand,
-and uses the same type codes in its low 3 bits.
+and uses the same type codes 0-4 in its low 3 bits. Neither it nor Load Zero
+has a form for a BCD slice.
 
 ### LDA
 
@@ -862,6 +900,9 @@ Each replaces the top item with an integer of its target type:
 - CVTLU is the zero-extending conversion: an integer source always fits.
 - All set N and Z from the result.
 - No floating-point exception is raised; V or C is the only report.
+- CVTW and CVTL also take a BCD slice; see
+  [packed BCD instructions](#packed-bcd-instructions). CVTWU and CVTLU do
+  not.
 - Any other type is a type error. On a trap the stack is unchanged.
 
 ### Float conversions (CVTSF, CVTDF, CVTEF)
@@ -937,6 +978,57 @@ C7          MKIR         a record at FP again
 40          RET
 ```
 
+### Packed BCD instructions
+
+These work on the numbers that [BCD slices](#packed-bcd-slices) point to.
+The stack is shown top item first:
+
+| Instruction | Stack | Operation |
+|---|---|---|
+| MKPS (`61`) | *length*, *pointer* → *slice* | Make a slice that starts at base digit 0 of the word the pointer names |
+| CVTD (`CF`) | *integer*, *slice* → *slice* | Store the signed integer as the slice's number |
+| CVTW, CVTL | *slice* → *integer* | Read the number as a signed word or double word |
+| ADD, SUB, MUL, DIV, RMD | *source*, *destination* → *destination* | Destination number = destination number *op* source number, **in memory** |
+| CMP | *source*, *destination* → (nothing) | Compare the numbers |
+| TST | *slice* → (nothing) | Compare the number with zero |
+
+- **MKPS**: the length and pointer may each be a word or a double word; a
+  word pointer is near (relative to ISEL). A length outside 0-31 raises
+  trap 13. Flags are not changed.
+- **Results** that do not fit the destination's length keep their low
+  digits and set V. N and Z come from the number stored; C is cleared.
+- **DIV** truncates toward zero and **RMD** takes the dividend's sign, as
+  for integers. A zero divisor raises trap 11.
+- **CVTW and CVTL** keep the low 16 or 32 bits and set V if the number does
+  not fit, as they do for an integer. N and Z come from the result; C is
+  cleared.
+- **CMP** sets N if destination < source and Z if they are equal (+0 = −0),
+  so the signed branches work. **TST** sets N and Z from the number. Both
+  clear V and C, so the unsigned branches mean nothing here.
+- An invalid digit or sign in an operand raises **trap 12**, before the
+  check for a zero divisor. CVTD does not read the old destination number.
+- The operands may overlap in memory: both are read before the result is
+  written.
+- On any trap, memory, the stack and the flags are unchanged.
+- Every other arithmetic, logic or conversion instruction gives a type
+  error on a BCD slice, and so does an integer or float paired with one,
+  except in CVTD.
+
+CPY, DLT, CPYP, DLTP, SWP and ST handle the slice itself like any other
+value, and LD type 6 loads one. MKPS always makes base digit 0; for another
+base digit, a program builds the slice's two words in memory and loads them
+with LD, which ignores their tags.
+
+For example, this computes 1000 − 1 in 5-digit numbers at `0200` and `0210`:
+
+```
+C0 02 00  C0 00 05  61    LDCW 0200, LDCW 5, MKPS    destination slice
+C0 03 E8  CF              LDCW 1000, CVTD
+C0 02 10  C0 00 05  61    LDCW 0210, LDCW 5, MKPS    source slice
+C0 00 01  CF              LDCW 1, CVTD
+8B                        SUB                        0200: 0099 9C..
+```
+
 ### ADD
 
 The popped top item is the **source**, the next item down the
@@ -951,6 +1043,8 @@ a type error, the stack is unchanged.
   - V: signed overflow. C: carry out of the top bit (after sign
     extension).
 - **Floats**: see [section 8](#8-floating-point).
+- **BCD slices**: see [packed BCD instructions](#packed-bcd-instructions),
+  also for SUB, MUL, DIV, RMD, CMP and TST.
 - An integer and a float together, or any other type, is a type error.
 
 ### SUB
@@ -1157,8 +1251,9 @@ unchanged.
 - Floats: compared with zero as CMP compares floats: N if negative, Z if
   +0 or −0, V if a NaN, C cleared. A signalling NaN raises invalid (trap 10
   if unmasked).
-- Any other type (an activation or interrupt record, a slice) is a type
-  error.
+- A BCD slice: N and Z from the number it points to; V and C cleared.
+- Any other type (an activation or interrupt record, a character slice) is
+  a type error.
 
 ## 11. Not yet defined
 
@@ -1167,7 +1262,7 @@ unchanged.
   - TLB flushing
   - compare-and-swap
   - unsigned division (DIV and RMD are signed)
-- Formats of the character and BCD slices.
+- The format of the character slice.
 - Starting secondary CPUs; inter-processor interrupts.
 - Hardware multitasking.
 - Recovering a double-faulted CPU.

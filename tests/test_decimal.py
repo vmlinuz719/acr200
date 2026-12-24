@@ -1,0 +1,403 @@
+"""
+Tests for packed BCD slices: MKPS (61), CVTD (CF), LD type 6, and CMP, TST, CVTW, CVTL,
+ADD, SUB, MUL, DIV and RMD on slices.
+
+Most cases deposit numbers in memory and slices on the stack, run one
+instruction, and compare the numbers, the stack, SP and the flags with a
+reference using Python integers. The words around each number are filled with
+a pattern, which must survive. A trap must leave everything as it was.
+"""
+
+import random
+
+from acr200 import *
+
+OPCODE_MAKE_SLICE = 0x61
+OPCODE_COPY = 0x80
+OPCODE_TEST = 0x86
+OPCODE_COMPARE = 0x8F
+OPCODE_CONVERT_WORD = 0xC8
+OPCODE_CONVERT_LONG = 0xCA
+OPCODE_CONVERT_DECIMAL = 0xCF
+ARITHMETIC = {"ADD": 0x8A, "SUB": 0x8B, "MUL": 0x90, "DIV": 0x92, "RMD": 0x93}
+
+TAG_CHARACTER_SLICE = 5
+TAG_BCD_SLICE = 6
+TRAP_READ_ONLY = 4
+TRAP_INVALID_DECIMAL = 12
+TRAP_SLICE_BOUNDS = 13
+
+SOURCE = 0x3000
+DESTINATION = 0x4000
+AREA_WORDS = 10           # more than any number touches
+FILLER = 0x7E57           # memory around the numbers
+FILLER_TAG = TAG_FLOAT_32  # shows which words were written: those become tag 0
+BELOW = double_word(0xDEADBEEF)
+MAXIMUM_DIGITS = 31
+
+
+def bcd_slice(address, base_digit, length):
+    return Value(TAG_BCD_SLICE, [address & 0xFFFF, length << 10 | base_digit << 8 | address >> 16])
+
+
+def number_nibbles(number, length, sign=None):
+    digits = [int(digit) for digit in str(abs(number)).zfill(length)] if length else []
+    assert len(digits) == length
+    return digits + [sign if sign is not None else 0xD if number < 0 else 0xC]
+
+
+def area_image(nibbles, base_digit, written_tag=FILLER_TAG):
+    """(word, tag) pairs of an area holding `nibbles`, with filler around them."""
+    text = f"{FILLER:04X}" * AREA_WORDS
+    packed = "".join(f"{nibble:X}" for nibble in nibbles)
+    text = text[:base_digit] + packed + text[base_digit + len(packed):]
+    touched = (base_digit + len(nibbles) + 3) // 4
+    return [(int(text[4 * index:4 * index + 4], 16), written_tag if index < touched else FILLER_TAG)
+            for index in range(AREA_WORDS)]
+
+
+class Operand:
+    """A number in memory and the slice that points to it."""
+
+    def __init__(self, number, length, base_digit=0, sign=None, nibbles=None):
+        self.number = number
+        self.length = length
+        self.base_digit = base_digit
+        self.nibbles = nibbles if nibbles is not None else number_nibbles(number, length, sign)
+
+    def slice_at(self, address):
+        return bcd_slice(address, self.base_digit, self.length)
+
+    def image(self):
+        return area_image(self.nibbles, self.base_digit)
+
+    def image_after(self, number):
+        return area_image(number_nibbles(number, self.length), self.base_digit, TAG_WORD)
+
+
+class Case:
+    def __init__(self, name, opcode, before, after=None, flags=None, trap=None, fault_address=None,
+                 areas=(), areas_after=None, psw=PSW_SUPERVISOR | PSW_FLAGS, setup=(), index=0):
+        """`opcode` may be a list of syllables; `flags` None means unchanged; `areas`
+        maps addresses to memory images; `index` is the final ISEL:IX."""
+        syllables = opcode if isinstance(opcode, list) else [opcode]
+        self.index = index
+        self.name = name
+        self.trap = trap
+        self.fault_address = fault_address
+        self.before = stack_image(before)
+        self.after = self.before if after is None else stack_image(after)
+        self.start = STACK_END - len(self.before)
+        self.final = STACK_END - len(self.after)
+        self.areas = dict(areas)
+        self.areas_after = {**self.areas, **(areas_after or {})}
+        self.flags = flags if flags is not None else tuple(psw >> bit & 1 for bit in (3, 2, 1, 0))
+        self.commands = ["reset"] + deposit_memory_image(self.start, self.before)
+        for address, image in self.areas.items():
+            self.commands += deposit_memory_image(address, image)
+        self.commands += deposit_syllables(PROGRAM_ADDRESS, syllables) + list(setup)
+        self.commands += [f"d sp 0x{self.start & 0xFFFF:X}", f"d psw 0x{psw:X}", f"d pc 0x{PROGRAM_ADDRESS:X}",
+                          "step 1", "e sp psw ix", "d psw 0x80"]
+        lowest = min(self.start, self.final)
+        if lowest < STACK_END:
+            self.commands.append(f"e 0x{lowest:X}-0xFFFF")
+        for address in self.areas:
+            self.commands.append(f"e 0x{address:X}-0x{address + AREA_WORDS - 1:X}")
+
+    def problems(self, result):
+        found = []
+        if result.trap != self.trap:
+            found.append(f"trap {result.trap}, want {self.trap}")
+        if self.fault_address is not None and f"at address {self.fault_address:06X})" not in result.text:
+            found.append(f"fault address is not {self.fault_address:06X}: {result.text}")
+        if result.registers.get("sp") != self.final & 0xFFFF:
+            found.append(f"sp {result.registers.get('sp')}, want {self.final & 0xFFFF}")
+        if result.registers.get("ix") != self.index:
+            found.append(f"ix {result.registers.get('ix')}, want {self.index}")
+        if result.flags() != self.flags:
+            found.append(f"flags {result.flags()}, want {self.flags}")
+        image = result.words(self.final, STACK_END - 1)
+        if image != self.after:
+            found.append(f"stack {describe_image(image)}, want {describe_image(self.after)}")
+        for address, expected in self.areas_after.items():
+            image = result.words(address, address + AREA_WORDS - 1)
+            if image != expected:
+                found.append(f"{address:X}: {describe_image(image)}, want {describe_image(expected)}")
+        return found
+
+
+def keep_low_digits(number, length):
+    """The number stored for a result, and whether it overflowed."""
+    kept = abs(number) % 10 ** length
+    return (-kept if number < 0 else kept), kept != abs(number)
+
+
+def truncated_quotient(dividend, divisor):
+    quotient = abs(dividend) // abs(divisor)
+    return -quotient if (dividend < 0) != (divisor < 0) else quotient
+
+
+def compute(name, destination, source):
+    if name == "ADD":
+        return destination + source
+    if name == "SUB":
+        return destination - source
+    if name == "MUL":
+        return destination * source
+    quotient = truncated_quotient(destination, source)
+    return quotient if name == "DIV" else destination - quotient * source
+
+
+def arithmetic_case(name, destination, source):
+    source_slice = source.slice_at(SOURCE)
+    destination_slice = destination.slice_at(DESTINATION)
+    areas = {SOURCE: source.image(), DESTINATION: destination.image()}
+    before = [BELOW, destination_slice, source_slice]
+    title = f"{destination.number}/{destination.length} {name} {source.number}/{source.length}"
+    if name in ("DIV", "RMD") and source.number == 0:
+        return Case(title, ARITHMETIC[name], before, areas=areas, trap=TRAP_DIVIDE_BY_ZERO,
+                    fault_address=STACK_END - 6)
+    stored, overflow = keep_low_digits(compute(name, destination.number, source.number), destination.length)
+    return Case(title, ARITHMETIC[name], before, [BELOW, destination_slice],
+                (int(stored < 0), int(stored == 0), int(overflow), 0), areas=areas,
+                areas_after={DESTINATION: destination.image_after(stored)})
+
+
+def compare_case(destination, source):
+    return Case(f"{destination.number} CMP {source.number}", OPCODE_COMPARE,
+                [BELOW, destination.slice_at(DESTINATION), source.slice_at(SOURCE)], [BELOW],
+                (int(destination.number < source.number), int(destination.number == source.number), 0, 0),
+                areas={SOURCE: source.image(), DESTINATION: destination.image()})
+
+
+def one_operand_cases(operand):
+    number = operand.number
+    before = [BELOW, operand.slice_at(SOURCE)]
+    areas = {SOURCE: operand.image()}
+    cases = [Case(f"TST {number}", OPCODE_TEST, before, [BELOW],
+                  (int(number < 0), int(number == 0), 0, 0), areas=areas)]
+    for name, opcode, bits in (("CVTW", OPCODE_CONVERT_WORD, 16), ("CVTL", OPCODE_CONVERT_LONG, 32)):
+        low_bits = number % (1 << bits)
+        overflow = not -(1 << bits - 1) <= number < 1 << bits - 1
+        cases.append(Case(f"{name} {number}", opcode, before, [BELOW, integer(low_bits, bits)],
+                          negative_and_zero(low_bits, bits) + (int(overflow), 0), areas=areas))
+    return cases
+
+
+def convert_decimal_case(number, bits, destination):
+    stored, overflow = keep_low_digits(number, destination.length)
+    destination_slice = destination.slice_at(DESTINATION)
+    return Case(f"CVTD {number} into {destination.length} digits", OPCODE_CONVERT_DECIMAL,
+                [BELOW, destination_slice, integer(number, bits)], [BELOW, destination_slice],
+                (int(stored < 0), int(stored == 0), int(overflow), 0), areas={DESTINATION: destination.image()},
+                areas_after={DESTINATION: destination.image_after(stored)})
+
+
+def random_operand(generator, maximum_length=MAXIMUM_DIGITS):
+    length = generator.randint(0, maximum_length)
+    number = generator.randrange(10 ** generator.randint(0, length))
+    negative = generator.random() < 0.5
+    sign = generator.choice([0xB, 0xD] if negative else [0xA, 0xC, 0xE, 0xF])
+    return Operand(-number if negative else number, length, generator.randrange(4), sign)
+
+
+def value_cases():
+    generator = random.Random(200)
+    nines = 10 ** MAXIMUM_DIGITS - 1
+    edges = [Operand(0, 0), Operand(0, 0, sign=0xD), Operand(0, 3, sign=0xD), Operand(0, 3), Operand(1, 1),
+             Operand(-1, 1), Operand(999, 3), Operand(-999, 3, 1), Operand(nines, MAXIMUM_DIGITS, 3),
+             Operand(-nines, MAXIMUM_DIGITS, 3)]
+    pairs = [(first, second) for first in edges for second in edges]
+    pairs += [(random_operand(generator), random_operand(generator)) for _ in range(150)]
+    # Short divisors and factors, so that quotients are long and products often fit.
+    pairs += [(random_operand(generator), random_operand(generator, 8)) for _ in range(100)]
+
+    cases = []
+    for destination, source in pairs:
+        cases += [arithmetic_case(name, destination, source) for name in ARITHMETIC]
+        cases.append(compare_case(destination, source))
+
+    singles = edges + [random_operand(generator) for _ in range(60)]
+    for limit in (1 << 15, 1 << 16, 1 << 31, 1 << 32):
+        for number in (limit - 1, limit, limit + 1):
+            singles += [Operand(number, 12), Operand(-number, 12)]
+    for operand in singles:
+        cases += one_operand_cases(operand)
+
+    for number, bits in ((0, 16), (7, 16), (-7, 16), (32767, 16), (-32768, 16), (100000, 32),
+                         (2 ** 31 - 1, 32), (-2 ** 31, 32), (-100, 32)):
+        for length in (0, 1, 2, 5, 10, 31):
+            for base_digit in range(4):
+                # CVTD does not read the old number, so it need not be valid.
+                destination = Operand(0, length, base_digit, nibbles=[0xF] * length + [0])
+                cases.append(convert_decimal_case(number, bits, destination))
+    return cases
+
+
+def make_slice_cases():
+    cases = []
+    lengths = [(word(length), length) for length in (0, 1, 31)] + [(double_word(31), 31)]
+    pointers = [(word(0x1234), 0x051234), (double_word(0xFF071234), 0x071234)]
+    for length_value, length in lengths:
+        for pointer, address in pointers:
+            cases.append(Case(f"MKPS {pointer} {length_value}", OPCODE_MAKE_SLICE, [BELOW, pointer, length_value],
+                              [BELOW, bcd_slice(address, 0, length)], setup=["d isel 5"]))
+    for length_value in (word(32), word(-1), double_word(32), double_word(0x10000), double_word(-1)):
+        cases.append(Case(f"MKPS length {length_value}", OPCODE_MAKE_SLICE, [BELOW, word(0x1234), length_value],
+                          trap=TRAP_SLICE_BOUNDS, fault_address=STACK_END - 3 - len(length_value.words)))
+    for wrong in (float32(1.0), bcd_slice(SOURCE, 0, 1)):
+        cases.append(Case(f"MKPS length {wrong}", OPCODE_MAKE_SLICE, [word(1), wrong], trap=TRAP_TYPE_ERROR))
+        cases.append(Case(f"MKPS pointer {wrong}", OPCODE_MAKE_SLICE, [wrong, word(1)], trap=TRAP_TYPE_ERROR))
+    return cases
+
+
+def type_error_cases():
+    decimal = bcd_slice(SOURCE, 0, 3)
+    cases = []
+    two_operand = {**ARITHMETIC, "CMP": OPCODE_COMPARE}
+    for name, opcode in two_operand.items():
+        for other in (word(1), double_word(1), float64(1.0), Value(TAG_CHARACTER_SLICE, [0])):
+            cases.append(Case(f"{name} slice, tag {other.tag}", opcode, [decimal, other], trap=TRAP_TYPE_ERROR))
+            cases.append(Case(f"{name} tag {other.tag}, slice", opcode, [other, decimal], trap=TRAP_TYPE_ERROR))
+    areas = {SOURCE: Operand(123, 3).image()}
+    for opcode in (0x8C, 0x8D, 0x8E, 0x94):
+        cases.append(Case(f"{opcode:X} on slices", opcode, [decimal, decimal], areas=areas, trap=TRAP_TYPE_ERROR))
+    for opcode in (0x82, 0x83, 0x84, 0x85, 0xC9, 0xCB, 0xCC, 0xCD, 0xCE):
+        cases.append(Case(f"{opcode:X} on a slice", opcode, [decimal], areas=areas, trap=TRAP_TYPE_ERROR))
+    for below, top in ((decimal, float32(1.0)), (decimal, decimal), (word(1), word(1))):
+        cases.append(Case(f"CVTD {below} {top}", OPCODE_CONVERT_DECIMAL, [below, top], trap=TRAP_TYPE_ERROR))
+    return cases
+
+
+def invalid_number_cases():
+    good = Operand(12345678, 8, 2)
+    # (nibbles, base digit, index of the word with the bad nibble)
+    bad_numbers = [([1, 0xA, 3, 0xC], 0, 0), ([1, 2, 3, 9], 0, 0), ([1, 2, 3, 0], 1, 1),
+                   ([1, 2, 3, 4, 5, 6, 0xF, 0xC], 2, 2), ([5], 3, 0)]
+    cases = []
+    for nibbles, base_digit, bad_word in bad_numbers:
+        bad = Operand(None, len(nibbles) - 1, base_digit, nibbles=nibbles)
+        for name, opcode in {**ARITHMETIC, "CMP": OPCODE_COMPARE}.items():
+            for destination, source, address in ((bad, good, DESTINATION), (good, bad, SOURCE)):
+                cases.append(Case(f"{name} with invalid number {nibbles}", opcode,
+                                  [destination.slice_at(DESTINATION), source.slice_at(SOURCE)],
+                                  areas={SOURCE: source.image(), DESTINATION: destination.image()},
+                                  trap=TRAP_INVALID_DECIMAL, fault_address=address + bad_word))
+        for opcode in (OPCODE_TEST, OPCODE_CONVERT_WORD, OPCODE_CONVERT_LONG):
+            cases.append(Case(f"{opcode:X} on invalid number {nibbles}", opcode, [bad.slice_at(SOURCE)],
+                              areas={SOURCE: bad.image()}, trap=TRAP_INVALID_DECIMAL,
+                              fault_address=SOURCE + bad_word))
+    return cases
+
+
+def memory_cases():
+    cases = []
+
+    # The destination straddles two pages and the second is read-only.
+    directory, table, present, read_only = 0x50, 0x51, 0x8000, 0x2000
+    setup = [f"d 0x{directory << 8:X} 0x{present | table:X}", f"d pdp 0x{directory:X}"]
+    for page, rights in ((0x01, 0), (0x30, 0), (0x40, 0), (0x41, read_only), (0xFF, 0)):
+        setup.append(f"d 0x{(table << 8) + page:X} 0x{present | rights | page:X}")
+    address = 0x40FE
+    source, destination = Operand(-5, 1), Operand(123456789, 9)
+    areas = {SOURCE: source.image(), address: destination.image()}
+    virtual = PSW_SUPERVISOR | PSW_FLAGS | 0x0020
+    for name, opcode in ARITHMETIC.items():
+        cases.append(Case(f"{name} into a read-only page", opcode,
+                          [destination.slice_at(address), source.slice_at(SOURCE)], areas=areas,
+                          trap=TRAP_READ_ONLY, fault_address=0x4100, psw=virtual, setup=setup))
+    cases.append(Case("CVTD into a read-only page", OPCODE_CONVERT_DECIMAL,
+                      [destination.slice_at(address), word(1)], areas=areas,
+                      trap=TRAP_READ_ONLY, fault_address=0x4100, psw=virtual, setup=setup))
+
+    # A number that runs across a 64K boundary: the address carries into the selector.
+    address = 0x1FFFE
+    cases.append(Case("ADD across a 64K boundary", ARITHMETIC["ADD"],
+                      [destination.slice_at(address), source.slice_at(SOURCE)], [destination.slice_at(address)],
+                      (0, 0, 0, 0), areas=areas_at(source, destination, address),
+                      areas_after={address: destination.image_after(123456784)}))
+
+    # Both operands are the same number.
+    for name, expected in (("ADD", 246), ("SUB", 0), ("MUL", 15129), ("DIV", 1), ("RMD", 0)):
+        operand = Operand(123, 5, 1)
+        same = operand.slice_at(SOURCE)
+        cases.append(Case(f"{name} to itself", ARITHMETIC[name], [same, same], [same],
+                          (0, int(expected == 0), 0, 0), areas={SOURCE: operand.image()},
+                          areas_after={SOURCE: operand.image_after(expected)}))
+
+    # The slice is an ordinary stack value: copy it, and store it with its tags.
+    value = bcd_slice(0x123456, 3, 31)
+    cases.append(Case("CPY of a slice", OPCODE_COPY, [value], [value, value]))
+    filler = [(FILLER, FILLER_TAG)] * AREA_WORDS
+    cases.append(Case("ST of a slice", 0x03, [value, word(SOURCE)], [], areas={SOURCE: filler},
+                      areas_after={SOURCE: value.memory_image() + filler[2:]}))
+    return cases
+
+
+def load_cases():
+    """LD type 6 in every mode, whatever the memory tags; types 5 and 7 stay illegal."""
+    value = bcd_slice(0x123456, 3, 31)
+    value.words[1] |= 0x8000  # the reserved bit is kept too
+    at = SOURCE + 4
+    filler = [(FILLER, FILLER_TAG)] * AREA_WORDS
+    base = [f"d ix 0x{SOURCE:X}"]
+    # mode: (operands on the stack, displacement syllables, setup, final IX)
+    modes = {
+        1: ([], [], [f"d ix 0x{at:X}"], at + 2),
+        2: ([word(2)], [], base, SOURCE),  # the index is scaled by the slice's 2 words
+        3: ([word(at)], [], [], 0),
+        4: ([], encode_displacement(4), [f"d fp 0x{SOURCE:X}"], 0),
+        5: ([], encode_displacement(at - (STACK_END - 2)), [], 0),
+        6: ([], encode_displacement(4), base, SOURCE),
+        7: ([], encode_displacement(at - (PROGRAM_ADDRESS + 1)), [], 0),
+    }
+    cases = []
+    for mode, (operands, displacement, setup, index) in modes.items():
+        for tags in ((TAG_BCD_SLICE, TAG_CONTINUATION), (TAG_WORD, TAG_WORD)):
+            stored = filler[:4] + list(zip(value.words, tags)) + filler[6:]
+            cases.append(Case(f"LD type 6, mode {mode}, memory tags {tags}", [mode << 3 | 6] + displacement,
+                              [BELOW] + operands, [BELOW, value], areas={SOURCE: stored}, setup=setup, index=index))
+        for type_code in (5, 7):
+            cases.append(Case(f"LD type {type_code}, mode {mode}", [mode << 3 | type_code] + displacement,
+                              [BELOW] + operands, trap=TRAP_ILLEGAL_INSTRUCTION))
+    cases.append(Case("Load Zero of a slice", 0xD6, [BELOW], trap=TRAP_ILLEGAL_INSTRUCTION))
+    return cases
+
+
+def check_built_slice(binary, report):
+    """A program builds a slice with base digit 2 as plain words, loads it and uses it."""
+    slice_words = bcd_slice(DESTINATION, 2, 5).words
+    syllables = []
+    for offset, value in enumerate(slice_words):
+        syllables += word(value).push_syllables() + word(SOURCE + offset).push_syllables() + [0x03]  # ST by pointer
+    syllables += word(SOURCE).push_syllables() + [0x1E]                                 # LD type 6 by pointer
+    syllables += word(-123).push_syllables() + [OPCODE_CONVERT_DECIMAL, OPCODE_HALT]
+    commands = (["reset"] + deposit_memory_image(DESTINATION, [(FILLER, FILLER_TAG)] * AREA_WORDS)
+                + deposit_syllables(PROGRAM_ADDRESS, syllables)
+                + [f"d pc 0x{PROGRAM_ADDRESS:X}", "step 11", "e sp",
+                   f"e 0x{DESTINATION:X}-0x{DESTINATION + AREA_WORDS - 1:X}"])
+    result = run_commands(binary, commands)
+    image = result.words(DESTINATION, DESTINATION + AREA_WORDS - 1)
+    expected = Operand(0, 5, 2).image_after(-123)
+    report.check("a slice built in memory", image == expected and result.registers.get("sp") == 0xFFFE,
+                 f"{describe_image(image)}, want {describe_image(expected)}: {result.text}")
+
+
+def areas_at(source, destination, address):
+    return {SOURCE: source.image(), address: destination.image()}
+
+
+def main():
+    binary = binary_from_arguments()
+    report = Report("decimal")
+    cases = (value_cases() + make_slice_cases() + type_error_cases() + invalid_number_cases() + memory_cases()
+             + load_cases())
+    for case, result in zip(cases, run_cases(binary, [case.commands for case in cases])):
+        problems = case.problems(result)
+        report.check(case.name, not problems, "; ".join(problems))
+    check_built_slice(binary, report)
+    return report.finish()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

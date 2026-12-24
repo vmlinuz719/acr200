@@ -127,7 +127,9 @@ typedef enum {
     TRAP_TYPE_ERROR,             /* instruction got operands of incompatible types */
     TRAP_CALL_GATE_NOT_PRESENT,  /* a gate entry not present, or (for CALLF) not callable */
     TRAP_FLOATING_POINT,         /* an unmasked floating-point exception */
-    TRAP_DIVIDE_BY_ZERO,         /* integer DIV or RMD by zero */
+    TRAP_DIVIDE_BY_ZERO,         /* integer or BCD DIV or RMD by zero */
+    TRAP_INVALID_DECIMAL,        /* a BCD number has a bad digit or sign */
+    TRAP_SLICE_BOUNDS,           /* a slice length out of range */
 } trap_reason_t;
 
 typedef struct {
@@ -270,6 +272,15 @@ bool cpu_store_value(cpu_t *cpu, virtual_address_t address, address_wrap_t wrap,
 bool cpu_store_separate_words(cpu_t *cpu, virtual_address_t address, address_wrap_t wrap,
                               const word_t *words, unsigned word_count, trap_t *trap);
 
+/*
+ * Replace only the bits set in `masks` in `word_count` words from `address`,
+ * tagging each word TAG_WORD. All or nothing, like cpu_store_value(). A word
+ * that is only partly replaced is updated atomically, so another CPU's
+ * change to the rest of it is not lost (except in the I/O page).
+ */
+bool cpu_store_masked_words(cpu_t *cpu, virtual_address_t address, address_wrap_t wrap,
+                            const word_t *words, const word_t *masks, unsigned word_count, trap_t *trap);
+
 /* Read `word_count` words starting at `address`, ignoring their tags.
    Nothing is changed if any word faults. */
 bool cpu_load_words(cpu_t *cpu, virtual_address_t address, address_wrap_t wrap,
@@ -293,9 +304,9 @@ bool cpu_push_value(cpu_t *cpu, const word_t *words, unsigned word_count,
  * word at SSEL:SP; the type decides how many words the value has. Checking
  * that the type suits the instruction is the caller's job.
  *
- * A reserved or invalid tag on top raises a type error. So, for now, do
- * slices: their formats, and so their sizes, are not
- * defined yet. If anything faults, the trap is reported and SP is unchanged.
+ * A reserved or invalid tag on top raises a type error. So, for now, does a
+ * character slice: its format, and so its size, is not defined yet. If
+ * anything faults, the trap is reported and SP is unchanged.
  */
 
 /* Type and size of the value that starts `offset` words above SP (0 = the

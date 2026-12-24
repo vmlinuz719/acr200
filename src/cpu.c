@@ -307,6 +307,45 @@ bool cpu_store_separate_words(cpu_t *cpu, virtual_address_t address, address_wra
     return true;
 }
 
+/* Replace the bits set in `mask` in one word, leaving the others as they are. */
+static memory_status_t write_masked_word(physical_address_t address, word_t value, word_t mask)
+{
+    if (mask == 0xFFFFu) {
+        return physical_write(address, make_tagged_word(value, TAG_WORD));
+    }
+
+    tagged_word_t current;
+    memory_status_t status = physical_read(address, &current);
+    bool swapped = false;
+    while (status == MEMORY_OK && !swapped) {
+        word_t merged = (word_t)((current.value & (word_t)~mask) | (value & mask));
+        tagged_word_t desired = make_tagged_word(merged, TAG_WORD);
+        status = physical_compare_and_swap(address, current, desired, &current, &swapped);
+        if (status == MEMORY_IO_NOT_ALLOWED) {
+            return physical_write(address, desired); /* device registers have no compare-and-swap */
+        }
+    }
+    return status;
+}
+
+bool cpu_store_masked_words(cpu_t *cpu, virtual_address_t address, address_wrap_t wrap,
+                            const word_t *words, const word_t *masks, unsigned word_count, trap_t *trap)
+{
+    write_plan_t plan;
+    if (!plan_write(cpu, address, wrap, word_count, &plan, trap)) {
+        return false;
+    }
+    for (unsigned word_index = 0; word_index < word_count; word_index++) {
+        memory_status_t status = write_masked_word(plan.physical_addresses[word_index],
+                                                   words[word_index], masks[word_index]);
+        if (status != MEMORY_OK) {
+            fill_in_trap(cpu, trap, trap_for_memory_status(status), plan.virtual_addresses[word_index]);
+            return false;
+        }
+    }
+    return true;
+}
+
 bool cpu_load_words(cpu_t *cpu, virtual_address_t address, address_wrap_t wrap,
                     word_t *words, unsigned word_count, trap_t *trap)
 {
@@ -349,8 +388,8 @@ static bool read_value_header(cpu_t *cpu, virtual_address_t address, tagged_word
 
     unsigned value_size = tag_value_size_in_words((word_tag_t)first_word->tag);
 
-    /* Reserved and invalid tags have no size. So, for now, do the slices,
-       whose formats are not defined yet. */
+    /* Reserved and invalid tags have no size. Nor, for now, has the
+       character slice, whose format is not defined yet. */
     if (value_size == 0 || value_size > MAXIMUM_STACK_VALUE_WORDS) {
         fill_in_trap(cpu, trap, TRAP_TYPE_ERROR, address);
         return false;
@@ -559,7 +598,9 @@ const char *trap_reason_name(trap_reason_t reason)
     case TRAP_TYPE_ERROR:             return "type error";
     case TRAP_CALL_GATE_NOT_PRESENT:  return "call gate not present or not callable";
     case TRAP_FLOATING_POINT:         return "floating-point exception";
-    case TRAP_DIVIDE_BY_ZERO:         return "integer divide by zero";
+    case TRAP_DIVIDE_BY_ZERO:         return "divide by zero";
+    case TRAP_INVALID_DECIMAL:        return "invalid decimal digit or sign";
+    case TRAP_SLICE_BOUNDS:           return "slice length out of range";
     }
     return "unknown trap";
 }
