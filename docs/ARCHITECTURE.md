@@ -666,6 +666,8 @@ instruction trap.
 | `95` | LSHL | | As ASHL, but a right shift fills with zeros |
 | `96` | ROTL | | Pop a signed rotate amount and rotate the next item down (left if positive, right if negative) |
 | `97` | ROTLC | | As ROTL, but through C: the value and C rotate together |
+| `A0` | ADDS | | Pop a signed integer and add it to SP |
+| `A1` | ADDSD | disp | Add a displacement to SP |
 | `C0` | LDCW | imm16 | Push a word constant |
 | `C1` | LDCL | imm32 | Push a double word constant |
 | `C2` | LDCSF | immF32 | Push a float32 constant |
@@ -928,6 +930,37 @@ top item's first word. CPYP turns [*a*, *b*, ...] (top first) into
 [*a*, *b*, *a*, *b*, ...]; the two items may differ in size. CPYP, DLTP
 and SWP are all or nothing: if anything faults, the stack is unchanged.
 None of these changes the flags.
+
+### Stack pointer adjustment (ADDS, ADDSD)
+
+ADDS pops a signed integer (a word or a double word) and adds it to SP;
+ADDSD adds an inline displacement, encoded as for ST. Both count **words**.
+The stack grows downward, so a **negative** amount reserves space and a
+positive one removes words.
+
+- The ADDS amount counts from SP as it is once the amount has been popped,
+  so `LDCW n`, ADDS and ADDSD *n* have the same effect.
+- SP wraps at 16 bits within SSEL. Only the low 16 bits of a double word
+  amount therefore matter.
+- The words passed over are neither read nor written. Removed words need
+  not be whole values. Reserved words keep whatever values and **tags**
+  were there: store to them (which sets the tags) before using them as
+  typed stack items, for example as a SOBGTR counter.
+- Because nothing is touched, stack overflow is not detected until the
+  space is used. A reservation larger than the guard area can step right
+  over it.
+- An ADDS amount of any other type is a type error, with the stack
+  unchanged. Flags are not changed.
+
+A procedure can reserve its local variables on entry; RET discards them:
+
+```
+A1 7C       ADDSD -4     4 words of locals, at FP-4 to FP-1
+C0 00 07    LDCW 7
+04 7F       ST FP-1      initialise one of them
+...
+40          RET
+```
 
 ### Load Zero (LDZW to LDZEF)
 

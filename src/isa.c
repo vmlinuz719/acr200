@@ -46,6 +46,8 @@
  *   95     LSHL    pop a shift amount and shift the next item down logically
  *   96     ROTL    pop a rotate amount and rotate the next item down
  *   97     ROTLC   pop a rotate amount and rotate the next item down through C
+ *   A0     ADDS    pop a signed word count and add it to SP
+ *   A1     ADDSD   add a displacement (as in ST, in words) to SP
  *   C0     LDCW    push an inline word constant             tag word
  *   C1     LDCL    push an inline double word constant      tag double word
  *   C2     LDCSF   push an inline IEEE binary32 constant    tag float32
@@ -118,6 +120,8 @@
 #define OPCODE_LSHL  0x95
 #define OPCODE_ROTL  0x96
 #define OPCODE_ROTLC 0x97
+#define OPCODE_ADDS  0xA0
+#define OPCODE_ADDSD 0xA1
 #define OPCODE_LDCW  0xC0
 #define OPCODE_LDCL  0xC1
 #define OPCODE_LDCSF 0xC2
@@ -1886,6 +1890,46 @@ static cpu_step_result_t execute_store(cpu_t *cpu, uint8_t opcode)
     return STEP_CONTINUE;
 }
 
+/* ---- Stack pointer adjustment (A0-A1) --------------------------------------------
+ *
+ * ADDS pops a signed integer and adds it to SP; ADDSD adds a signed inline
+ * displacement (encoded as for ST). Both count words. The stack grows
+ * downward, so a negative amount reserves space and a positive one removes
+ * words. SP wraps at 16 bits. The words passed over are neither read nor
+ * written, so reserved space holds whatever values and tags were there, and
+ * an overflow is only noticed when the space is used. Flags are not changed.
+ */
+
+/* ADDS: the amount counts from SP as it is once the amount has been popped. */
+static cpu_step_result_t execute_add_to_stack_pointer(cpu_t *cpu, uint8_t opcode)
+{
+    (void)opcode;
+    stack_value_t amount;
+    trap_t trap;
+    if (!cpu_read_stack_value(cpu, 0, amount.words, &amount.word_count, &amount.tag, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    if (!is_integer_type(amount.tag)) {
+        return raise_type_error(cpu);
+    }
+    /* SP is 16 bits, so only the low word of a double word matters. */
+    cpu->stack_pointer = (word_t)(cpu->stack_pointer + amount.word_count + amount.words[0]);
+    return STEP_CONTINUE;
+}
+
+/* ADDSD disp */
+static cpu_step_result_t execute_add_displacement_to_stack_pointer(cpu_t *cpu, uint8_t opcode)
+{
+    (void)opcode;
+    int32_t displacement;
+    trap_t trap;
+    if (!fetch_displacement(cpu, &displacement, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    cpu->stack_pointer = (word_t)(cpu->stack_pointer + displacement);
+    return STEP_CONTINUE;
+}
+
 /* ---- Call and jump through the stack (42-43) -----------------------------------
  *
  * CALLS pops the call target and calls it: a word is the PC of a procedure
@@ -2620,6 +2664,9 @@ void isa_initialize(void)
     opcode_table[OPCODE_LSHL] = execute_shift;
     opcode_table[OPCODE_ROTL] = execute_shift;
     opcode_table[OPCODE_ROTLC] = execute_shift;
+
+    opcode_table[OPCODE_ADDS] = execute_add_to_stack_pointer;
+    opcode_table[OPCODE_ADDSD] = execute_add_displacement_to_stack_pointer;
 
     opcode_table[OPCODE_LDCW] = execute_load_constant;
     opcode_table[OPCODE_LDCL] = execute_load_constant;
