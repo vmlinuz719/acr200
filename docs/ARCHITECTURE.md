@@ -484,7 +484,8 @@ The operating system must:
   (each entry takes 8 words: a 6-word interrupt record and 2 words of
   information, or 6 for a privileged call). A fault while pushing onto it
   is a [double fault](#double-faults);
-- not clear IST while running on the interrupt stack: the next entry
+- not clear IST (with POPSW or ANDSW, for example) while running on the
+  interrupt stack: the next entry
   would start again at ISSEL:ISP and overwrite the live frames.
 
 How a task switch moves between interrupt-stack frames of different tasks
@@ -705,6 +706,10 @@ instruction trap.
 | `99` | PSHMC | | Push MCR as a word |
 | `9A` | ORMC | | Pop a word and OR it into MCR |
 | `9B` | ANDMC | | Pop a word and AND it into MCR |
+| `9C` | POPSW | | Pop a word into PSW, except CB. Privileged |
+| `9D` | PSHSW | | Push PSW as a word. Privileged |
+| `9E` | ORSW | | Pop a word and OR it into PSW, except CB. Privileged |
+| `9F` | ANDSW | | Pop a word and AND it into PSW, except CB. Privileged |
 | `A0` | ADDS | | Pop a signed integer and add it to SP |
 | `A1` | ADDSD | disp | Add a displacement to SP |
 | `A2` | POPX | | Pop a word into IX, or a far pointer into ISEL:IX |
@@ -1065,6 +1070,44 @@ A2                POPX             restore it
 For example, `C0 00 18 9A` (LDCW 0018, ORMC) selects rounding toward zero, and
 `C0 FE FF 9B` (LDCW FEFF, ANDMC) makes a float division by zero trap.
 
+### Program status word (POPSW, PSHSW, ORSW, ANDSW)
+
+All of these are privileged: in user mode they raise trap 7, before anything
+else is checked.
+
+| Instruction | Stack (top first) | Operation |
+|---|---|---|
+| POPSW (`9C`) | *word* → (nothing) | PSW = the word, except CB |
+| PSHSW (`9D`) | (nothing) → *word* | Push PSW |
+| ORSW (`9E`) | *word* → (nothing) | PSW = PSW OR the word, except CB |
+| ANDSW (`9F`) | *word* → (nothing) | PSW = PSW AND the word, except CB |
+
+- **CB is never changed**, since it is part of the address of the next
+  instruction. In the word PSHSW pushes, CB says which syllable follows the
+  PSHSW.
+- Every other bit is written as given, including the flags N, Z, V and C and
+  the reserved bits.
+- Any type other than a word is a type error. On a trap the stack and PSW are
+  unchanged.
+- The new mode, priority, EIE and VME apply from the next instruction on. An
+  interrupt that was held off can be taken before that instruction.
+- Changing VME flushes the TLB. The next instruction is fetched, and the stack
+  used, through the new translation, so both should be mapped to the same
+  addresses.
+- Clearing SVE continues in user mode at the next instruction, on the same
+  stack. To start or resume a program, use RET, which changes the address,
+  stack and PSW together ([Starting up](#starting-up)).
+
+A critical section that interrupts must not disturb:
+
+```
+9D          PSHSW        save the PSW
+C0 FF BF    LDCW FFBF
+9F          ANDSW        clear EIE
+...
+9C          POPSW        restore it: EIE is as it was before
+```
+
 ### Control registers (POPPD to PSHISPS)
 
 All of these are privileged: in user mode they raise trap 7, before anything
@@ -1418,7 +1461,7 @@ unchanged.
 ## 11. Not yet defined
 
 - Instructions for:
-  - direct access to PSW, SP, FP and SSEL
+  - loading SP, FP and SSEL directly
   - TLB flushing on its own (POPPD flushes the whole TLB)
   - compare-and-swap
   - unsigned division (DIV and RMD are signed)

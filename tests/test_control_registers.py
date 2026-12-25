@@ -1,30 +1,40 @@
 """
 Tests for the instructions that move control registers: POPMC, PSHMC, ORMC
-and ANDMC (98-9B, unprivileged), and POPPD to PSHISPS (A8-AF, privileged),
-and for the state after reset.
+and ANDMC (98-9B, unprivileged), POPSW, PSHSW, ORSW and ANDSW (9C-9F) and
+POPPD to PSHISPS (A8-AF, all privileged), and for the state after reset.
 
 Each single-instruction case checks every register the group can change, SP,
 the flags, the next code address and the stack. The last cases are short
 programs: rounding and exception masks, starting a user program from reset
-as docs/ARCHITECTURE.md shows, and switching page directories.
+as docs/ARCHITECTURE.md shows, holding off an interrupt, turning on paging and
+switching page directories.
 """
 
 from acr200 import *
 
 POPMC, PSHMC, ORMC, ANDMC = 0x98, 0x99, 0x9A, 0x9B
+POPSW, PSHSW, ORSW, ANDSW = 0x9C, 0x9D, 0x9E, 0x9F
 POPPD, POPCGT, POPISP, POPISPS, PSHPD, PSHCGT, PSHISPL, PSHISPS = range(0xA8, 0xB0)
-NAMES = {POPMC: "POPMC", PSHMC: "PSHMC", ORMC: "ORMC", ANDMC: "ANDMC", POPPD: "POPPD", POPCGT: "POPCGT",
+NAMES = {POPMC: "POPMC", PSHMC: "PSHMC", ORMC: "ORMC", ANDMC: "ANDMC",
+         POPSW: "POPSW", PSHSW: "PSHSW", ORSW: "ORSW", ANDSW: "ANDSW", POPPD: "POPPD", POPCGT: "POPCGT",
          POPISP: "POPISP", POPISPS: "POPISPS", PSHPD: "PSHPD", PSHCGT: "PSHCGT", PSHISPL: "PSHISPL",
          PSHISPS: "PSHISPS"}
-PRIVILEGED = range(0xA8, 0xB0)
+PRIVILEGED = [*range(0x9C, 0xA0), *range(0xA8, 0xB0)]
+WITH_OPERAND = (POPMC, ORMC, ANDMC, POPSW, ORSW, ANDSW, POPPD, POPCGT, POPISP, POPISPS)
 
 MKIR, RET, CALLS, ADDSD, DIV, ILLEGAL = 0xC7, 0x40, 0x42, 0xA1, 0x92, 0x48
 LOAD_WORD_VIA_POINTER, STORE_VIA_POINTER = 0x18, 0x03
+AND, TST, BRANCH_IF_EQUAL = 0x8C, 0x86, 0x52
 
 START = 0x8000
 WINDOW = 8  # words examined on each side of the starting SP
 OLD = {"mcr": 0x03E5, "pdr": 0x0ABC, "cgtr": 0x5678, "isp": 0x9ABC, "issel": 0xDE}
 PSW_INTERRUPT_STACK = 0x0100
+PSW_CODE_BYTE = 0x0010
+PSW_INTERRUPT_ENABLE = 0x0040
+CLOCK_VECTOR = 0x44
+CLOCK_CONTROL_ADDRESS = 0xFF010
+CLOCK_TICK = 0x2000
 PSW_VIRTUAL_MEMORY = 0x0020
 TRAP_BUS_ERROR = 0
 TRAP_PRIVILEGED = 7
@@ -52,7 +62,8 @@ def make_case(name, opcode, top=None, pushed=None, changes=None, trap=None, flag
     commands += [f"d sp 0x{start:X}", f"d psw 0x{psw | flags:X}", f"d pc 0x{PROGRAM_ADDRESS:X}", "step 1",
                  "e sp psw " + " ".join(old)]
     commands += [f"e 0x{address:X}" for address in addresses]
-    want = {**old, **(changes or {}), "sp": expected_sp & 0xFFFF, "psw": psw | flags | (0x10 if trap is None else 0)}
+    want = {**old, "sp": expected_sp & 0xFFFF, "psw": psw | flags | (PSW_CODE_BYTE if trap is None else 0),
+            **(changes or {})}
     location = syllable_location(0 if trap is not None else 1)
 
     def check(result):
@@ -71,7 +82,7 @@ def make_case(name, opcode, top=None, pushed=None, changes=None, trap=None, flag
 
 
 def operand_for(opcode):
-    return word(1) if opcode in (POPMC, ORMC, ANDMC, POPPD, POPCGT, POPISP, POPISPS) else None
+    return word(1) if opcode in WITH_OPERAND else None
 
 
 def single_instruction_cases():
@@ -97,6 +108,13 @@ def single_instruction_cases():
                     for number in (0, 0x00ABCDEF, 0xFFFFFFFF, 0x12345678):  # the top 8 bits are ignored
                         cases.append((POPISP, double_word(number), None,
                                       {"isp": number & 0xFFFF, "issel": number >> 16 & 0xFF}))
+                    # CB is 1 after the instruction, whatever the operand says.
+                    old_psw = psw | flags | PSW_CODE_BYTE
+                    for number in (0, 0x0080, 0x5181, 0xFFEF, 0x0010, 0xFFFF):
+                        cases += [(POPSW, word(number), None, {"psw": number | PSW_CODE_BYTE}),
+                                  (ORSW, word(number), None, {"psw": old_psw | number}),
+                                  (ANDSW, word(number), None, {"psw": old_psw & number | PSW_CODE_BYTE})]
+                    cases.append((PSHSW, None, word(old_psw), {}))
                     cases += [(PSHPD, None, word(OLD["pdr"]), {}), (PSHCGT, None, word(OLD["cgtr"]), {}),
                               (PSHISPS, None, word(OLD["issel"]), {}),
                               (PSHISPL, None, double_word(OLD["issel"] << 16 | OLD["isp"]), {})]
@@ -204,6 +222,37 @@ def program_cases():
         "trap from the started program", boot + ["go 0"], {"ssel": 2, "sp": 0xFFF8, "psw": 0x0190},
         {0x2FFF8: record + double_word(0x30100).memory_image()}, stopped_at="01:0300.1"))
 
+    # From the second syllable of a word, CB is 0 after the instruction.
+    for name, opcode, number, psw in (("POPSW", POPSW, 0xFFFF, 0xFFEF), ("ORSW", ORSW, 0x0010, 0x0180),
+                                      ("ANDSW", ANDSW, 0xFFFF, 0x0180)):
+        cases.append(session_case(
+            f"{name} in the second syllable",
+            deposit_syllables(PROGRAM_ADDRESS, push(word(number)) + [opcode])
+            + [f"d pc 0x{PROGRAM_ADDRESS:X}", "step 2"], {"psw": psw, "sp": 0}, stopped_at="00:0102.0"))
+    # Leaving supervisor mode: the next privileged instruction traps.
+    cases.append(session_case(
+        "ANDSW clears SVE", deposit_syllables(PROGRAM_ADDRESS, push(word(0xFF7F)) + [ANDSW, PSHSW])
+        + [f"go 0x{PROGRAM_ADDRESS:X}"], {"psw": 0x0100, "sp": 0}, trap=TRAP_PRIVILEGED, stopped_at="00:0102.0"))
+
+    # The critical section in docs/ARCHITECTURE.md. It starts the clock and waits for its TICK
+    # bit with EIE clear, so an interrupt is pending; it is taken right after POPSW, before the
+    # HLT, with the PSW and flags that PSHSW saved.
+    clock_gate = 2 * (2048 + CLOCK_VECTOR)
+    status = push(double_word(CLOCK_CONTROL_ADDRESS))
+    test_tick = status + [LOAD_WORD_VIA_POINTER] + push(word(CLOCK_TICK)) + [AND, TST, BRANCH_IF_EQUAL]
+    critical = ([PSHSW] + push(word(0xFFBF)) + [ANDSW] + push(word(0xC000)) + status + [STORE_VIA_POINTER]
+                + test_tick + encode_displacement(-(len(test_tick) + 1)) + [POPSW])
+    psw = PSW_SUPERVISOR | PSW_INTERRUPT_ENABLE
+    end, code_byte = divmod(len(critical), 2)
+    record = [(PROGRAM_ADDRESS + end, TAG_INTERRUPT_RECORD)] + [
+        (value, TAG_CONTINUATION) for value in (0, code_byte << 8, 0, 0, psw | code_byte * PSW_CODE_BYTE)]
+    cases.append(session_case(
+        "interrupt held off by a critical section",
+        [f"d 0x{clock_gate:X} 0x0300", f"d 0x{clock_gate + 1:X} 0x0201", "d 0x10300 0",
+         f"d 0x{CLOCK_CONTROL_ADDRESS + 1:X} 1000", "d issel 2", f"d psw 0x{psw:X}"]
+        + deposit_syllables(PROGRAM_ADDRESS, critical + [OPCODE_HALT]) + [f"go 0x{PROGRAM_ADDRESS:X}"],
+        {"ssel": 2, "sp": 0xFFF8}, {0x2FFF8: record}, stopped_at="01:0300.1"))
+
     # Two page directories, 20 (table 21) and 22 (table 23), that map virtual page 5 to physical
     # pages 30 and 31, and the code, stack and page table pages to themselves.
     read = push(double_word(0x500)) + [LOAD_WORD_VIA_POINTER]
@@ -225,6 +274,14 @@ def program_cases():
             PROGRAM_ADDRESS, read + push(word(PRESENT | 0x31), double_word(0x2105)) + [STORE_VIA_POINTER, PSHPD, POPPD]
             + read + [OPCODE_HALT]) + paging,
         {"sp": 0xFFFE, "pdr": 0x20}, {0xFFFE: [(0xBBBB, TAG_WORD), (0xAAAA, TAG_WORD)]}))
+    # Turning paging on from a program, then off again: page 5 is physical page 5 without it.
+    cases.append(session_case(
+        "ORSW and ANDSW switch paging",
+        setup + ["d 0x500 0xCCCC"]
+        + deposit_syllables(PROGRAM_ADDRESS, push(word(0x20)) + [POPPD] + push(word(PSW_VIRTUAL_MEMORY)) + [ORSW] + read
+                            + push(word(0xFFFF ^ PSW_VIRTUAL_MEMORY)) + [ANDSW] + read + [OPCODE_HALT])
+        + [f"go 0x{PROGRAM_ADDRESS:X}"],
+        {"sp": 0xFFFE, "pdr": 0x20}, {0xFFFE: [(0xCCCC, TAG_WORD), (0xAAAA, TAG_WORD)]}))
     return cases
 
 

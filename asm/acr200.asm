@@ -280,6 +280,10 @@
     PSHMC   => 0x99
     ORMC    => 0x9a
     ANDMC   => 0x9b
+    POPSW => 0x9c
+    PSHSW => 0x9d
+    ORSW  => 0x9e
+    ANDSW => 0x9f
     ADDS  => 0xa0
     POPX  => 0xa2
     POPXS => 0xa3
