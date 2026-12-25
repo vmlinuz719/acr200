@@ -709,10 +709,10 @@ instruction trap.
 | `99` | PSHMC | | Push MCR as a word |
 | `9A` | ORMC | | Pop a word and OR it into MCR |
 | `9B` | ANDMC | | Pop a word and AND it into MCR |
-| `9C` | POPSW | | Pop a word into PSW, except CB. Privileged |
-| `9D` | PSHSW | | Push PSW as a word. Privileged |
-| `9E` | ORSW | | Pop a word and OR it into PSW, except CB. Privileged |
-| `9F` | ANDSW | | Pop a word and AND it into PSW, except CB. Privileged |
+| `9C` | POPSW | | Pop a word into PSW ([below](#program-status-word-popsw-pshsw-orsw-andsw)): in user mode, only N, Z, V and C |
+| `9D` | PSHSW | | Push PSW as a word: in user mode, only N, Z, V and C |
+| `9E` | ORSW | | Pop a word and OR it into PSW: in user mode, only N, Z, V and C |
+| `9F` | ANDSW | | Pop a word and AND it into PSW: in user mode, only N, Z, V and C |
 | `A0` | ADDS | | Pop a signed integer and add it to SP |
 | `A1` | ADDSD | disp | Add a displacement to SP |
 | `A2` | POPX | | Pop a word into IX, or a far pointer into ISEL:IX |
@@ -1076,23 +1076,23 @@ For example, `C0 00 18 9A` (LDCW 0018, ORMC) selects rounding toward zero, and
 
 ### Program status word (POPSW, PSHSW, ORSW, ANDSW)
 
-All of these are privileged: in user mode they raise trap 7, before anything
-else is checked.
-
 | Instruction | Stack (top first) | Operation |
 |---|---|---|
-| POPSW (`9C`) | *word* → (nothing) | PSW = the word, except CB |
+| POPSW (`9C`) | *word* → (nothing) | PSW = the word |
 | PSHSW (`9D`) | (nothing) → *word* | Push PSW |
-| ORSW (`9E`) | *word* → (nothing) | PSW = PSW OR the word, except CB |
-| ANDSW (`9F`) | *word* → (nothing) | PSW = PSW AND the word, except CB |
+| ORSW (`9E`) | *word* → (nothing) | PSW = PSW OR the word |
+| ANDSW (`9F`) | *word* → (nothing) | PSW = PSW AND the word |
 
-- **CB is never changed**, since it is part of the address of the next
-  instruction. In the word PSHSW pushes, CB says which syllable follows the
-  PSHSW.
-- Every other bit is written as given, including the flags N, Z, V and C and
-  the reserved bits.
-- Any type other than a word is a type error. On a trap the stack and PSW are
-  unchanged.
+- **In user mode** they work on the low four bits only, the flags N, Z, V and
+  C. PSHSW pushes the other bits as 0; POPSW, ORSW and ANDSW leave them as they
+  were, whatever the operand says. They do not trap, so code that tries to
+  change EIE, for example, must be in supervisor mode to have any effect.
+- **In supervisor mode** they work on the whole PSW, except that CB is never
+  changed, since it is part of the address of the next instruction. Every
+  other bit is written as given, reserved bits included. In the word PSHSW
+  pushes, CB says which syllable follows the PSHSW.
+- Any type other than a word is a type error, in either mode. On a trap the
+  stack and PSW are unchanged.
 - The new mode, priority, EIE and VME apply from the next instruction on. An
   interrupt that was held off can be taken before that instruction.
 - After a change of VME the next instruction is fetched, and the stack used,
@@ -1103,7 +1103,7 @@ else is checked.
   stack. To start or resume a program, use RET, which changes the address,
   stack and PSW together ([Starting up](#starting-up)).
 
-A critical section that interrupts must not disturb:
+A critical section that interrupts must not disturb (in supervisor mode):
 
 ```
 9D          PSHSW        save the PSW

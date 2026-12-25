@@ -1,7 +1,7 @@
 """
 Tests for the instructions that move control registers: POPMC, PSHMC, ORMC
-and ANDMC (98-9B, unprivileged), POPSW, PSHSW, ORSW and ANDSW (9C-9F) and
-FLSHPG to PSHISPS (A7-AF, all privileged), and for the state after reset.
+and ANDMC (98-9B, unprivileged), POPSW, PSHSW, ORSW and ANDSW (9C-9F,
+limited to the flags in user mode) and FLSHPG to PSHISPS (A7-AF, privileged), and for the state after reset.
 
 Each single-instruction case checks every register the group can change, SP,
 the flags, the next code address and the stack. The last cases are short
@@ -20,7 +20,7 @@ NAMES = {POPMC: "POPMC", PSHMC: "PSHMC", ORMC: "ORMC", ANDMC: "ANDMC",
          POPSW: "POPSW", PSHSW: "PSHSW", ORSW: "ORSW", ANDSW: "ANDSW", FLSHPG: "FLSHPG", POPPD: "POPPD", POPCGT: "POPCGT",
          POPISP: "POPISP", POPISPS: "POPISPS", PSHPD: "PSHPD", PSHCGT: "PSHCGT", PSHISPL: "PSHISPL",
          PSHISPS: "PSHISPS"}
-PRIVILEGED = [*range(0x9C, 0xA0), *range(0xA7, 0xB0)]
+PRIVILEGED = range(0xA7, 0xB0)
 WITH_OPERAND = (POPMC, ORMC, ANDMC, POPSW, ORSW, ANDSW, FLSHPG, POPPD, POPCGT, POPISP, POPISPS)
 
 MKIR, RET, CALLS, ADDSD, DIV, ILLEGAL = 0xC7, 0x40, 0x42, 0xA1, 0x92, 0x48
@@ -32,6 +32,7 @@ WINDOW = 8  # words examined on each side of the starting SP
 OLD = {"mcr": 0x03E5, "pdr": 0x0ABC, "cgtr": 0x5678, "isp": 0x9ABC, "issel": 0xDE}
 PSW_INTERRUPT_STACK = 0x0100
 PSW_CODE_BYTE = 0x0010
+USER_PSW = 0x5740  # user mode with priority 5, two reserved bits, IST and EIE set
 PSW_INTERRUPT_ENABLE = 0x0040
 CLOCK_VECTOR = 0x44
 CLOCK_CONTROL_ADDRESS = 0xFF010
@@ -91,7 +92,7 @@ def single_instruction_cases():
     old_mcr = OLD["mcr"]
     for flags in (0, PSW_FLAGS):
         for start in (START, 0x0000, 0x0001, 0xFFFF):  # SP wraps within SSEL
-            for psw in (PSW_SUPERVISOR, PSW_SUPERVISOR | PSW_INTERRUPT_STACK, 0):
+            for psw in (PSW_SUPERVISOR, PSW_SUPERVISOR | PSW_INTERRUPT_STACK, 0, USER_PSW):
                 options = {"flags": flags, "start": start, "psw": psw}
                 where = f"at {start:X}, psw {psw | flags:X}"
                 cases = []  # opcode, operand, pushed value, changed registers
@@ -100,6 +101,14 @@ def single_instruction_cases():
                               (ORMC, word(number), None, {"mcr": old_mcr | number}),
                               (ANDMC, word(number), None, {"mcr": old_mcr & number})]
                 cases.append((PSHMC, None, word(old_mcr), {}))
+                # CB is 1 after the instruction, whatever the operand says. User mode has only the flags.
+                old_psw = psw | flags | PSW_CODE_BYTE
+                writable = 0xFFFF ^ PSW_CODE_BYTE if psw & PSW_SUPERVISOR else PSW_FLAGS
+                for number in (0, 0x0080, 0x5181, 0xFFEF, 0x0010, 0xFFFF, 0x0006, 0xFFF5):
+                    for opcode, result in ((POPSW, number), (ORSW, old_psw | number), (ANDSW, old_psw & number)):
+                        cases.append((opcode, word(number), None,
+                                      {"psw": result & writable | old_psw & ~writable}))
+                cases.append((PSHSW, None, word(old_psw if psw & PSW_SUPERVISOR else flags), {}))
                 if psw & PSW_SUPERVISOR:
                     for number in (0, 0x4321, 0x8000, 0xFFFF):
                         cases += [(POPPD, word(number), None, {"pdr": number & 0x0FFF}),
@@ -110,13 +119,6 @@ def single_instruction_cases():
                         cases.append((POPISP, double_word(number), None,
                                       {"isp": number & 0xFFFF, "issel": number >> 16 & 0xFF}))
                     cases += [(FLSHPG, word(0x1234), None, {}), (FLSHPG, double_word(0xFFFFFFFF), None, {})]
-                    # CB is 1 after the instruction, whatever the operand says.
-                    old_psw = psw | flags | PSW_CODE_BYTE
-                    for number in (0, 0x0080, 0x5181, 0xFFEF, 0x0010, 0xFFFF):
-                        cases += [(POPSW, word(number), None, {"psw": number | PSW_CODE_BYTE}),
-                                  (ORSW, word(number), None, {"psw": old_psw | number}),
-                                  (ANDSW, word(number), None, {"psw": old_psw & number | PSW_CODE_BYTE})]
-                    cases.append((PSHSW, None, word(old_psw), {}))
                     cases += [(PSHPD, None, word(OLD["pdr"]), {}), (PSHCGT, None, word(OLD["cgtr"]), {}),
                               (PSHISPS, None, word(OLD["issel"]), {}),
                               (PSHISPL, None, double_word(OLD["issel"] << 16 | OLD["isp"]), {})]
@@ -233,7 +235,7 @@ def program_cases():
             + [f"d pc 0x{PROGRAM_ADDRESS:X}", "step 2"], {"psw": psw, "sp": 0}, stopped_at="00:0102.0"))
     # Leaving supervisor mode: the next privileged instruction traps.
     cases.append(session_case(
-        "ANDSW clears SVE", deposit_syllables(PROGRAM_ADDRESS, push(word(0xFF7F)) + [ANDSW, PSHSW])
+        "ANDSW clears SVE", deposit_syllables(PROGRAM_ADDRESS, push(word(0xFF7F)) + [ANDSW, PSHPD])
         + [f"go 0x{PROGRAM_ADDRESS:X}"], {"psw": 0x0100, "sp": 0}, trap=TRAP_PRIVILEGED, stopped_at="00:0102.0"))
 
     # The critical section in docs/ARCHITECTURE.md. It starts the clock and waits for its TICK

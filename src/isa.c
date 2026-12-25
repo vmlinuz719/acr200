@@ -50,10 +50,11 @@
  *   99     PSHMC   push MCR as a word
  *   9A     ORMC    pop a word and OR it into MCR
  *   9B     ANDMC   pop a word and AND it into MCR
- *   9C     POPSW   pop a word into PSW, except CB (privileged)
- *   9D     PSHSW   push PSW as a word (privileged)
- *   9E     ORSW    pop a word and OR it into PSW, except CB (privileged)
- *   9F     ANDSW   pop a word and AND it into PSW, except CB (privileged)
+ *   9C-9F work on all of PSW but CB, or in user mode on N, Z, V and C only:
+ *   9C     POPSW   pop a word into PSW
+ *   9D     PSHSW   push PSW as a word
+ *   9E     ORSW    pop a word and OR it into PSW
+ *   9F     ANDSW   pop a word and AND it into PSW
  *   A0     ADDS    pop a signed word count and add it to SP
  *   A1     ADDSD   add a displacement (as in ST, in words) to SP
  *   A2     POPX    pop a word into IX, or a far pointer into ISEL:IX
@@ -2143,23 +2144,24 @@ static cpu_step_result_t execute_push_math_control(cpu_t *cpu, uint8_t opcode)
 /* ---- Program status word (9C-9F) ----------------------------------------------
  *
  * POPSW pops a word into PSW, ORSW and ANDSW pop a word and OR or AND it into
- * PSW, and PSHSW pushes PSW as a word. All are privileged, which is checked
- * before anything else; any type but a word is a type error. On a trap neither
- * the stack nor PSW is changed.
+ * PSW, and PSHSW pushes PSW as a word. Any type but a word is a type error. On
+ * a trap neither the stack nor PSW is changed.
  *
- * The first three leave CB alone, because it is part of the address of the
- * next instruction. Every other bit is written as given, N, Z, V and C and
- * reserved bits included. The new mode, priority, EIE and VME apply from the
- * next instruction on. Changing VME does not flush the TLB (POPPD and FLSHPG do).
+ * None is privileged, but in user mode they work on N, Z, V and C only: PSHSW
+ * pushes the other bits as 0, and the rest leave them alone, whatever the
+ * operand says.
+ *
+ * In supervisor mode every bit but CB is written as given, reserved bits
+ * included. CB is left alone because it is part of the address of the next
+ * instruction. The new mode, priority, EIE and VME apply from the next
+ * instruction on. Changing VME does not flush the TLB (POPPD and FLSHPG do).
  */
+#define PSW_CONDITION_FLAGS (PSW_NEGATIVE | PSW_ZERO | PSW_OVERFLOW | PSW_CARRY)
 
 static cpu_step_result_t execute_change_status_word(cpu_t *cpu, uint8_t opcode)
 {
     stack_value_t value;
     trap_t trap;
-    if (!cpu_psw_flag(cpu, PSW_SUPERVISOR)) {
-        return raise_trap(cpu, TRAP_PRIVILEGED_INSTRUCTION);
-    }
     if (!cpu_read_stack_value(cpu, 0, value.words, &value.word_count, &value.tag, &trap)) {
         return isa_take_trap(cpu, trap);
     }
@@ -2176,8 +2178,8 @@ static cpu_step_result_t execute_change_status_word(cpu_t *cpu, uint8_t opcode)
     } else if (opcode == OPCODE_ANDSW) {
         new_psw &= old_psw;
     }
-    new_psw = (word_t)((new_psw & ~PSW_CODE_BYTE) | (old_psw & PSW_CODE_BYTE));
-    cpu_set_psw(cpu, new_psw);
+    word_t writable_bits = (old_psw & PSW_SUPERVISOR) != 0 ? (word_t)~PSW_CODE_BYTE : PSW_CONDITION_FLAGS;
+    cpu_set_psw(cpu, (word_t)((new_psw & writable_bits) | (old_psw & ~writable_bits)));
     return STEP_CONTINUE;
 }
 
@@ -2185,10 +2187,10 @@ static cpu_step_result_t execute_push_status_word(cpu_t *cpu, uint8_t opcode)
 {
     (void)opcode;
     trap_t trap;
-    if (!cpu_psw_flag(cpu, PSW_SUPERVISOR)) {
-        return raise_trap(cpu, TRAP_PRIVILEGED_INSTRUCTION);
-    }
     word_t psw = cpu_get_psw(cpu);
+    if ((psw & PSW_SUPERVISOR) == 0) {
+        psw &= PSW_CONDITION_FLAGS;
+    }
     if (!cpu_push_value(cpu, &psw, 1, TAG_WORD, &trap)) {
         return isa_take_trap(cpu, trap);
     }
