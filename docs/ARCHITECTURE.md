@@ -29,7 +29,12 @@ as implemented by the emulator in this repository. Items marked
   significant word is at the lowest address.
 - **Code syllables** are big-endian within a word: the first syllable is
   bits 0-7 (the high byte), the second is bits 8-15 (the low byte).
-- Numbers in this document are hexadecimal unless stated otherwise.
+- **Numbers**: addresses, register contents, opcodes and other syllables are
+  hexadecimal. Counts, sizes, displacements, gate numbers and trap numbers
+  are decimal. Where an example could be read either way, its syllables show
+  the value.
+- **Privileged** instructions raise trap 7 in user mode, before anything else
+  is checked.
 
 ## 2. Memory
 
@@ -78,6 +83,11 @@ leaving a handler does not, and neither does changing VME, so translations
 cached before virtual memory was turned off are used again once it is back
 on. Both instructions affect only the CPU that executes them.
 
+Two changes need no flush: access rights are checked against the current mode
+on every access, so a change of privilege does not make an entry stale; and
+an entry that is not present is never cached, so a missing page can simply be
+mapped.
+
 ## 3. Registers
 
 | Register | Width | Description |
@@ -85,25 +95,34 @@ on. Both instructions affect only the CPU that executes them.
 | PC | 16 | Program counter: word offset of the next instruction syllable |
 | CSEL | 8 | Code selector: CSEL:PC is the 24-bit virtual word address |
 | SP | 16 | Stack pointer: address of the top item |
-| FP | 16 | Frame pointer: address of the current activation record |
+| FP | 16 | Frame pointer: address of the current activation or interrupt record |
 | SSEL | 8 | Stack selector: SSEL:SP and SSEL:FP are virtual addresses |
 | IX | 16 | Index register |
 | ISEL | 8 | Index selector: ISEL:IX is one 24-bit register for index arithmetic |
-| PSW | 16 | Program status word |
+| PSW | 16 | Program status word (user mode can read and write only N, Z, V and C) |
 | MCR | 16 | Math control register (floating point; unprivileged) |
 | PDR | 12 | Page directory register: physical page number of the page directory (privileged) |
 | CGTR | 16 | Call gate table register: virtual page number of the call gate table (privileged) |
 | ISP | 16 | Interrupt stack pointer (privileged, one per CPU) |
 | ISSEL | 8 | Interrupt stack selector: ISSEL:ISP is where traps, interrupts and privileged calls start their stack (privileged, one per CPU) |
 
+Besides the calls, jumps, returns and stack operations that change them as a
+side effect, these registers have instructions of their own:
+
+- SP: [ADDS and ADDSD](#stack-pointer-adjustment-adds-addsd). LDA with a
+  displacement of 0 reads SSEL:SP or SSEL:FP. There is no instruction yet to
+  load SP, FP or SSEL directly.
+- IX, ISEL: [POPX to PSHXS](#index-register-popx-popxs-pshx-pshxl-pshxs).
+- MCR: [POPMC to ANDMC](#math-control-register-popmc-pshmc-ormc-andmc).
+- PSW: [POPSW to ANDSW](#program-status-word-popsw-pshsw-orsw-andsw).
+- PDR, CGTR, ISP, ISSEL: [POPPD to PSHISPS](#control-registers-poppd-to-pshisps).
+
 **Address arithmetic**
 
 - SP and FP wrap around at 16 bits without changing SSEL.
 - CSEL:PC acts as one 24-bit address: stepping past PC `FFFF` carries into
   CSEL, and so do relative branch targets. `FF:FFFF` wraps to `00:0000`.
-- ISEL:IX acts as one 24-bit register for index arithmetic. IX and ISEL can
-  also be pushed and popped separately as words, or together as a double
-  word (see [index register](#index-register-popx-popxs-pshx-pshxl-pshxs)).
+- ISEL:IX acts as one 24-bit register for index arithmetic.
 
 **Code addresses**: CSEL:PC names a word and the PSW's CB bit picks the
 syllable. Relative branches can target any syllable; absolute jumps and
@@ -182,8 +201,8 @@ the following words of a multi-word value are tagged 15 (invalid).
 - A load (LD) ignores the tags in memory: the instruction says which type
   to read, and the value is pushed with that type. Memory tags cannot be
   trusted, because words written from outside the CPU are tagged 0: by DMA,
-  by the console's `load`, `loadb` and `loads`, and by its `deposit` unless it is given a
-  `tag=`.
+  by the console's `load`, `loadb` and `loads`, and by its `deposit` unless
+  it is given a `tag=`.
 
 **Pointers**
 
@@ -225,8 +244,8 @@ A BCD slice points to a signed packed decimal number in memory:
 - An instruction given incompatible types raises a **type error** trap.
 - The only implicit conversions are:
   - In two-operand integer arithmetic, a source shorter than the
-    destination is sign-extended (CVTLU zero-extends a word instead). A word added to a far pointer is
-    therefore treated as signed.
+    destination is sign-extended (CVTLU zero-extends a word instead). A word
+    added to a far pointer is therefore treated as signed.
   - A float source is promoted to the destination's float type.
 - Narrowing (a source longer than the destination) is a type error. FMAD
   applies this to each step: the multiplier no wider than the
@@ -257,10 +276,10 @@ A BCD slice points to a signed packed decimal number in memory:
   is a type error, and so, for now, is popping a character slice (its size
   is not defined yet).
 - Only calls, returns, SPLTR, MKR and MKIR handle **activation and
-  interrupt records**: ST and every instruction in `80`-`97` give a type
-  error on one. [SPLTR](#records-spltr-mkr-mkir) turns a record into
-  separate words that they can handle, and MKR and MKIR turn the words back
-  into a record.
+  interrupt records**: every other instruction that takes an operand from the
+  stack gives a type error on one. [SPLTR](#records-spltr-mkr-mkir) turns a
+  record into separate words that they can handle, and MKR and MKIR turn the
+  words back into a record.
 
 ## 6. Procedure calls
 
@@ -286,8 +305,10 @@ Every call records the caller's CSEL and every return restores it, so a
 return comes back to the right place even if the procedure ran across a
 64K boundary (PC carries into CSEL).
 
-FP always points at the current activation record, so a procedure's
-arguments are just below it (at FP + 3 and up) and its locals above it.
+FP points at the current activation record, so a procedure's arguments are
+just below it (at FP + 3 and up) and its locals above it. In a handler or a
+procedure called through a privileged gate, FP points at an
+[interrupt record](#interrupt-records) instead.
 
 ### Call gate table
 
@@ -346,9 +367,8 @@ CALLS pops the call target and calls it:
 It then works like CALLF: the activation record takes the target's place on
 the stack (returning to the syllable after the CALLS, with the caller's FP
 and CSEL), FP points at it, and execution continues at the target, syllable
-0. CALLS does not change privilege. Any other type as
-the target is a type error. Flags are not changed; on any trap nothing is
-changed.
+0. CALLS does not change privilege. Any other type as the target is a type
+error. Flags are not changed; on any trap nothing is changed.
 
 ### Calling convention
 
@@ -434,9 +454,9 @@ removes the arguments from it, leaving the result on top.
    caller's arguments. They are removed as raw words, without being read
    or tag-checked.
 
-RET does no privilege check of its own: returning into a supervisor-only
-page in user mode faults on the next instruction fetch. Flags are not
-changed. On any trap, SP, FP and the stack are unchanged.
+RET does not check the address it returns to: returning into a
+supervisor-only page in user mode faults on the next instruction fetch. Flags
+are not changed. On any trap, SP, FP and the stack are unchanged.
 
 ## 7. Traps and interrupts
 
@@ -449,7 +469,9 @@ changed. On any trap, SP, FP and the stack are unchanged.
   floating-point operation trapped.
 - Trap *n* enters the handler at gate **2048 + n**; a hardware interrupt
   with vector *v* enters the handler at gate **2048 + v**. Software can
-  raise trap *n* with CALLF 2048 + *n* only if that gate's C bit is set.
+  raise trap *n* with CALLF 2048 + *n* only if that gate's C bit is set. That
+  is a privileged call, so it pushes no trap information and returns to the
+  syllable after the CALLF.
 - Handlers run in supervisor mode on the **interrupt stack**, and return
   with RET, which restores everything the interrupted code had: code
   address, FP, stack and the whole PSW (flags, priority, EIE, mode).
@@ -488,8 +510,8 @@ The operating system must:
   information, or 6 for a privileged call). A fault while pushing onto it
   is a [double fault](#double-faults);
 - not clear IST (with POPSW or ANDSW, for example) while running on the
-  interrupt stack: the next entry
-  would start again at ISSEL:ISP and overwrite the live frames.
+  interrupt stack: the next entry would start again at ISSEL:ISP and
+  overwrite the live frames.
 
 How a task switch moves between interrupt-stack frames of different tasks
 is part of hardware multitasking, which is **not yet defined**.
@@ -642,7 +664,8 @@ multiprocessor models another CPU will be able to recover it.
 - 16 hardware interrupt priority levels, 0 (lowest) to 15 (highest).
   Devices request at levels 1-15.
 - A CPU takes a request only while EIE is set, and only if the request's
-  level is above the CPU's priority (PSW bits 0-3).
+  level is above the CPU's priority (PSW bits 0-3). Supervisor code changes
+  both with [POPSW, ORSW and ANDSW](#program-status-word-popsw-pshsw-orsw-andsw).
 - Among the running CPUs that could take a request, it goes to the one with
   the lowest priority; if several share that priority, to the one with the
   lowest CPU number.
@@ -667,10 +690,10 @@ instruction trap.
 
 | Opcode | Mnemonic | Operand | Operation |
 |---|---|---|---|
-| `00` | HLT | | Halt this CPU. Privileged: in user mode it raises trap 7 |
+| `00` | HLT | | Halt this CPU. Privileged |
 | `01`-`07` | ST | mode, disp | Pop a value and store it; the low 3 bits select the addressing mode |
 | `08`-`3F` | LDW, LDL, LDSF, LDDF, LDEF, LDPS | mode, disp | Typed load (LD): `00mmmttt` (mode 1-7, type 0-4 or 6) |
-| `40` | RET | | Return through the activation record at FP ([section 6](#ret-and-retdl-imm8)) |
+| `40` | RET | | Return through the activation or interrupt record at FP ([section 6](#ret-and-retdl-imm8)) |
 | `41` | RETDL | imm8 | RET, then remove imm8 + 1 more words |
 | `42` | CALLS | | Pop a word or far pointer and call that procedure ([section 6](#calls)) |
 | `43` | JMP | | Pop a word or far pointer and jump there |
@@ -736,7 +759,7 @@ instruction trap.
 | `C4` | LDCEF | immF80 | Push a float80 constant (x87 layout) |
 | `C5` | SPLTR | | Split the activation or interrupt record on top into its 3 or 6 words |
 | `C6` | MKR | | Make an activation record of the top 3 words |
-| `C7` | MKIR | | Make an interrupt record of the top 6 words. Privileged: in user mode it raises trap 7 |
+| `C7` | MKIR | | Make an interrupt record of the top 6 words. Privileged |
 | `C8` | CVTW | | Convert the top item to a signed word; V if it doesn't fit |
 | `C9` | CVTWU | | Convert the top item to an unsigned word; C if it doesn't fit |
 | `CA` | CVTL | | Convert the top item to a signed double word; V if it doesn't fit |
@@ -801,8 +824,8 @@ value, *i* an index, *p* a pointer, *a* a far pointer):
 | `13` | LD mode 2, float64: pop an index *i*, push the float64 at ISEL:IX + 4*i* |
 | `18` | LD mode 3, word: pop a near or far pointer, push the word it points to |
 | `21 03` | LD frame mode, double word: push the double word at SSEL:(FP + 3), the first word below the activation record |
-| `30 81 00` | LD index mode, word: push the word at ISEL:IX + 100 |
-| `3C 10` | LD PC-relative, float80: push the float80 at CSEL:PC + 10 |
+| `30 81 00` | LD index mode, word: push the word at ISEL:IX + 256 |
+| `3C 10` | LD PC-relative, float80: push the float80 at CSEL:PC + 16 |
 | `4B` | LDA mode 3: pop a pointer and push it as a far pointer |
 
 ### ST
@@ -810,8 +833,8 @@ value, *i* an index, *p* a pointer, *a* a far pointer):
 ST pops a value and stores it at the address given by its mode, with its
 tags (the type tag on the first word, 15 on the rest). Storing an
 activation or interrupt record is a type error. The store is all or
-nothing, flags are not changed, and on any trap the stack and IX are unchanged. Mode 1
-advances ISEL:IX past the stored value.
+nothing, flags are not changed, and on any trap the stack and IX are
+unchanged. Mode 1 advances ISEL:IX past the stored value.
 
 ### LD
 
@@ -986,8 +1009,8 @@ Each replaces the top item with a float of its target type:
 ### Stack operations (CPY, DLT, CPYP, DLTP, SWP)
 
 These work on whole values: each item's tag gives its size. A reserved or
-invalid tag, or an activation or interrupt record, is a type error. DLT reads only the
-top item's first word. CPYP turns [*a*, *b*, ...] (top first) into
+invalid tag, or an activation or interrupt record, is a type error. DLT
+reads only the top item's first word. CPYP turns [*a*, *b*, ...] (top first) into
 [*a*, *b*, *a*, *b*, ...]; the two items may differ in size. CPYP, DLTP
 and SWP are all or nothing: if anything faults, the stack is unchanged.
 None of these changes the flags.
@@ -1097,8 +1120,8 @@ For example, `C0 00 18 9A` (LDCW 0018, ORMC) selects rounding toward zero, and
   interrupt that was held off can be taken before that instruction.
 - After a change of VME the next instruction is fetched, and the stack used,
   through the new translation, so both should be mapped to the same addresses.
-  Changing VME does not flush the TLB; use POPPD or FLSHPG if the page tables have
-  changed.
+  Changing VME does not flush the TLB; use POPPD or FLSHPG if the page tables
+  have changed.
 - Clearing SVE continues in user mode at the next instruction, on the same
   stack. To start or resume a program, use RET, which changes the address,
   stack and PSW together ([Starting up](#starting-up)).
@@ -1115,14 +1138,13 @@ C0 FF BF    LDCW FFBF
 
 ### Control registers (POPPD to PSHISPS)
 
-All of these are privileged: in user mode they raise trap 7, before anything
-else is checked.
+All of these are privileged.
 
 | Instruction | Stack (top first) | Operation |
 |---|---|---|
 | POPPD (`A8`) | *word* → (nothing) | PDR = the word's low 12 bits; flush the TLB |
 | POPCGT (`A9`) | *word* → (nothing) | CGTR = the word |
-| POPISP (`AA`) | *near pointer* → (nothing) | ISP = the word; ISSEL is not changed |
+| POPISP (`AA`) | *word* → (nothing) | ISP = the word; ISSEL is not changed |
 | POPISP (`AA`) | *far pointer* → (nothing) | ISSEL:ISP = the pointer's low 24 bits |
 | POPISPS (`AB`) | *word* → (nothing) | ISSEL = the word's low byte |
 | PSHPD (`AC`) | (nothing) → *word* | Push PDR, zero-extended |
@@ -1147,9 +1169,8 @@ page reads the page tables again.
 - The address is not translated: the page need not be present, and it is not
   an error if the TLB has no entry for it.
 - It affects only the TLB of the CPU that executes it.
-- It is **privileged**: in user mode it raises trap 7, before anything else is
-  checked. Any other type is a type error. Flags are not changed, and on a
-  trap nothing is changed.
+- It is **privileged**. Any other type is a type error. Flags are not changed,
+  and on a trap nothing is changed.
 
 After changing the page table entry for the page at 01:2300:
 
@@ -1189,8 +1210,8 @@ These convert between a record on top of the stack and its separate words:
 - SPLTR gives a type error if the top item is not a record. MKR and MKIR
   give one unless each of the 3 or 6 items is a word (tag 0); a double word
   does not count as two words.
-- **MKIR is privileged**, checked before anything else. SPLTR and MKR are
-  not: a return through an activation record cannot change privilege.
+- **MKIR is privileged**. SPLTR and MKR are not: a return through an activation
+  record cannot change privilege.
 - All or nothing: if anything traps, the stack is unchanged.
 
 RET returns through the record at FP, not the one on top of the stack. On
@@ -1248,7 +1269,8 @@ value, and LD type 6 loads one. MKPS always makes base digit 0; for another
 base digit, a program builds the slice's two words in memory and loads them
 with LD, which ignores their tags.
 
-For example, this computes 1000 − 1 in 5-digit numbers at `0200` and `0210`:
+For example, this computes 1000 − 1 (decimal) in 5-digit numbers at `0200` and
+`0210`:
 
 ```
 C0 02 00  C0 00 05  61    LDCW 0200, LDCW 5, MKPS    destination slice
