@@ -12,7 +12,7 @@
  *   IX, ISEL   Index (16 bits) and index selector (8 bits). Index
  *              arithmetic treats ISEL:IX as one 24-bit register.
  *   PSW        Program status word (see the PSW_ constants below).
- *   PDP        Page directory pointer: physical page number (12 bits) of
+ *   PDR        Page directory register: physical page number (12 bits) of
  *              the page directory.
  *   ISSEL:ISP  Interrupt stack (privileged): where traps, interrupts and
  *              privileged calls start their stack when PSW.IST is clear.
@@ -51,7 +51,7 @@
 #define PSW_OVERFLOW           WORD_BIT(14) /* V: signed overflow */
 #define PSW_CARRY              WORD_BIT(15) /* C: carry out */
 
-#define PDP_PHYSICAL_PAGE_MASK 0x0FFFu
+#define PDR_PHYSICAL_PAGE_MASK 0x0FFFu
 
 /* ---- Math control register, bits numbered from the MSB ---- */
 /* Bits 0-5 are reserved. */
@@ -166,7 +166,7 @@ typedef struct cpu {
     word_t index;                /* IX */
     uint8_t index_selector;      /* ISEL */
     _Atomic word_t program_status_word; /* PSW; other CPUs read it for interrupt routing */
-    word_t page_directory_pointer;      /* PDP */
+    word_t page_directory_register;     /* PDR */
     word_t math_control;                /* MCR */
     word_t call_gate_table_page;        /* CGTR */
     word_t interrupt_stack_pointer;     /* ISP */

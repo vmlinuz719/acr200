@@ -187,7 +187,7 @@ typedef enum {
     REGISTER_IX,
     REGISTER_ISEL,
     REGISTER_PSW,
-    REGISTER_PDP,
+    REGISTER_PDR,
     REGISTER_MCR,
     REGISTER_CGTR,
     REGISTER_ISP,
@@ -210,7 +210,7 @@ static const register_description_t registers[REGISTER_COUNT] = {
     [REGISTER_IX]   = { "ix",   0xFFFF },
     [REGISTER_ISEL] = { "isel", 0xFF },
     [REGISTER_PSW]  = { "psw",  0xFFFF },
-    [REGISTER_PDP]  = { "pdp",  PDP_PHYSICAL_PAGE_MASK },
+    [REGISTER_PDR]  = { "pdr",  PDR_PHYSICAL_PAGE_MASK },
     [REGISTER_MCR]  = { "mcr",  0xFFFF },
     [REGISTER_CGTR] = { "cgtr", 0xFFFF },
     [REGISTER_ISP]  = { "isp",  0xFFFF },
@@ -240,7 +240,7 @@ static uint32_t get_register(cpu_t *cpu, register_id_t register_id)
     case REGISTER_IX:   return cpu->index;
     case REGISTER_ISEL: return cpu->index_selector;
     case REGISTER_PSW:  return cpu_get_psw(cpu);
-    case REGISTER_PDP:  return cpu->page_directory_pointer;
+    case REGISTER_PDR:  return cpu->page_directory_register;
     case REGISTER_MCR:  return cpu->math_control;
     case REGISTER_CGTR: return cpu->call_gate_table_page;
     case REGISTER_ISP:  return cpu->interrupt_stack_pointer;
@@ -267,7 +267,7 @@ static bool set_register(cpu_t *cpu, register_id_t register_id, uint32_t value)
     case REGISTER_IX:   cpu->index = (word_t)value; break;
     case REGISTER_ISEL: cpu->index_selector = (uint8_t)value; break;
     case REGISTER_PSW:  cpu_set_psw(cpu, (word_t)value); break;
-    case REGISTER_PDP:  cpu->page_directory_pointer = (word_t)value; break;
+    case REGISTER_PDR:  cpu->page_directory_register = (word_t)value; break;
     case REGISTER_MCR:  cpu->math_control = (word_t)value; break;
     case REGISTER_CGTR: cpu->call_gate_table_page = (word_t)value; break;
     case REGISTER_ISP:  cpu->interrupt_stack_pointer = (word_t)value; break;
@@ -276,7 +276,7 @@ static bool set_register(cpu_t *cpu, register_id_t register_id, uint32_t value)
     }
 
     /* Changing VME or the page directory makes cached translations stale. */
-    if (register_id == REGISTER_PSW || register_id == REGISTER_PDP) {
+    if (register_id == REGISTER_PSW || register_id == REGISTER_PDR) {
         mmu_flush_tlb(cpu);
     }
     return true;
@@ -312,9 +312,9 @@ static void show_cpu(cpu_t *cpu)
     printf("cpu%d: %s at %s, %llu instructions\n", cpu->cpu_id,
            cpu_run_state_name(cpu_get_run_state(cpu)), address_text,
            (unsigned long long)cpu->instruction_count);
-    printf("  SSEL:SP=%02X:%04X FP=%04X  ISEL:IX=%02X:%04X  PDP=%03X\n",
+    printf("  SSEL:SP=%02X:%04X FP=%04X  ISEL:IX=%02X:%04X  PDR=%03X\n",
            cpu->stack_selector, cpu->stack_pointer, cpu->frame_pointer,
-           cpu->index_selector, cpu->index, cpu->page_directory_pointer);
+           cpu->index_selector, cpu->index, cpu->page_directory_register);
     printf("  PSW=%04X priority=%d %s\n", cpu_get_psw(cpu), cpu_get_priority(cpu), flags_text);
     printf("  MCR=%04X CGTR=%04X ISSEL:ISP=%02X:%04X\n", cpu->math_control, cpu->call_gate_table_page,
            cpu->interrupt_stack_selector, cpu->interrupt_stack_pointer);
@@ -868,7 +868,7 @@ static bool command_help(int argument_count, char **arguments)
     printf("\nNumbers are decimal unless written 0x.. (hex), 0o.. (octal) or 0b.. (binary);\n"
            "a K or M suffix multiplies by 1024 or 1048576.\n"
            "Code addresses are [selector:]offset[.byte], e.g. 0x12:0x3400.1.\n"
-           "Registers: pc cb csel sp fp ssel ix isel psw pdp mcr cgtr isp issel.\n"
+           "Registers: pc cb csel sp fp ssel ix isel psw pdr mcr cgtr isp issel.\n"
            "Press Ctrl-E to stop a running machine.\n");
     return true;
 }

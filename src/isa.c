@@ -46,6 +46,10 @@
  *   95     LSHL    pop a shift amount and shift the next item down logically
  *   96     ROTL    pop a rotate amount and rotate the next item down
  *   97     ROTLC   pop a rotate amount and rotate the next item down through C
+ *   98     POPMC   pop a word into MCR
+ *   99     PSHMC   push MCR as a word
+ *   9A     ORMC    pop a word and OR it into MCR
+ *   9B     ANDMC   pop a word and AND it into MCR
  *   A0     ADDS    pop a signed word count and add it to SP
  *   A1     ADDSD   add a displacement (as in ST, in words) to SP
  *   A2     POPX    pop a word into IX, or a far pointer into ISEL:IX
@@ -53,6 +57,14 @@
  *   A4     PSHX    push IX as a word
  *   A5     PSHXL   push ISEL:IX as a far pointer
  *   A6     PSHXS   push ISEL as a word
+ *   A8     POPPD   pop a word into PDR (privileged)
+ *   A9     POPCGT  pop a word into CGTR (privileged)
+ *   AA     POPISP  pop a word into ISP, or a far pointer into ISSEL:ISP (privileged)
+ *   AB     POPISPS pop a word into ISSEL (privileged)
+ *   AC     PSHPD   push PDR as a word (privileged)
+ *   AD     PSHCGT  push CGTR as a word (privileged)
+ *   AE     PSHISPL push ISSEL:ISP as a far pointer (privileged)
+ *   AF     PSHISPS push ISSEL as a word (privileged)
  *   C0     LDCW    push an inline word constant             tag word
  *   C1     LDCL    push an inline double word constant      tag double word
  *   C2     LDCSF   push an inline IEEE binary32 constant    tag float32
@@ -125,6 +137,10 @@
 #define OPCODE_LSHL  0x95
 #define OPCODE_ROTL  0x96
 #define OPCODE_ROTLC 0x97
+#define OPCODE_POPMC   0x98
+#define OPCODE_PSHMC   0x99
+#define OPCODE_ORMC    0x9A
+#define OPCODE_ANDMC   0x9B
 #define OPCODE_ADDS  0xA0
 #define OPCODE_ADDSD 0xA1
 #define OPCODE_POPX  0xA2
@@ -132,6 +148,14 @@
 #define OPCODE_PSHX  0xA4
 #define OPCODE_PSHXL 0xA5
 #define OPCODE_PSHXS 0xA6
+#define OPCODE_POPPD   0xA8
+#define OPCODE_POPCGT  0xA9
+#define OPCODE_POPISP  0xAA
+#define OPCODE_POPISPS 0xAB
+#define OPCODE_PSHPD   0xAC
+#define OPCODE_PSHCGT  0xAD
+#define OPCODE_PSHISPL 0xAE
+#define OPCODE_PSHISPS 0xAF
 #define OPCODE_LDCW  0xC0
 #define OPCODE_LDCL  0xC1
 #define OPCODE_LDCSF 0xC2
@@ -2069,6 +2093,129 @@ static cpu_step_result_t execute_push_index(cpu_t *cpu, uint8_t opcode)
     return STEP_CONTINUE;
 }
 
+/* ---- Math control register (98-9B) --------------------------------------------
+ *
+ * POPMC pops a word into MCR, ORMC and ANDMC pop a word and OR or AND it into
+ * MCR, and PSHMC pushes MCR as a word. All 16 bits are moved as they are,
+ * reserved bits included. Any other type is a type error. None is privileged,
+ * and the PSW flags are not changed. Clearing a mask bit does not itself
+ * raise the exception recorded in the last-exception field.
+ */
+
+static cpu_step_result_t execute_change_math_control(cpu_t *cpu, uint8_t opcode)
+{
+    stack_value_t value;
+    trap_t trap;
+    if (!cpu_read_stack_value(cpu, 0, value.words, &value.word_count, &value.tag, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    if (value.tag != TAG_WORD) {
+        return raise_type_error(cpu);
+    }
+
+    /* Nothing below can trap. */
+    cpu->stack_pointer = (word_t)(cpu->stack_pointer + value.word_count);
+    switch (opcode) {
+    case OPCODE_POPMC: cpu->math_control = value.words[0]; break;
+    case OPCODE_ORMC:  cpu->math_control |= value.words[0]; break;
+    case OPCODE_ANDMC: cpu->math_control &= value.words[0]; break;
+    }
+    return STEP_CONTINUE;
+}
+
+static cpu_step_result_t execute_push_math_control(cpu_t *cpu, uint8_t opcode)
+{
+    (void)opcode;
+    trap_t trap;
+    if (!cpu_push_value(cpu, &cpu->math_control, 1, TAG_WORD, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    return STEP_CONTINUE;
+}
+
+/* ---- Control registers (A8-AF) ------------------------------------------------
+ *
+ * These pop and push PDR, CGTR, ISP and ISSEL. All are privileged, which is
+ * checked before anything else. Each takes a word, except that POPISP also
+ * takes a double word (a far pointer) for ISSEL:ISP, as POPX does for ISEL:IX,
+ * and PSHISPL pushes one. Any other type is a type error. Bits that a
+ * register does not have are ignored when popped and pushed as 0. Flags are
+ * not changed; on a trap neither the stack nor the registers are changed.
+ *
+ * POPPD always flushes the TLB, even if PDR keeps its value: the cached
+ * translations came from the old page directory.
+ */
+
+static cpu_step_result_t execute_pop_control_register(cpu_t *cpu, uint8_t opcode)
+{
+    stack_value_t value;
+    trap_t trap;
+    if (!cpu_psw_flag(cpu, PSW_SUPERVISOR)) {
+        return raise_trap(cpu, TRAP_PRIVILEGED_INSTRUCTION);
+    }
+    if (!cpu_read_stack_value(cpu, 0, value.words, &value.word_count, &value.tag, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    if (value.tag != TAG_WORD && !(value.tag == TAG_DOUBLE_WORD && opcode == OPCODE_POPISP)) {
+        return raise_type_error(cpu);
+    }
+
+    /* Nothing below can trap. */
+    cpu->stack_pointer = (word_t)(cpu->stack_pointer + value.word_count);
+    switch (opcode) {
+    case OPCODE_POPPD:
+        cpu->page_directory_register = value.words[0] & PDR_PHYSICAL_PAGE_MASK;
+        mmu_flush_tlb(cpu);
+        break;
+    case OPCODE_POPCGT:
+        cpu->call_gate_table_page = value.words[0];
+        break;
+    case OPCODE_POPISP:
+        cpu->interrupt_stack_pointer = value.words[0];
+        if (value.tag == TAG_DOUBLE_WORD) {
+            cpu->interrupt_stack_selector = (uint8_t)(value.words[1] & 0xFFu);
+        }
+        break;
+    case OPCODE_POPISPS:
+        cpu->interrupt_stack_selector = (uint8_t)(value.words[0] & 0xFFu);
+        break;
+    }
+    return STEP_CONTINUE;
+}
+
+static cpu_step_result_t execute_push_control_register(cpu_t *cpu, uint8_t opcode)
+{
+    word_t words[2] = { 0, 0 };
+    unsigned word_count = 1;
+    word_tag_t tag = TAG_WORD;
+    trap_t trap;
+    if (!cpu_psw_flag(cpu, PSW_SUPERVISOR)) {
+        return raise_trap(cpu, TRAP_PRIVILEGED_INSTRUCTION);
+    }
+
+    switch (opcode) {
+    case OPCODE_PSHPD:
+        words[0] = cpu->page_directory_register;
+        break;
+    case OPCODE_PSHCGT:
+        words[0] = cpu->call_gate_table_page;
+        break;
+    case OPCODE_PSHISPL:
+        words[0] = cpu->interrupt_stack_pointer;
+        words[1] = cpu->interrupt_stack_selector;
+        word_count = 2;
+        tag = TAG_DOUBLE_WORD;
+        break;
+    case OPCODE_PSHISPS:
+        words[0] = cpu->interrupt_stack_selector;
+        break;
+    }
+    if (!cpu_push_value(cpu, words, word_count, tag, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    return STEP_CONTINUE;
+}
+
 /* ---- Relative branches (50, 52-5D) --------------------------------------------
  *
  * A branch is the opcode followed by a displacement in the same encoding as
@@ -2727,6 +2874,11 @@ void isa_initialize(void)
     opcode_table[OPCODE_ROTL] = execute_shift;
     opcode_table[OPCODE_ROTLC] = execute_shift;
 
+    opcode_table[OPCODE_POPMC] = execute_change_math_control;
+    opcode_table[OPCODE_PSHMC] = execute_push_math_control;
+    opcode_table[OPCODE_ORMC] = execute_change_math_control;
+    opcode_table[OPCODE_ANDMC] = execute_change_math_control;
+
     opcode_table[OPCODE_ADDS] = execute_add_to_stack_pointer;
     opcode_table[OPCODE_ADDSD] = execute_add_displacement_to_stack_pointer;
     opcode_table[OPCODE_POPX] = execute_pop_index;
@@ -2734,6 +2886,14 @@ void isa_initialize(void)
     opcode_table[OPCODE_PSHX] = execute_push_index;
     opcode_table[OPCODE_PSHXL] = execute_push_index;
     opcode_table[OPCODE_PSHXS] = execute_push_index;
+    opcode_table[OPCODE_POPPD] = execute_pop_control_register;
+    opcode_table[OPCODE_POPCGT] = execute_pop_control_register;
+    opcode_table[OPCODE_POPISP] = execute_pop_control_register;
+    opcode_table[OPCODE_POPISPS] = execute_pop_control_register;
+    opcode_table[OPCODE_PSHPD] = execute_push_control_register;
+    opcode_table[OPCODE_PSHCGT] = execute_push_control_register;
+    opcode_table[OPCODE_PSHISPL] = execute_push_control_register;
+    opcode_table[OPCODE_PSHISPS] = execute_push_control_register;
 
     opcode_table[OPCODE_LDCW] = execute_load_constant;
     opcode_table[OPCODE_LDCL] = execute_load_constant;

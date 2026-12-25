@@ -7,7 +7,7 @@
  *   bits 16-23  word within the 256-word page
  *
  * The page directory is one page (256 entries) whose physical page number is
- * in the PDP register. Each directory entry that is present points to
+ * in the PDR register. Each directory entry that is present points to
  * a page table, also one page of 256 entries.
  *
  * Page table entry, bits numbered from the MSB:

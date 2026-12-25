@@ -55,7 +55,7 @@ static trap_reason_t walk_page_tables(cpu_t *cpu, uint16_t virtual_page_number, 
     unsigned directory_index = virtual_page_number >> 8;
     unsigned page_table_index = virtual_page_number & 0xFFu;
 
-    physical_address_t directory_entry_address = make_physical_address(cpu->page_directory_pointer & PDP_PHYSICAL_PAGE_MASK, directory_index);
+    physical_address_t directory_entry_address = make_physical_address(cpu->page_directory_register & PDR_PHYSICAL_PAGE_MASK, directory_index);
     tagged_word_t directory_entry;
     if (physical_read(directory_entry_address, &directory_entry) != MEMORY_OK) {
         return TRAP_BUS_ERROR;

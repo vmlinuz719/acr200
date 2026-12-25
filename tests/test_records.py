@@ -118,7 +118,7 @@ def fault_cases():
     page_table = 0x51
     present = 0x8000
     read_only = 0x2000
-    setup = [f"d 0x{page_directory << 8:X} 0x{present | page_table:X}", f"d pdp 0x{page_directory:X}",
+    setup = [f"d 0x{page_directory << 8:X} 0x{present | page_table:X}", f"d pdr 0x{page_directory:X}",
              f"d 0x{(page_table << 8) + 0x01:X} 0x{present | 0x01:X}",               # the program
              f"d 0x{(page_table << 8) + 0x60:X} 0x{present | 0x60:X}",               # the top of the stack
              f"d 0x{(page_table << 8) + 0x61:X} 0x{present | read_only | 0x61:X}"]   # the rest of it
@@ -138,7 +138,7 @@ def return_cases():
     cases = []
     for name, opcode, record_words, expected in (
             ("MKR then RET", OPCODE_MAKE_RECORD, [0x0200, 0x4321, 0x0103],
-             {"pc": 0x0200, "csel": 3, "cb": 1, "fp": 0x4321, "sp": 0, "ssel": 0, "psw": 0x0090}),
+             {"pc": 0x0200, "csel": 3, "cb": 1, "fp": 0x4321, "sp": 0, "ssel": 0, "psw": 0x0190}),
             ("MKIR then RET", OPCODE_MAKE_INTERRUPT_RECORD, [0x0200, 0x4321, 0x0103, 0x8000, 5, 0x000A],
              {"pc": 0x0200, "csel": 3, "cb": 1, "fp": 0x4321, "sp": 0x8000, "ssel": 5, "psw": 0x001A})):
         syllables = []

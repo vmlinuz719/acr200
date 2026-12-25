@@ -54,7 +54,7 @@ with VME clear, virtual addresses are physical and must fit in 20 bits.
 | 8-15 | Index into the page table |
 | 16-23 | Word within the 256-word page |
 
-Translation has two levels. The **PDP** register holds the physical page
+Translation has two levels. The **PDR** register holds the physical page
 number of the page directory, which is one page of 256 entries. Each
 present directory entry points to a page table, also one page of 256
 entries.
@@ -71,8 +71,9 @@ number):
 | 4-15 | | Physical page number (12 bits) |
 
 Each CPU caches translations in a TLB. The TLB is not kept coherent with
-memory: software must flush it after changing page tables (the flush
-instruction is **not yet defined**).
+memory: software must flush it after changing page tables. POPPD flushes the whole
+TLB, even if it leaves PDR as it was; a separate flush instruction is **not
+yet defined**.
 
 ## 3. Registers
 
@@ -87,7 +88,7 @@ instruction is **not yet defined**).
 | ISEL | 8 | Index selector: ISEL:IX is one 24-bit register for index arithmetic |
 | PSW | 16 | Program status word |
 | MCR | 16 | Math control register (floating point; unprivileged) |
-| PDP | 12 | Page directory pointer: physical page number of the page directory (privileged) |
+| PDR | 12 | Page directory register: physical page number of the page directory (privileged) |
 | CGTR | 16 | Call gate table register: virtual page number of the call gate table (privileged) |
 | ISP | 16 | Interrupt stack pointer (privileged, one per CPU) |
 | ISSEL | 8 | Interrupt stack selector: ISSEL:ISP is where traps, interrupts and privileged calls start their stack (privileged, one per CPU) |
@@ -140,13 +141,13 @@ A mask bit set to 1 masks its exception (no trap). See
 
 ### Reset state
 
-- PSW = `0080`: supervisor mode, external interrupts disabled, virtual
-  memory off, priority 0.
+- PSW = `0180`: supervisor mode, on the interrupt stack (IST set), external
+  interrupts disabled, virtual memory off, priority 0.
 - MCR = `03E0`: all floating-point exceptions masked, round to nearest.
 - Every other register is 0, so execution starts at `00:0000` syllable 0.
-  In particular IST is clear and ISSEL:ISP is `00:0000`: software must set
-  up the interrupt stack before the first trap or interrupt (see
-  [section 7](#the-interrupt-stack)).
+  The stack in use, SSEL:SP, starts at `00:0000`, so the first push goes to
+  `00:FFFF`. ISSEL:ISP is `00:0000` too; software must set it before it
+  first leaves the interrupt stack (see [Starting up](#starting-up)).
 - CPU 0 runs; the other CPUs stay halted (starting them is **not yet
   defined**).
 
@@ -476,8 +477,8 @@ stacks programs run on, as the HP 3000's Interrupt Control Stack was.
 
 The operating system must:
 
-- set ISSEL:ISP on every CPU before enabling interrupts or allowing a
-  trap, since at reset it is `00:0000`;
+- set ISSEL:ISP on every CPU before first leaving the interrupt stack,
+  since at reset it is `00:0000`;
 - keep the interrupt stack's pages **resident, writable and
   supervisor-only**, and large enough for the deepest nesting it allows
   (each entry takes 8 words: a 6-word interrupt record and 2 words of
@@ -488,6 +489,40 @@ The operating system must:
 
 How a task switch moves between interrupt-stack frames of different tasks
 is part of hardware multitasking, which is **not yet defined**.
+
+### Starting up
+
+A CPU starts on the interrupt stack (IST set), as if inside a handler. A trap
+or interrupt during start-up therefore pushes onto the stack in use, and
+ISSEL:ISP is not used until something clears IST. CGTR and the gate must
+still be ready, or a trap is a double fault.
+
+To start the first program, build an interrupt record whose PSW has IST
+clear, and return through it. RET uses the record at FP, and FP is set by a
+call, so call the start-up procedure first, leaving 3 words so that the
+6-word interrupt record can take the place of its 3-word activation record:
+
+```
+A1 7D             ADDSD -3
+C0 00 04          LDCW 0004
+42                CALLS            start-up continues at 00:0004
+```
+
+```
+C0 00 40          LDCW 0040
+A9                POPCGT           call gate table at virtual page 0040
+C1 00 00 00 02    LDCL 00020000
+AA                POPISP           the interrupt stack is below 02:0000
+A1 06             ADDSD 6          discard the activation record and the 3 words
+C0 00 00          LDCW 0           word 5: PSW: user mode, IST clear
+C0 00 00          LDCW 0           word 4: SSEL
+C0 80 00          LDCW 8000        word 3: SP
+C0 00 03          LDCW 3           word 2: CB = 0, CSEL = 03
+C0 00 00          LDCW 0           word 1: FP
+C0 01 00          LDCW 0100        word 0: PC
+C7                MKIR             the record is at FP
+40                RET              continue at 03:0100 in user mode
+```
 
 ### Interrupt records
 
@@ -582,7 +617,7 @@ multiprocessor models another CPU will be able to recover it.
 - **Exceptions**: when an operation raises exceptions, the first of IV, DZ,
   OV, UN, IN (in that order) is recorded in the MCR's last-exception field,
   masked or not; the field is left alone when nothing is raised, so
-  software clears it.
+  software clears it (LDCW `FFF8`, ANDMC).
   - If every raised exception is masked, the IEEE default result is
     delivered.
   - If any raised exception is unmasked, trap 10 (floating-point
@@ -666,6 +701,10 @@ instruction trap.
 | `95` | LSHL | | As ASHL, but a right shift fills with zeros |
 | `96` | ROTL | | Pop a signed rotate amount and rotate the next item down (left if positive, right if negative) |
 | `97` | ROTLC | | As ROTL, but through C: the value and C rotate together |
+| `98` | POPMC | | Pop a word into MCR |
+| `99` | PSHMC | | Push MCR as a word |
+| `9A` | ORMC | | Pop a word and OR it into MCR |
+| `9B` | ANDMC | | Pop a word and AND it into MCR |
 | `A0` | ADDS | | Pop a signed integer and add it to SP |
 | `A1` | ADDSD | disp | Add a displacement to SP |
 | `A2` | POPX | | Pop a word into IX, or a far pointer into ISEL:IX |
@@ -673,6 +712,14 @@ instruction trap.
 | `A4` | PSHX | | Push IX as a word |
 | `A5` | PSHXL | | Push ISEL:IX as a far pointer |
 | `A6` | PSHXS | | Push ISEL as a word |
+| `A8` | POPPD | | Pop a word into PDR. Privileged |
+| `A9` | POPCGT | | Pop a word into CGTR. Privileged |
+| `AA` | POPISP | | Pop a word into ISP, or a far pointer into ISSEL:ISP. Privileged |
+| `AB` | POPISPS | | Pop a word into ISSEL. Privileged |
+| `AC` | PSHPD | | Push PDR as a word. Privileged |
+| `AD` | PSHCGT | | Push CGTR as a word. Privileged |
+| `AE` | PSHISPL | | Push ISSEL:ISP as a far pointer. Privileged |
+| `AF` | PSHISPS | | Push ISSEL as a word. Privileged |
 | `C0` | LDCW | imm16 | Push a word constant |
 | `C1` | LDCL | imm32 | Push a double word constant |
 | `C2` | LDCSF | immF32 | Push a float32 constant |
@@ -999,6 +1046,48 @@ A2                POPX             ISEL:IX = 01:0300
 A2                POPX             restore it
 40                RET
 ```
+
+### Math control register (POPMC, PSHMC, ORMC, ANDMC)
+
+| Instruction | Stack (top first) | Operation |
+|---|---|---|
+| POPMC (`98`) | *word* → (nothing) | MCR = the word |
+| PSHMC (`99`) | (nothing) → *word* | Push MCR |
+| ORMC (`9A`) | *word* → (nothing) | MCR = MCR OR the word |
+| ANDMC (`9B`) | *word* → (nothing) | MCR = MCR AND the word |
+
+- Any type other than a word is a type error. None is privileged, and the PSW
+  flags are not changed. On a trap the stack and MCR are unchanged.
+- All 16 bits are moved as they are, reserved bits included.
+- Unmasking an exception affects later operations only: it does not trap for
+  one already recorded in the last-exception field.
+
+For example, `C0 00 18 9A` (LDCW 0018, ORMC) selects rounding toward zero, and
+`C0 FE FF 9B` (LDCW FEFF, ANDMC) makes a float division by zero trap.
+
+### Control registers (POPPD to PSHISPS)
+
+All of these are privileged: in user mode they raise trap 7, before anything
+else is checked.
+
+| Instruction | Stack (top first) | Operation |
+|---|---|---|
+| POPPD (`A8`) | *word* → (nothing) | PDR = the word's low 12 bits; flush the TLB |
+| POPCGT (`A9`) | *word* → (nothing) | CGTR = the word |
+| POPISP (`AA`) | *near pointer* → (nothing) | ISP = the word; ISSEL is not changed |
+| POPISP (`AA`) | *far pointer* → (nothing) | ISSEL:ISP = the pointer's low 24 bits |
+| POPISPS (`AB`) | *word* → (nothing) | ISSEL = the word's low byte |
+| PSHPD (`AC`) | (nothing) → *word* | Push PDR, zero-extended |
+| PSHCGT (`AD`) | (nothing) → *word* | Push CGTR |
+| PSHISPL (`AE`) | (nothing) → *far pointer* | Push ISSEL:ISP as a double word, its top 8 bits 0 |
+| PSHISPS (`AF`) | (nothing) → *word* | Push ISSEL, zero-extended |
+
+- Any other type is a type error. Flags are not changed, and on a trap the
+  stack and the registers are unchanged.
+- With virtual memory on, POPPD takes effect from the next instruction fetch,
+  so the code and stack in use must be mapped by the new directory too.
+- Changing ISSEL:ISP while on the interrupt stack does not move the stack in
+  use; the new value is used by the next entry with IST clear.
 
 ### Load Zero (LDZW to LDZEF)
 
@@ -1329,8 +1418,8 @@ unchanged.
 ## 11. Not yet defined
 
 - Instructions for:
-  - register access (PSW, MCR, PDP, CGTR, ISSEL:ISP, SP/FP/SSEL)
-  - TLB flushing
+  - direct access to PSW, SP, FP and SSEL
+  - TLB flushing on its own (POPPD flushes the whole TLB)
   - compare-and-swap
   - unsigned division (DIV and RMD are signed)
 - The format of the character slice.

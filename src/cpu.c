@@ -22,9 +22,11 @@ void cpu_initialize(cpu_t *cpu, int cpu_id)
 }
 
 /*
- * After reset a CPU is in supervisor mode with external interrupts disabled,
- * virtual memory off and priority 0; every other register is 0, so it starts
- * at 00:0000 byte 0. CPU 0 runs when the machine starts; the others stay
+ * After reset a CPU is in supervisor mode on the interrupt stack (IST set),
+ * with external interrupts disabled, virtual memory off and priority 0. Except
+ * for MCR every other register is 0, so it starts at 00:0000 byte 0. IST means
+ * a trap during start-up pushes onto the stack in use (SSEL:SP) instead of
+ * switching to ISSEL:ISP, which has not been set up yet. CPU 0 runs when the machine starts; the others stay
  * halted until something starts them (the mechanism is part of the ISA).
  */
 void cpu_reset(cpu_t *cpu)
@@ -36,12 +38,12 @@ void cpu_reset(cpu_t *cpu)
     cpu->stack_selector = 0;
     cpu->index = 0;
     cpu->index_selector = 0;
-    cpu->page_directory_pointer = 0;
+    cpu->page_directory_register = 0;
     cpu->math_control = MCR_ALL_EXCEPTIONS_MASKED; /* round to nearest even, no exception recorded */
     cpu->call_gate_table_page = 0;
     cpu->interrupt_stack_pointer = 0;
     cpu->interrupt_stack_selector = 0;
-    cpu_set_psw(cpu, PSW_SUPERVISOR);
+    cpu_set_psw(cpu, PSW_SUPERVISOR | PSW_INTERRUPT_STACK);
     cpu->current_task_context = NULL;
 
     cpu->instruction_address = 0;

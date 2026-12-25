@@ -295,7 +295,7 @@ def memory_cases():
 
     # The destination straddles two pages and the second is read-only.
     directory, table, present, read_only = 0x50, 0x51, 0x8000, 0x2000
-    setup = [f"d 0x{directory << 8:X} 0x{present | table:X}", f"d pdp 0x{directory:X}"]
+    setup = [f"d 0x{directory << 8:X} 0x{present | table:X}", f"d pdr 0x{directory:X}"]
     for page, rights in ((0x01, 0), (0x30, 0), (0x40, 0), (0x41, read_only), (0xFF, 0)):
         setup.append(f"d 0x{(table << 8) + page:X} 0x{present | rights | page:X}")
     address = 0x40FE
