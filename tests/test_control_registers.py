@@ -1,26 +1,27 @@
 """
 Tests for the instructions that move control registers: POPMC, PSHMC, ORMC
 and ANDMC (98-9B, unprivileged), POPSW, PSHSW, ORSW and ANDSW (9C-9F) and
-POPPD to PSHISPS (A8-AF, all privileged), and for the state after reset.
+FLSHPG to PSHISPS (A7-AF, all privileged), and for the state after reset.
 
 Each single-instruction case checks every register the group can change, SP,
 the flags, the next code address and the stack. The last cases are short
 programs: rounding and exception masks, starting a user program from reset
-as docs/ARCHITECTURE.md shows, holding off an interrupt, turning on paging and
-switching page directories.
+as docs/ARCHITECTURE.md shows, holding off an interrupt, turning on paging,
+switching page directories and what flushes the TLB.
 """
 
 from acr200 import *
 
 POPMC, PSHMC, ORMC, ANDMC = 0x98, 0x99, 0x9A, 0x9B
 POPSW, PSHSW, ORSW, ANDSW = 0x9C, 0x9D, 0x9E, 0x9F
+FLSHPG = 0xA7
 POPPD, POPCGT, POPISP, POPISPS, PSHPD, PSHCGT, PSHISPL, PSHISPS = range(0xA8, 0xB0)
 NAMES = {POPMC: "POPMC", PSHMC: "PSHMC", ORMC: "ORMC", ANDMC: "ANDMC",
-         POPSW: "POPSW", PSHSW: "PSHSW", ORSW: "ORSW", ANDSW: "ANDSW", POPPD: "POPPD", POPCGT: "POPCGT",
+         POPSW: "POPSW", PSHSW: "PSHSW", ORSW: "ORSW", ANDSW: "ANDSW", FLSHPG: "FLSHPG", POPPD: "POPPD", POPCGT: "POPCGT",
          POPISP: "POPISP", POPISPS: "POPISPS", PSHPD: "PSHPD", PSHCGT: "PSHCGT", PSHISPL: "PSHISPL",
          PSHISPS: "PSHISPS"}
-PRIVILEGED = [*range(0x9C, 0xA0), *range(0xA8, 0xB0)]
-WITH_OPERAND = (POPMC, ORMC, ANDMC, POPSW, ORSW, ANDSW, POPPD, POPCGT, POPISP, POPISPS)
+PRIVILEGED = [*range(0x9C, 0xA0), *range(0xA7, 0xB0)]
+WITH_OPERAND = (POPMC, ORMC, ANDMC, POPSW, ORSW, ANDSW, FLSHPG, POPPD, POPCGT, POPISP, POPISPS)
 
 MKIR, RET, CALLS, ADDSD, DIV, ILLEGAL = 0xC7, 0x40, 0x42, 0xA1, 0x92, 0x48
 LOAD_WORD_VIA_POINTER, STORE_VIA_POINTER = 0x18, 0x03
@@ -108,6 +109,7 @@ def single_instruction_cases():
                     for number in (0, 0x00ABCDEF, 0xFFFFFFFF, 0x12345678):  # the top 8 bits are ignored
                         cases.append((POPISP, double_word(number), None,
                                       {"isp": number & 0xFFFF, "issel": number >> 16 & 0xFF}))
+                    cases += [(FLSHPG, word(0x1234), None, {}), (FLSHPG, double_word(0xFFFFFFFF), None, {})]
                     # CB is 1 after the instruction, whatever the operand says.
                     old_psw = psw | flags | PSW_CODE_BYTE
                     for number in (0, 0x0080, 0x5181, 0xFFEF, 0x0010, 0xFFFF):
@@ -128,7 +130,7 @@ def single_instruction_cases():
     for opcode in NAMES:
         if operand_for(opcode) is None:
             continue
-        for value in wrong + ([] if opcode == POPISP else [double_word(1)]):
+        for value in wrong + ([] if opcode in (POPISP, FLSHPG) else [double_word(1)]):
             found.append(make_case(f"{NAMES[opcode]} tag {value.tag}", opcode, value, trap=TRAP_TYPE_ERROR))
     for opcode in PRIVILEGED:
         found.append(make_case(f"{NAMES[opcode]} in user mode", opcode, operand_for(opcode), trap=TRAP_PRIVILEGED,
@@ -301,7 +303,25 @@ def program_cases():
         + deposit_syllables(0x140, read + [OPCODE_HALT]) + ["d fp 0xFFF9"] + paging,
         {"sp": 0xFFFE, "psw": psw | PSW_CODE_BYTE if len(read) % 2 == 0 else psw},
         {0xFFFE: [(0xAAAA, TAG_WORD), (0xAAAA, TAG_WORD)]}))
-    # Nor does entering a handler: gate 2048 + 6, in the gate table at page 40, leads to 00:0140.
+    # FLSHPG: pages 5 and 6 are both cached and then remapped to page 31. Only the page the pointer
+    # names is translated again; page 45 shares page 5's slot in the emulator's TLB.
+    read_6 = push(double_word(0x600)) + [LOAD_WORD_VIA_POINTER]
+    remap_6 = push(word(PRESENT | 0x31), double_word(0x2106)) + [STORE_VIA_POINTER]
+    for name, pointer, selector, five, six in (
+            ("far pointer", double_word(0x500), 0, 0xBBBB, 0xDDDD),
+            ("far pointer into the page, top byte set", double_word(0xFF0005FF), 0, 0xBBBB, 0xDDDD),
+            ("near pointer", word(0x5A5), 0, 0xBBBB, 0xDDDD),
+            ("near pointer in another segment", word(0x500), 1, 0xAAAA, 0xDDDD),
+            ("the other page", word(0x600), 0, 0xAAAA, 0xBBBB),
+            ("a page that is not present", double_word(0x4500), 0, 0xAAAA, 0xDDDD)):
+        cases.append(session_case(
+            f"FLSHPG {name}",
+            setup + [f"d 0x2106 0x{PRESENT | 0x32:X}", "d 0x3200 0xDDDD", f"d isel {selector}"]
+            + deposit_syllables(PROGRAM_ADDRESS, read + read_6 + remap + remap_6 + push(pointer) + [FLSHPG] + read
+                                + read_6 + [OPCODE_HALT]) + paging,
+            {"sp": 0xFFFC, "pdr": 0x20},
+            {0xFFFC: [(number, TAG_WORD) for number in (six, five, 0xDDDD, 0xAAAA)]}))
+    # Entering a handler does not flush the TLB either: gate 2048 + 6, in the gate table at page 40, leads to 00:0140.
     gate = 0x4000 + 2 * (2048 + TRAP_ILLEGAL_INSTRUCTION)
     gate_page = gate >> 8
     cases.append(session_case(

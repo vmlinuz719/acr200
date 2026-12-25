@@ -290,6 +290,7 @@
     PSHX  => 0xa4
     PSHXL => 0xa5
     PSHXS => 0xa6
+    FLSHPG => 0xa7
     POPPD   => 0xa8
     POPCGT  => 0xa9
     POPISP  => 0xaa

@@ -113,7 +113,7 @@ prints a summary line; `make test` fails if any case does. A single suite runs w
 | `test_records.py` | SPLTR, MKR and MKIR: round trips, returning through a made record, type errors, privilege, faults |
 | `test_stack_pointer.py` | ADDS and ADDSD: amounts, wrapping, type errors, locals in a procedure |
 | `test_index_register.py` | POPX, POPXS, PSHX, PSHXL and PSHXS: every type, faults, flags, saving and moving ISEL:IX |
-| `test_control_registers.py` | The MCR, PSW, PDR, CGTR and ISSEL:ISP instructions (`98`-`9F`, `A8`-`AF`): every type, privilege, faults, the reset state, rounding and masks, starting a user program, holding off an interrupt, turning on paging, switching page directories |
+| `test_control_registers.py` | The MCR, PSW, PDR, CGTR and ISSEL:ISP instructions (`98`-`9F`, `A8`-`AF`) and FLSHPG: every type, privilege, faults, the reset state, rounding and masks, starting a user program, holding off an interrupt, turning on paging, switching page directories, what flushes the TLB |
 | `test_loader.py` | `loadb` and `loads`: byte order, odd lengths, S19/S28/S37, malformed files, memory limits |
 | `test_assembler.py` | `asm/acr200.asm`: every instruction and operand form, float constants, errors, the examples. Skipped unless customasm is on the PATH or named by `CUSTOMASM` |
 | `test_interrupt_stack.py` | Traps (including divide by zero), system calls, hardware interrupts, nested traps and double faults |

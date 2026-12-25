@@ -72,10 +72,11 @@ number):
 
 Each CPU caches translations in a TLB. The TLB is not kept coherent with
 memory: software must flush it after changing page tables. POPPD flushes the
-whole TLB, even if it leaves PDR as it was. Apart from a reset, nothing else
-does: entering or leaving a handler does not, and neither does changing VME,
-so translations cached before virtual memory was turned off are used again
-once it is back on. A separate flush instruction is **not yet defined**.
+whole TLB, even if it leaves PDR as it was, and FLSHPG invalidates the entry
+for one page. Apart from a reset, nothing else flushes anything: entering or
+leaving a handler does not, and neither does changing VME, so translations
+cached before virtual memory was turned off are used again once it is back
+on. Both instructions affect only the CPU that executes them.
 
 ## 3. Registers
 
@@ -719,6 +720,7 @@ instruction trap.
 | `A4` | PSHX | | Push IX as a word |
 | `A5` | PSHXL | | Push ISEL:IX as a far pointer |
 | `A6` | PSHXS | | Push ISEL as a word |
+| `A7` | FLSHPG | | Pop a near or far pointer and invalidate the TLB entry for its page. Privileged |
 | `A8` | POPPD | | Pop a word into PDR. Privileged |
 | `A9` | POPCGT | | Pop a word into CGTR. Privileged |
 | `AA` | POPISP | | Pop a word into ISP, or a far pointer into ISSEL:ISP. Privileged |
@@ -1095,7 +1097,7 @@ else is checked.
   interrupt that was held off can be taken before that instruction.
 - After a change of VME the next instruction is fetched, and the stack used,
   through the new translation, so both should be mapped to the same addresses.
-  Changing VME does not flush the TLB; use POPPD if the page tables have
+  Changing VME does not flush the TLB; use POPPD or FLSHPG if the page tables have
   changed.
 - Clearing SVE continues in user mode at the next instruction, on the same
   stack. To start or resume a program, use RET, which changes the address,
@@ -1134,6 +1136,27 @@ else is checked.
   so the code and stack in use must be mapped by the new directory too.
 - Changing ISSEL:ISP while on the interrupt stack does not move the stack in
   use; the new value is used by the next entry with IST clear.
+
+### Flush Page (FLSHPG)
+
+FLSHPG (`A7`) pops a near pointer (a word, relative to ISEL) or a far pointer
+(a double word, its top 8 bits ignored) and invalidates the TLB entry for the
+page it points into; any address in the page will do. The next access to that
+page reads the page tables again.
+
+- The address is not translated: the page need not be present, and it is not
+  an error if the TLB has no entry for it.
+- It affects only the TLB of the CPU that executes it.
+- It is **privileged**: in user mode it raises trap 7, before anything else is
+  checked. Any other type is a type error. Flags are not changed, and on a
+  trap nothing is changed.
+
+After changing the page table entry for the page at 01:2300:
+
+```
+C1 23 00 00 01    LDCL 00012300
+A7                FLSHPG
+```
 
 ### Load Zero (LDZW to LDZEF)
 
@@ -1465,7 +1488,6 @@ unchanged.
 
 - Instructions for:
   - loading SP, FP and SSEL directly
-  - TLB flushing on its own (POPPD flushes the whole TLB)
   - compare-and-swap
   - unsigned division (DIV and RMD are signed)
 - The format of the character slice.

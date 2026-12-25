@@ -61,6 +61,7 @@
  *   A4     PSHX    push IX as a word
  *   A5     PSHXL   push ISEL:IX as a far pointer
  *   A6     PSHXS   push ISEL as a word
+ *   A7     FLSHPG  pop a pointer and invalidate the TLB entry for its page (privileged)
  *   A8     POPPD   pop a word into PDR (privileged)
  *   A9     POPCGT  pop a word into CGTR (privileged)
  *   AA     POPISP  pop a word into ISP, or a far pointer into ISSEL:ISP (privileged)
@@ -156,6 +157,7 @@
 #define OPCODE_PSHX  0xA4
 #define OPCODE_PSHXL 0xA5
 #define OPCODE_PSHXS 0xA6
+#define OPCODE_FLSHPG 0xA7
 #define OPCODE_POPPD   0xA8
 #define OPCODE_POPCGT  0xA9
 #define OPCODE_POPISP  0xAA
@@ -2148,7 +2150,7 @@ static cpu_step_result_t execute_push_math_control(cpu_t *cpu, uint8_t opcode)
  * The first three leave CB alone, because it is part of the address of the
  * next instruction. Every other bit is written as given, N, Z, V and C and
  * reserved bits included. The new mode, priority, EIE and VME apply from the
- * next instruction on. Changing VME does not flush the TLB (POPPD does).
+ * next instruction on. Changing VME does not flush the TLB (POPPD and FLSHPG do).
  */
 
 static cpu_step_result_t execute_change_status_word(cpu_t *cpu, uint8_t opcode)
@@ -2190,6 +2192,35 @@ static cpu_step_result_t execute_push_status_word(cpu_t *cpu, uint8_t opcode)
     if (!cpu_push_value(cpu, &psw, 1, TAG_WORD, &trap)) {
         return isa_take_trap(cpu, trap);
     }
+    return STEP_CONTINUE;
+}
+
+/* ---- Flush Page (A7) ----------------------------------------------------------
+ *
+ * FLSHPG pops a near pointer (a word, relative to ISEL) or a far pointer (a
+ * double word, top 8 bits ignored) and invalidates this CPU's TLB entry for
+ * the page it points into, if there is one. The address is not translated, so
+ * the page need not be present. Any other type is a type error. Privileged,
+ * which is checked first. Flags are not changed; on a trap nothing is changed.
+ */
+static cpu_step_result_t execute_flush_page(cpu_t *cpu, uint8_t opcode)
+{
+    (void)opcode;
+    stack_value_t pointer;
+    trap_t trap;
+    if (!cpu_psw_flag(cpu, PSW_SUPERVISOR)) {
+        return raise_trap(cpu, TRAP_PRIVILEGED_INSTRUCTION);
+    }
+    if (!cpu_read_stack_value(cpu, 0, pointer.words, &pointer.word_count, &pointer.tag, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    if (!is_integer_type(pointer.tag)) {
+        return raise_type_error(cpu);
+    }
+
+    /* Nothing below can trap. */
+    cpu->stack_pointer = (word_t)(cpu->stack_pointer + pointer.word_count);
+    mmu_flush_tlb_entry(cpu, pointer_address(cpu, &pointer));
     return STEP_CONTINUE;
 }
 
@@ -2950,6 +2981,7 @@ void isa_initialize(void)
     opcode_table[OPCODE_PSHX] = execute_push_index;
     opcode_table[OPCODE_PSHXL] = execute_push_index;
     opcode_table[OPCODE_PSHXS] = execute_push_index;
+    opcode_table[OPCODE_FLSHPG] = execute_flush_page;
     opcode_table[OPCODE_POPPD] = execute_pop_control_register;
     opcode_table[OPCODE_POPCGT] = execute_pop_control_register;
     opcode_table[OPCODE_POPISP] = execute_pop_control_register;
