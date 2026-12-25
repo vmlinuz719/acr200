@@ -277,6 +277,11 @@
     ROTL  => 0x96
     ROTLC => 0x97
     ADDS  => 0xa0
+    POPX  => 0xa2
+    POPXS => 0xa3
+    PSHX  => 0xa4
+    PSHXL => 0xa5
+    PSHXS => 0xa6
     SPLTR => 0xc5
     MKR   => 0xc6
     MKIR  => 0xc7

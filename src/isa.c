@@ -48,6 +48,11 @@
  *   97     ROTLC   pop a rotate amount and rotate the next item down through C
  *   A0     ADDS    pop a signed word count and add it to SP
  *   A1     ADDSD   add a displacement (as in ST, in words) to SP
+ *   A2     POPX    pop a word into IX, or a far pointer into ISEL:IX
+ *   A3     POPXS   pop a word into ISEL
+ *   A4     PSHX    push IX as a word
+ *   A5     PSHXL   push ISEL:IX as a far pointer
+ *   A6     PSHXS   push ISEL as a word
  *   C0     LDCW    push an inline word constant             tag word
  *   C1     LDCL    push an inline double word constant      tag double word
  *   C2     LDCSF   push an inline IEEE binary32 constant    tag float32
@@ -122,6 +127,11 @@
 #define OPCODE_ROTLC 0x97
 #define OPCODE_ADDS  0xA0
 #define OPCODE_ADDSD 0xA1
+#define OPCODE_POPX  0xA2
+#define OPCODE_POPXS 0xA3
+#define OPCODE_PSHX  0xA4
+#define OPCODE_PSHXL 0xA5
+#define OPCODE_PSHXS 0xA6
 #define OPCODE_LDCW  0xC0
 #define OPCODE_LDCL  0xC1
 #define OPCODE_LDCSF 0xC2
@@ -2007,6 +2017,58 @@ static cpu_step_result_t execute_jump(cpu_t *cpu, uint8_t opcode)
     return STEP_CONTINUE;
 }
 
+/* ---- Index register (A2-A6) ---------------------------------------------------
+ *
+ * POPX pops a near pointer (a word) into IX, leaving ISEL alone, or a far
+ * pointer (a double word, top 8 bits ignored) into ISEL:IX. POPXS pops a
+ * word into ISEL, ignoring its high byte. PSHX, PSHXL and PSHXS push IX,
+ * ISEL:IX and ISEL. Any other type is a type error. Flags are not changed;
+ * on a trap neither the stack nor the registers are changed.
+ */
+
+static cpu_step_result_t execute_pop_index(cpu_t *cpu, uint8_t opcode)
+{
+    stack_value_t value;
+    trap_t trap;
+    if (!cpu_read_stack_value(cpu, 0, value.words, &value.word_count, &value.tag, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    if (value.tag != TAG_WORD && !(value.tag == TAG_DOUBLE_WORD && opcode == OPCODE_POPX)) {
+        return raise_type_error(cpu);
+    }
+
+    /* Nothing below can trap. */
+    cpu->stack_pointer = (word_t)(cpu->stack_pointer + value.word_count);
+    if (opcode == OPCODE_POPXS) {
+        cpu->index_selector = (uint8_t)(value.words[0] & 0xFFu);
+        return STEP_CONTINUE;
+    }
+    cpu->index = value.words[0];
+    if (value.tag == TAG_DOUBLE_WORD) {
+        cpu->index_selector = (uint8_t)(value.words[1] & 0xFFu);
+    }
+    return STEP_CONTINUE;
+}
+
+static cpu_step_result_t execute_push_index(cpu_t *cpu, uint8_t opcode)
+{
+    word_t words[2] = { cpu->index, cpu->index_selector };
+    unsigned word_count = 1;
+    word_tag_t tag = TAG_WORD;
+    if (opcode == OPCODE_PSHXL) {
+        word_count = 2;
+        tag = TAG_DOUBLE_WORD;
+    } else if (opcode == OPCODE_PSHXS) {
+        words[0] = cpu->index_selector;
+    }
+
+    trap_t trap;
+    if (!cpu_push_value(cpu, words, word_count, tag, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    return STEP_CONTINUE;
+}
+
 /* ---- Relative branches (50, 52-5D) --------------------------------------------
  *
  * A branch is the opcode followed by a displacement in the same encoding as
@@ -2667,6 +2729,11 @@ void isa_initialize(void)
 
     opcode_table[OPCODE_ADDS] = execute_add_to_stack_pointer;
     opcode_table[OPCODE_ADDSD] = execute_add_displacement_to_stack_pointer;
+    opcode_table[OPCODE_POPX] = execute_pop_index;
+    opcode_table[OPCODE_POPXS] = execute_pop_index;
+    opcode_table[OPCODE_PSHX] = execute_push_index;
+    opcode_table[OPCODE_PSHXL] = execute_push_index;
+    opcode_table[OPCODE_PSHXS] = execute_push_index;
 
     opcode_table[OPCODE_LDCW] = execute_load_constant;
     opcode_table[OPCODE_LDCL] = execute_load_constant;

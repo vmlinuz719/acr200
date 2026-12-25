@@ -99,7 +99,7 @@ instruction is **not yet defined**).
   CSEL, and so do relative branch targets. `FF:FFFF` wraps to `00:0000`.
 - ISEL:IX acts as one 24-bit register for index arithmetic. IX and ISEL can
   also be pushed and popped separately as words, or together as a double
-  word (the instructions are **not yet defined**).
+  word (see [index register](#index-register-popx-popxs-pshx-pshxl-pshxs)).
 
 **Code addresses**: CSEL:PC names a word and the PSW's CB bit picks the
 syllable. Relative branches can target any syllable; absolute jumps and
@@ -668,6 +668,11 @@ instruction trap.
 | `97` | ROTLC | | As ROTL, but through C: the value and C rotate together |
 | `A0` | ADDS | | Pop a signed integer and add it to SP |
 | `A1` | ADDSD | disp | Add a displacement to SP |
+| `A2` | POPX | | Pop a word into IX, or a far pointer into ISEL:IX |
+| `A3` | POPXS | | Pop a word into ISEL |
+| `A4` | PSHX | | Push IX as a word |
+| `A5` | PSHXL | | Push ISEL:IX as a far pointer |
+| `A6` | PSHXS | | Push ISEL as a word |
 | `C0` | LDCW | imm16 | Push a word constant |
 | `C1` | LDCL | imm32 | Push a double word constant |
 | `C2` | LDCSF | immF32 | Push a float32 constant |
@@ -960,6 +965,39 @@ C0 00 07    LDCW 7
 04 7F       ST FP-1      initialise one of them
 ...
 40          RET
+```
+
+### Index register (POPX, POPXS, PSHX, PSHXL, PSHXS)
+
+| Instruction | Stack (top first) | Operation |
+|---|---|---|
+| POPX (`A2`) | *near pointer* → (nothing) | IX = the word; ISEL is not changed |
+| POPX (`A2`) | *far pointer* → (nothing) | ISEL:IX = the pointer's low 24 bits |
+| POPXS (`A3`) | *word* → (nothing) | ISEL = the word's low byte |
+| PSHX (`A4`) | (nothing) → *word* | Push IX |
+| PSHXL (`A5`) | (nothing) → *far pointer* | Push ISEL:IX as a double word, its top 8 bits 0 |
+| PSHXS (`A6`) | (nothing) → *word* | Push ISEL, zero-extended |
+
+- POPX goes by the type on the stack, as CALLS and JMP do. Any type other
+  than a word or a double word is a type error; for POPXS, so is a double
+  word.
+- None is privileged, and flags are not changed. On a trap the stack, IX and
+  ISEL are unchanged.
+- LDA then POPX adds to ISEL:IX: `4E 04 A2` (LDA IX+4, POPX) moves it on by
+  4 words, carrying into ISEL.
+
+A procedure that uses the index register can keep its caller's value on the
+stack:
+
+```
+A5                PSHXL            save the caller's ISEL:IX, at FP-2
+C1 03 00 00 01    LDCL 010300
+A2                POPX             ISEL:IX = 01:0300
+30 02             LDW IX+2         the word at 01:0302
+...
+21 7E             LDL FP-2
+A2                POPX             restore it
+40                RET
 ```
 
 ### Load Zero (LDZW to LDZEF)
@@ -1291,7 +1329,7 @@ unchanged.
 ## 11. Not yet defined
 
 - Instructions for:
-  - register access (PSW, MCR, PDP, CGTR, ISSEL:ISP, IX/ISEL, SP/FP/SSEL)
+  - register access (PSW, MCR, PDP, CGTR, ISSEL:ISP, SP/FP/SSEL)
   - TLB flushing
   - compare-and-swap
   - unsigned division (DIV and RMD are signed)

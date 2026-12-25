@@ -61,6 +61,8 @@ operands are:
 - **customasm counts in syllables**: a label's value is twice its word
   address, and offsets inside `[label+2]` or `&label+2` are syllables too,
   so those name the next word. Displacements such as `FP+4` are in words.
+- To address data relative to IX, subtract word addresses: after `LDCL &table`
+  and `POPX`, `LDW IX+word(entry)-word(table)` loads the word at `entry`.
 - Put `#align 16` before procedures that are called and before data; a
   misaligned `&label`, `[label]` or `DW` is an error. A `[label]` further
   on in the program needs the `#align 16` even if it would happen to be
@@ -110,6 +112,7 @@ prints a summary line; `make test` fails if any case does. A single suite runs w
 | `test_collatz.py` | The example in `examples/collatz.ini`, for every n from 0 to 65535 |
 | `test_records.py` | SPLTR, MKR and MKIR: round trips, returning through a made record, type errors, privilege, faults |
 | `test_stack_pointer.py` | ADDS and ADDSD: amounts, wrapping, type errors, locals in a procedure |
+| `test_index_register.py` | POPX, POPXS, PSHX, PSHXL and PSHXS: every type, faults, flags, saving and moving ISEL:IX |
 | `test_loader.py` | `loadb` and `loads`: byte order, odd lengths, S19/S28/S37, malformed files, memory limits |
 | `test_assembler.py` | `asm/acr200.asm`: every instruction and operand form, float constants, errors, the examples. Skipped unless customasm is on the PATH or named by `CUSTOMASM` |
 | `test_interrupt_stack.py` | Traps (including divide by zero), system calls, hardware interrupts, nested traps and double faults |
