@@ -24,7 +24,7 @@ offset  bytes            instruction                  stack (top first)
    0    D1               LDZL             ; a = 0     [a]
    1    D1               LDZL                         [0, a]
    2    82               INC              ; b = 1     [b, a]
-   3    20 03            LD.W  FP+3       ; n
+   3    20 03            LDW   FP+3       ; n
    5    86               TST
    6    56 08            BLEQ  done       ; +8: return 0 if n <= 0
 loop:

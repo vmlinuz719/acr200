@@ -158,8 +158,8 @@ def scenarios():
 
     # A system call (CALLF 2080) with one argument, 5, returning 6 in the slot the caller
     # reserved. The handler finds the caller's stack through the record's old SSEL:SP:
-    #   LD.L FP+3; LD.W via pointer (the argument); INC;
-    #   LD.L FP+3; LDCW 1; ADD (pointer to the result slot); ST via pointer; RETDL 0
+    #   LDL FP+3; LDW via pointer (the argument); INC;
+    #   LDL FP+3; LDCW 1; ADD (pointer to the result slot); ST via pointer; RETDL 0
     old_stack_pointer = [OPCODE_LOAD_DOUBLE_WORD_FROM_FRAME, 3]
     system_call_handler = (old_stack_pointer + [OPCODE_LOAD_WORD_VIA_POINTER, OPCODE_INCREMENT]
                            + old_stack_pointer + word(1).push_syllables()

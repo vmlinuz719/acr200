@@ -398,10 +398,10 @@ at FP+3 as a far pointer:
 caller (user mode):  D0          LDZW         reserve a word result
                      C0 00 05    LDCW 5       the argument
                      F8 20       CALLF 2080   a privileged gate with P and C set
-callee:              21 03       LD.L FP+3    the caller's SSEL:SP (far pointer)
-                     18          LD.W via it  the argument
+callee:              21 03       LDL  FP+3    the caller's SSEL:SP (far pointer)
+                     18          LDW  via it  the argument
                      82          INC
-                     21 03       LD.L FP+3
+                     21 03       LDL  FP+3
                      C0 00 01    LDCW 1
                      8A          ADD          far pointer to the result slot
                      03          ST via it
@@ -630,7 +630,7 @@ instruction trap.
 |---|---|---|---|
 | `00` | HLT | | Halt this CPU. Privileged: in user mode it raises trap 7 |
 | `01`-`07` | ST | mode, disp | Pop a value and store it; the low 3 bits select the addressing mode |
-| `08`-`3F` | LD | mode, type, disp | Typed load: `00mmmttt` (mode 1-7, type 0-4 or 6) |
+| `08`-`3F` | LDW, LDL, LDSF, LDDF, LDEF, LDPS | mode, disp | Typed load (LD): `00mmmttt` (mode 1-7, type 0-4 or 6) |
 | `40` | RET | | Return through the activation record at FP ([section 6](#ret-and-retdl-imm8)) |
 | `41` | RETDL | imm8 | RET, then remove imm8 + 1 more words |
 | `42` | CALLS | | Pop a word or far pointer and call that procedure ([section 6](#calls)) |
@@ -758,16 +758,16 @@ The loads are opcodes `00mmmttt` (bits from the MSB): the addressing mode
 *mmm* (1-7) in bits 2-4 and the type *ttt* in bits 5-7, coded as for Load
 Constant:
 
-| ttt | Type | Words |
-|---|---|---|
-| 0 | word | 1 |
-| 1 | double word | 2 |
-| 2 | float32 | 2 |
-| 3 | float64 | 4 |
-| 4 | float80 | 5 |
-| 5 | reserved (illegal instruction) | |
-| 6 | packed BCD slice | 2 |
-| 7 | reserved (illegal instruction) | |
+| ttt | Mnemonic | Type | Words |
+|---|---|---|---|
+| 0 | LDW | word | 1 |
+| 1 | LDL | double word | 2 |
+| 2 | LDSF | float32 | 2 |
+| 3 | LDDF | float64 | 4 |
+| 4 | LDEF | float80 | 5 |
+| 5 | | reserved (illegal instruction) | |
+| 6 | LDPS | packed BCD slice | 2 |
+| 7 | | reserved (illegal instruction) | |
 
 So `08`-`0F` are mode 1, `10`-`17` mode 2, and so on up to `38`-`3F` for
 mode 7. (Mode 0 of this group is HLT and ST.)

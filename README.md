@@ -26,6 +26,53 @@ The configuration file is executed like `do <file>`, then commands are read
 from the prompt. Type `help` for the command list. While the machine runs,
 keystrokes go to the console TTY; **Ctrl-E** returns to the prompt.
 
+## Assembler
+
+`asm/acr200.asm` defines the instruction set for
+[customasm](https://github.com/hlorenzi/customasm), an assembler for
+user-defined instruction sets (Apache License 2.0; not included). Install
+version 0.14 or later from its releases page, or with
+`cargo install --git https://github.com/hlorenzi/customasm --tag v0.14.2`. Then
+
+    customasm examples/fib.asm -f binary -o fib.bin
+
+writes an image starting at address 0, for the emulator's
+`loadb fib.bin` and `run 0x100`. `-f annotated -p` prints a listing instead,
+and `-f symbols -p` the labels. A program starts with
+
+```
+#include "../asm/acr200.asm"    ; relative to the source file
+#addr at(0x100)                 ; continue at word address 0100
+```
+
+Mnemonics are those of [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). The
+operands are:
+
+| Instruction | Operands |
+|---|---|
+| `ST`, `LDW`, `LDL`, `LDSF`, `LDDF`, `LDEF`, `LDPS`, `LDA` | `(IX)+` (`(IX)` for LDA), `IX[TOS]` (popped index), `(TOS)` (popped pointer), `FP+4`, `SP-2`, `IX+100`, `[label]` (PC-relative) |
+| `BR`, `BEQL`, ... | A label |
+| `SOBGTR`, `AOBLEQ` | Counter and label: `SOBGTR FP+3, loop` |
+| `LDCW`, `LDCL` | A number, or `&label` for a label's word address (`LDCW` takes its low 16 bits) |
+| `LDCSF`, `LDCDF`, `LDCEF` | A decimal number in quotes, correctly rounded: `LDCDF "-1.5e-3"`; or a bit pattern: `LDCSF bits 0x7fc00000` |
+| `RETDL`, `CALLF`, `ADDSD` | A number: `RETDL 0`, `CALLF 2080`, `ADDSD -4` |
+| `DW`, `DL`, `DSF`, `DDF`, `DEF` | Constants in memory, with the operands of `LDCW` to `LDCEF`; one per line, word-aligned |
+
+- **customasm counts in syllables**: a label's value is twice its word
+  address, and offsets inside `[label+2]` or `&label+2` are syllables too,
+  so those name the next word. Displacements such as `FP+4` are in words.
+- Put `#align 16` before procedures that are called and before data; a
+  misaligned `&label`, `[label]` or `DW` is an error. A `[label]` further
+  on in the program needs the `#align 16` even if it would happen to be
+  aligned without it; otherwise customasm may report that it is misaligned
+  or that the encoding "did not converge".
+- The shorter displacement is chosen automatically, except that a forward
+  distance of exactly 63 may get the longer one.
+- Labels starting with `.` are local to the label before them. Numbers are
+  decimal unless written `0x..`. See
+  [customasm's documentation](https://github.com/hlorenzi/customasm/wiki)
+  for its directives (`#d`, `#res`, `#fn`, `#if`, ...).
+
 ## Loading programs
 
 | Command | File |
@@ -64,6 +111,7 @@ prints a summary line; `make test` fails if any case does. A single suite runs w
 | `test_records.py` | SPLTR, MKR and MKIR: round trips, returning through a made record, type errors, privilege, faults |
 | `test_stack_pointer.py` | ADDS and ADDSD: amounts, wrapping, type errors, locals in a procedure |
 | `test_loader.py` | `loadb` and `loads`: byte order, odd lengths, S19/S28/S37, malformed files, memory limits |
+| `test_assembler.py` | `asm/acr200.asm`: every instruction and operand form, float constants, errors, the examples. Skipped unless customasm is on the PATH or named by `CUSTOMASM` |
 | `test_interrupt_stack.py` | Traps (including divide by zero), system calls, hardware interrupts, nested traps and double faults |
 
 `tests/acr200.py` holds the shared helpers: typed values, program building,
@@ -91,6 +139,7 @@ running the emulator and parsing what it prints.
 | `src/loader.c` | Loading raw binary and Motorola S-record files into memory |
 | `src/util.c` | Small helpers shared by the console and the devices |
 | `src/devices/` | Console TTY, real-time clock, block disk |
+| `asm/acr200.asm` | The instruction set for the customasm assembler |
 
 ## Architecture
 
@@ -99,9 +148,10 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 ## Examples
 
 - [examples/fib.md](examples/fib.md): a Fibonacci procedure, runnable with
-  `./acr200 examples/fib.ini`.
+  `./acr200 examples/fib.ini` (source: `examples/fib.asm`).
 - [examples/collatz.md](examples/collatz.md): counts the Collatz steps from
-  an unsigned word to 1, runnable with `./acr200 examples/collatz.ini`.
+  an unsigned word to 1, runnable with `./acr200 examples/collatz.ini`
+  (source: `examples/collatz.asm`).
 
 ## Emulator notes
 

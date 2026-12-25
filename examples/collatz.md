@@ -41,7 +41,7 @@ a branch distance of 0 AOBLEQ is a 3-byte "add 1 to a word in the frame".
 
 ```
 offset  bytes            instruction                  stack (top first)
-   0    20 03            LD.W  FP+3        ; n        [n]
+   0    20 03            LDW   FP+3        ; n        [n]
    2    CB               CVTLU             ; unsigned double word
    3    D0               LDZW
    4    04 04            ST    FP+4        ; count = 0, in the result slot
