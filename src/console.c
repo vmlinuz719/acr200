@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include "device.h"
+#include "loader.h"
 #include "machine.h"
 #include "memory.h"
 #include "mmu.h"
@@ -565,6 +566,30 @@ static bool command_load(int argument_count, char **arguments)
     return succeeded;
 }
 
+/* loadb <file> [address]: raw bytes, high byte of each word first. */
+static bool command_load_binary(int argument_count, char **arguments)
+{
+    if (argument_count < 2 || argument_count > 3) {
+        fprintf(stderr, "Usage: loadb <file> [physical address]\n");
+        return false;
+    }
+    physical_address_t address = 0;
+    if (argument_count == 3 && !parse_physical_address(arguments[2], &address)) {
+        return false;
+    }
+    return load_binary_file(arguments[1], address);
+}
+
+/* loads <file>: Motorola S-records, which carry their own (byte) addresses. */
+static bool command_load_s_records(int argument_count, char **arguments)
+{
+    if (argument_count != 2) {
+        fprintf(stderr, "Usage: loads <file>\n");
+        return false;
+    }
+    return load_s_record_file(arguments[1]);
+}
+
 static bool set_cpu_options(int argument_count, char **arguments)
 {
     for (int index = 2; index < argument_count; index++) {
@@ -821,6 +846,8 @@ static const command_t commands[] = {
     { "go",      command_go,      "go [code address]",                       "continue running (CPU 0 at the address if given)" },
     { "help",    command_help,    "help",                                    "list commands" },
     { "load",    command_load,    "load <file> [address]",                   "load raw little-endian words into physical memory" },
+    { "loadb",   command_load_binary, "loadb <file> [address]",              "load raw bytes, high byte of each word first" },
+    { "loads",   command_load_s_records, "loads <file>",                     "load Motorola S-records (byte addresses)" },
     { "nobreak", command_nobreak, "nobreak <code address>... | nobreak all", "remove breakpoints" },
     { "quit",    command_exit,    "quit",                                    "leave the emulator" },
     { "run",     command_run,     "run [code address]",                      "reset, then run CPU 0 from the address (default 0)" },

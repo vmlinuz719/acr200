@@ -178,7 +178,7 @@ the following words of a multi-word value are tagged 15 (invalid).
 - A load (LD) ignores the tags in memory: the instruction says which type
   to read, and the value is pushed with that type. Memory tags cannot be
   trusted, because words written from outside the CPU are tagged 0: by DMA,
-  by the console's `load`, and by its `deposit` unless it is given a
+  by the console's `load`, `loadb` and `loads`, and by its `deposit` unless it is given a
   `tag=`.
 
 **Pointers**

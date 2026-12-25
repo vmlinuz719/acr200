@@ -26,6 +26,21 @@ The configuration file is executed like `do <file>`, then commands are read
 from the prompt. Type `help` for the command list. While the machine runs,
 keystrokes go to the console TTY; **Ctrl-E** returns to the prompt.
 
+## Loading programs
+
+| Command | File |
+|---------|------|
+| `loadb <file> [address]` | Raw bytes in code order: the first byte is the high byte (first syllable) of the word at the address (default 0) |
+| `loads <file>` | Motorola S-records (S19, S28 or S37) |
+| `load <file> [address]` | Raw words, **low** byte first |
+
+Addresses on the command line are physical word addresses. S-records hold
+**byte** addresses, so the word at `0300` is at S-record address `0600`; a
+word that is only half covered keeps its other byte. The start address in an
+S-record file is printed but not used: start the program with `run <address>`.
+`loadb` and `loads` check the whole file first and leave memory unchanged if
+anything is wrong. Everything loaded is tagged 0 (word).
+
 ## Testing
 
     make test
@@ -48,6 +63,7 @@ prints a summary line; `make test` fails if any case does. A single suite runs w
 | `test_collatz.py` | The example in `examples/collatz.ini`, for every n from 0 to 65535 |
 | `test_records.py` | SPLTR, MKR and MKIR: round trips, returning through a made record, type errors, privilege, faults |
 | `test_stack_pointer.py` | ADDS and ADDSD: amounts, wrapping, type errors, locals in a procedure |
+| `test_loader.py` | `loadb` and `loads`: byte order, odd lengths, S19/S28/S37, malformed files, memory limits |
 | `test_interrupt_stack.py` | Traps (including divide by zero), system calls, hardware interrupts, nested traps and double faults |
 
 `tests/acr200.py` holds the shared helpers: typed values, program building,
@@ -72,6 +88,7 @@ running the emulator and parsing what it prints.
 | `src/device.c` | Common device interface, registry, I/O page map, device threads |
 | `src/machine.c` | The machine as a whole: run/stop control, breakpoints |
 | `src/console.c` | simh-style command interpreter, terminal handling |
+| `src/loader.c` | Loading raw binary and Motorola S-record files into memory |
 | `src/util.c` | Small helpers shared by the console and the devices |
 | `src/devices/` | Console TTY, real-time clock, block disk |
 

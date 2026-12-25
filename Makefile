@@ -39,6 +39,7 @@ build/float80_multiply_add.o: CFLAGS += -I$(SOFTFLOAT_DIR)/source/$(SOFTFLOAT_SP
 SOURCES = \
 	src/main.c \
 	src/console.c \
+	src/loader.c \
 	src/machine.c \
 	src/cpu.c \
 	src/isa.c \
