@@ -301,8 +301,6 @@ static cpu_step_result_t return_through_frame(cpu_t *cpu, unsigned argument_word
         cpu->code_selector = interrupt_record.return_code_selector;
         cpu->program_counter = interrupt_record.return_program_counter;
         cpu_set_psw_flag(cpu, PSW_CODE_BYTE, interrupt_record.return_code_byte);
-        /* The PSW may have changed VME or privilege; drop cached translations. */
-        mmu_flush_tlb(cpu);
         return STEP_CONTINUE;
     }
     if (type_tag != TAG_ACTIVATION_RECORD) {
@@ -488,7 +486,6 @@ static bool enter_privileged(cpu_t *cpu, uint8_t procedure_selector, word_t proc
     if (new_priority >= 0) {
         cpu_set_priority(cpu, new_priority);
     }
-    mmu_flush_tlb(cpu); /* privilege changed */
     return true;
 }
 
@@ -2151,7 +2148,7 @@ static cpu_step_result_t execute_push_math_control(cpu_t *cpu, uint8_t opcode)
  * The first three leave CB alone, because it is part of the address of the
  * next instruction. Every other bit is written as given, N, Z, V and C and
  * reserved bits included. The new mode, priority, EIE and VME apply from the
- * next instruction on. Changing VME flushes the TLB.
+ * next instruction on. Changing VME does not flush the TLB (POPPD does).
  */
 
 static cpu_step_result_t execute_change_status_word(cpu_t *cpu, uint8_t opcode)
@@ -2179,9 +2176,6 @@ static cpu_step_result_t execute_change_status_word(cpu_t *cpu, uint8_t opcode)
     }
     new_psw = (word_t)((new_psw & ~PSW_CODE_BYTE) | (old_psw & PSW_CODE_BYTE));
     cpu_set_psw(cpu, new_psw);
-    if (((old_psw ^ new_psw) & PSW_VIRTUAL_MEMORY) != 0) {
-        mmu_flush_tlb(cpu);
-    }
     return STEP_CONTINUE;
 }
 

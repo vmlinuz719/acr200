@@ -275,8 +275,8 @@ static bool set_register(cpu_t *cpu, register_id_t register_id, uint32_t value)
     case REGISTER_COUNT: return false;
     }
 
-    /* Changing VME or the page directory makes cached translations stale. */
-    if (register_id == REGISTER_PSW || register_id == REGISTER_PDR) {
+    /* As POPPD does: cached translations came from the old page directory. */
+    if (register_id == REGISTER_PDR) {
         mmu_flush_tlb(cpu);
     }
     return true;

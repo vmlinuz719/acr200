@@ -282,6 +282,35 @@ def program_cases():
                             + push(word(0xFFFF ^ PSW_VIRTUAL_MEMORY)) + [ANDSW] + read + [OPCODE_HALT])
         + [f"go 0x{PROGRAM_ADDRESS:X}"],
         {"sp": 0xFFFE, "pdr": 0x20}, {0xFFFE: [(0xCCCC, TAG_WORD), (0xAAAA, TAG_WORD)]}))
+    # Changing VME does not flush the TLB: the entry for page 5 changes while paging is off, but the
+    # old translation is still used once it is back on, until POPPD.
+    vme_on, vme_off = push(word(PSW_VIRTUAL_MEMORY)) + [ORSW], push(word(0xFFFF ^ PSW_VIRTUAL_MEMORY)) + [ANDSW]
+    remap = push(word(PRESENT | 0x31), double_word(0x2105)) + [STORE_VIA_POINTER]
+    cases.append(session_case(
+        "VME off and on keeps the TLB",
+        setup + deposit_syllables(PROGRAM_ADDRESS, read + vme_off + remap + vme_on + read + [PSHPD, POPPD] + read
+                                  + [OPCODE_HALT]) + paging,
+        {"sp": 0xFFFD, "pdr": 0x20},
+        {0xFFFD: [(0xBBBB, TAG_WORD), (0xAAAA, TAG_WORD), (0xAAAA, TAG_WORD)]}))
+    # The same, with RET through an interrupt record turning paging back on. It continues at 00:0140.
+    psw = PSW_SUPERVISOR | PSW_INTERRUPT_STACK | PSW_VIRTUAL_MEMORY
+    returning = push(*(word(number) for number in (psw, 0, 0xFFFF, 0, 0, 0x140))) + [MKIR, RET]
+    cases.append(session_case(
+        "RET turning on VME keeps the TLB",
+        setup + deposit_syllables(PROGRAM_ADDRESS, read + vme_off + remap + returning)
+        + deposit_syllables(0x140, read + [OPCODE_HALT]) + ["d fp 0xFFF9"] + paging,
+        {"sp": 0xFFFE, "psw": psw | PSW_CODE_BYTE if len(read) % 2 == 0 else psw},
+        {0xFFFE: [(0xAAAA, TAG_WORD), (0xAAAA, TAG_WORD)]}))
+    # Nor does entering a handler: gate 2048 + 6, in the gate table at page 40, leads to 00:0140.
+    gate = 0x4000 + 2 * (2048 + TRAP_ILLEGAL_INSTRUCTION)
+    gate_page = gate >> 8
+    cases.append(session_case(
+        "a trap keeps the TLB",
+        setup + [f"d 0x{0x2100 + gate_page:X} 0x{PRESENT | gate_page:X}", "d cgtr 0x40",
+                 f"d 0x{gate:X} 0x0140", f"d 0x{gate + 1:X} 0x0200"]
+        + deposit_syllables(PROGRAM_ADDRESS, read + remap + [ILLEGAL])
+        + deposit_syllables(0x140, read + [OPCODE_HALT]) + paging,
+        {"sp": 0xFFF6, "cgtr": 0x40}, {0xFFF6: [(0xAAAA, TAG_WORD)], 0xFFFF: [(0xAAAA, TAG_WORD)]}))
     return cases
 
 

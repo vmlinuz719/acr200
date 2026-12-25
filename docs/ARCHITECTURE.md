@@ -71,9 +71,11 @@ number):
 | 4-15 | | Physical page number (12 bits) |
 
 Each CPU caches translations in a TLB. The TLB is not kept coherent with
-memory: software must flush it after changing page tables. POPPD flushes the whole
-TLB, even if it leaves PDR as it was; a separate flush instruction is **not
-yet defined**.
+memory: software must flush it after changing page tables. POPPD flushes the
+whole TLB, even if it leaves PDR as it was. Apart from a reset, nothing else
+does: entering or leaving a handler does not, and neither does changing VME,
+so translations cached before virtual memory was turned off are used again
+once it is back on. A separate flush instruction is **not yet defined**.
 
 ## 3. Registers
 
@@ -1091,9 +1093,10 @@ else is checked.
   unchanged.
 - The new mode, priority, EIE and VME apply from the next instruction on. An
   interrupt that was held off can be taken before that instruction.
-- Changing VME flushes the TLB. The next instruction is fetched, and the stack
-  used, through the new translation, so both should be mapped to the same
-  addresses.
+- After a change of VME the next instruction is fetched, and the stack used,
+  through the new translation, so both should be mapped to the same addresses.
+  Changing VME does not flush the TLB; use POPPD if the page tables have
+  changed.
 - Clearing SVE continues in user mode at the next instruction, on the same
   stack. To start or resume a program, use RET, which changes the address,
   stack and PSW together ([Starting up](#starting-up)).
