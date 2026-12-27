@@ -296,7 +296,7 @@ bool cpu_load_words(cpu_t *cpu, virtual_address_t address, address_wrap_t wrap,
 bool cpu_push_value(cpu_t *cpu, const word_t *words, unsigned word_count,
                     word_tag_t type_tag, trap_t *trap);
 
-/* Longest value the stack helpers handle: an 80-bit float. */
+/* Longest value the stack helpers handle: an interrupt record. */
 #define MAXIMUM_STACK_VALUE_WORDS 6
 
 /*
