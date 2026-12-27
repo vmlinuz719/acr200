@@ -134,7 +134,8 @@ addresses as `CSEL:PC.CB`, for example `01:0300.1`.
 | Bits | Name | Meaning |
 |---|---|---|
 | 0-3 | | Interrupt priority, 0-15 |
-| 4-6 | | Reserved |
+| 4-5 | | Reserved |
+| 6 | IP | In progress: a [long instruction](#long-instructions) is part way through |
 | 7 | IST | On the interrupt stack |
 | 8 | SVE | Supervisor mode |
 | 9 | EIE | External interrupt enable |
@@ -485,9 +486,11 @@ are not changed. On any trap, SP, FP and the stack are unchanged.
 
 - Traps are **precise**: when an instruction traps, the code address goes
   back to its first syllable, and the instruction has changed nothing
-  (registers, flags, stack and memory are as before it started). The one
-  exception is the MCR's last-exception field, which records why a
-  floating-point operation trapped.
+  (registers, flags, stack and memory are as before it started). There are
+  two exceptions: the MCR's last-exception field records why a
+  floating-point operation trapped, and a page fault part way through a
+  [long instruction](#long-instructions) sets PSW.IP and leaves a restart
+  index on the stack.
 - Trap *n* enters the handler at gate **2048 + n**; a hardware interrupt
   with vector *v* enters the handler at gate **2048 + v**. Software can
   raise trap *n* with CALLF 2048 + *n* only if that gate's C bit is set. That
@@ -495,7 +498,7 @@ are not changed. On any trap, SP, FP and the stack are unchanged.
   syllable after the CALLF.
 - Handlers run in supervisor mode on the **interrupt stack**, and return
   with RET, which restores everything the interrupted code had: code
-  address, FP, stack and the whole PSW (flags, priority, EIE, mode).
+  address, FP, stack and the whole PSW (flags, priority, EIE, mode, IP).
 
 ### The interrupt stack
 
@@ -588,16 +591,18 @@ interrupt or a privileged call. Six words, tagged word on top:
 ### Entering a handler
 
 1. For a trap, go back to the first syllable of the trapping instruction.
-   (An interrupt is taken between instructions.)
+   (An interrupt is taken between instructions.) A
+   [long instruction](#long-instructions) that is part way through first
+   pushes its restart index on the stack in use.
 2. Choose the new stack: if PSW.IST is clear, the **interrupt stack**,
    starting at ISSEL:ISP; if the CPU is already on it (IST set), the
    current stack.
 3. On the new stack, push the trap or interrupt **information** as a double
    word (not for privileged calls), then an **interrupt record** saving the
    current code address, FP, SSEL:SP and PSW.
-4. Set FP to point at the record, set SVE and IST, and for a hardware
-   interrupt set the CPU's priority to the interrupt's level. EIE is not
-   changed, so higher levels can still interrupt.
+4. Set FP to point at the record, set SVE and IST, clear IP, and for a
+   hardware interrupt set the CPU's priority to the interrupt's level. EIE
+   is not changed, so higher levels can still interrupt.
 5. Continue at the gate's CSEL:PC, syllable 0.
 
 The information is:
@@ -625,6 +630,33 @@ Because a trap from user mode switches stacks, a stack overflow on the
 user's stack can be handled normally: its handler runs on the interrupt
 stack.
 
+### Long instructions
+
+An instruction that can run for a long time does not hold off interrupts
+until it is done, and does not start again after a page fault. So far this
+is only [CMP](#cmp) of two strings. **PSW.IP** (in progress, bit 6) is set
+when it starts and cleared when it finishes.
+
+If an interrupt arrives or a page fault happens part way through:
+
+1. The instruction pushes a **restart index**, a word, on the stack in use,
+   on top of its operands. Its operands and the flags are unchanged.
+2. The handler is entered as usual. The interrupt record holds the address
+   of the instruction, SP pointing at the restart index, and a PSW with IP
+   set. IP is clear in the handler, which can use long instructions itself.
+3. RET restores IP with the rest of the PSW and executes the instruction
+   again. Finding IP set, it pops the restart index and carries on from
+   there.
+
+- The stack needs a free word for the index. If the index cannot be pushed,
+  that page fault is taken instead, with the stack and IP as they were when
+  the instruction was executed.
+- A handler that changes the return PC of a record with IP set must also
+  clear IP in it and remove the index from the program's stack; otherwise
+  the next long instruction takes itself for the interrupted one.
+- User mode cannot see or change IP. In supervisor mode POPSW and ORSW can
+  set it, which makes a long instruction that follows expect an index.
+
 ### Trap numbers
 
 | n | Gate | Trap | Faulting address |
@@ -648,7 +680,9 @@ stack.
 
 If entering a handler fails (its gate is not present or not mapped, or the
 interrupt stack overflows), that is a double fault. The CPU **halts**, with
-its state as it was when the original trap or interrupt happened. On
+its state as it was when the original trap or interrupt happened (for a
+long instruction part way through, with IP set and its restart index on the
+stack). On
 multiprocessor models another CPU will be able to recover it.
 
 ## 8. Floating point
@@ -693,6 +727,8 @@ multiprocessor models another CPU will be able to recover it.
 - A device's interrupt **vector** *v* selects handler gate 2048 + *v*;
   entry is as for a trap ([section 7](#entering-a-handler)), and the CPU's
   priority becomes the interrupt's level until the handler returns.
+- Interrupts are taken between instructions, and also part way through a
+  [long instruction](#long-instructions).
 - Each CPU has its own interrupt stack (ISSEL:ISP).
 - The atomic primitive for multiprocessor synchronisation is
   **compare-and-swap** on a word and its tag; its instruction is **not yet
@@ -1529,8 +1565,9 @@ Each replaces the top item with a result of the same type:
 CMP compares the next item down (the destination) with the popped source,
 then pops the destination too, so both operands are gone and only the
 flags remain. Types, promotion and type errors work as for ADD and SUB,
-except that CMP also takes two character slices; on a trap the stack and the
-arithmetic flags are unchanged.
+except that CMP also takes two character slices. On a trap the flags N, Z, V
+and C are unchanged, and so is the stack, apart from the restart index
+described below.
 
 - Integers: the flags are exactly those of SUB.
 - Floats: an IEEE comparison, not a subtraction (so ∞ compares equal to ∞,
@@ -1549,10 +1586,13 @@ arithmetic flags are unchanged.
   - Nothing past the first difference is read, so only memory up to there
     has to be present. If the lengths differ, that alone does not decide the
     order, so the characters are still compared.
-  - A retry after a page fault starts again from the first character, so
-    every page up to the first difference has to be present at once: up to
-    129 for each string.
-  - Interrupts wait until the whole comparison is done.
+  - This is a [long instruction](#long-instructions): an interrupt or a page
+    fault part way through leaves a restart index, the number of characters
+    already found equal, on the stack above the slices.
+  - With PSW.IP set, CMP pops that index and compares from there. It is a
+    type error, which leaves the stack and IP unchanged, if the top item is
+    not a word or the two items below it are not character slices. The index
+    is not checked: if it is past the end of a string, the lengths decide.
 
 ### TST
 

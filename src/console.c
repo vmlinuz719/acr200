@@ -290,7 +290,8 @@ static void print_register(cpu_t *cpu, register_id_t register_id)
 /* PSW flags: upper case when set, lower case when clear. */
 static void format_psw_flags(cpu_t *cpu, char *buffer, size_t buffer_size)
 {
-    snprintf(buffer, buffer_size, "%s %s %s %s CB=%d %c%c%c%c",
+    snprintf(buffer, buffer_size, "%s %s %s %s %s CB=%d %c%c%c%c",
+             cpu_psw_flag(cpu, PSW_IN_PROGRESS) ? "IP" : "ip",
              cpu_psw_flag(cpu, PSW_INTERRUPT_STACK) ? "IST" : "ist",
              cpu_psw_flag(cpu, PSW_SUPERVISOR) ? "SVE" : "sve",
              cpu_psw_flag(cpu, PSW_INTERRUPT_ENABLE) ? "EIE" : "eie",

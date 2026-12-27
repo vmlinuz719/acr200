@@ -109,6 +109,7 @@
 #include "characters.h"
 #include "decimal.h"
 #include "floats.h"
+#include "interrupt.h"
 #include "machine.h"
 #include "mmu.h"
 
@@ -438,7 +439,8 @@ static bool call_procedure(cpu_t *cpu, unsigned words_to_pop, uint8_t procedure_
  * current stack. First `information_words` words of trap or interrupt
  * information are pushed (tagged `information_tag`), then an interrupt
  * record returning to the current CSEL:PC/CB with the current FP, SSEL:SP
- * and PSW. FP points at the record; supervisor mode and IST are set; if
+ * and PSW. FP points at the record; supervisor mode and IST are set and IP
+ * is cleared; if
  * `new_priority` is not negative, it becomes the CPU's priority. Execution
  * continues at procedure_selector:procedure_counter, syllable 0.
  *
@@ -487,7 +489,7 @@ static bool enter_privileged(cpu_t *cpu, uint8_t procedure_selector, word_t proc
     cpu->code_selector = procedure_selector;
     cpu->program_counter = procedure_counter;
     word_t psw = cpu_get_psw(cpu) | PSW_SUPERVISOR | PSW_INTERRUPT_STACK;
-    psw &= (word_t)~PSW_CODE_BYTE;
+    psw &= (word_t)~(PSW_CODE_BYTE | PSW_IN_PROGRESS); /* IP belongs to the interrupted code */
     cpu_set_psw(cpu, psw);
     if (new_priority >= 0) {
         cpu_set_priority(cpu, new_priority);
@@ -701,7 +703,8 @@ static cpu_step_result_t execute_swap(cpu_t *cpu, uint8_t opcode)
  * word source with a word destination is narrowing, so a type error. Mixing
  * integers and floats is a type error. Floats: see float_arithmetic_instruction().
  * Two BCD slices: see decimal_arithmetic_instruction(). Two character
- * slices, CMP only: see character_compare_instruction().
+ * slices, CMP only: see character_compare_instruction(). With IP set, CMP
+ * takes nothing but an interrupted comparison of those to resume.
  *
  * SUB subtracts the source from the destination. For integers, C is set
  * when there is no borrow (the destination is at least the source, as
@@ -1313,16 +1316,20 @@ static cpu_step_result_t execute_make_bcd_slice(cpu_t *cpu, uint8_t opcode)
 
 /* ---- Character strings ---------------------------------------------------------- */
 
+/* How many characters CMP compares between looks for a pending interrupt. */
+#define CHARACTERS_PER_INTERRUPT_CHECK 64
+
 /*
  * Read character `index` of a string. `*memory_word` keeps the word it is in
- * between calls: reading the characters in order from 0 reads each word once.
+ * between calls: reading the characters in order from `first_index` reads
+ * each word once.
  */
-static bool read_character(cpu_t *cpu, const character_slice_t *slice, unsigned index,
+static bool read_character(cpu_t *cpu, const character_slice_t *slice, unsigned index, unsigned first_index,
                            word_t *memory_word, uint8_t *character, trap_t *trap)
 {
     unsigned position = slice->base_character + index;
     bool is_low_byte = position % 2 != 0;
-    if (index == 0 || !is_low_byte) {
+    if (index == first_index || !is_low_byte) {
         virtual_address_t address = (slice->base_address + position / 2) & VIRTUAL_ADDRESS_MASK;
         if (!cpu_load_words(cpu, address, WRAP_AT_24_BITS, memory_word, 1, trap)) {
             return false;
@@ -1333,12 +1340,39 @@ static bool read_character(cpu_t *cpu, const character_slice_t *slice, unsigned 
 }
 
 /*
+ * Leave a long instruction part way through: put its restart index on the
+ * stack, above its operands, with IP left set. If the instruction was itself
+ * resumed (`resumed`), the index it started from is still at SP and is
+ * overwritten. If the index cannot be written, returns false with *trap
+ * filled in, and SP and IP as they were when the instruction started.
+ */
+static bool save_restart_index(cpu_t *cpu, bool resumed, word_t restart_index, trap_t *trap)
+{
+    word_t new_stack_pointer = (word_t)(cpu->stack_pointer - (resumed ? 0 : 1));
+    virtual_address_t new_top = ((virtual_address_t)cpu->stack_selector << 16) | new_stack_pointer;
+    if (!cpu_store_value(cpu, new_top, WRAP_AT_16_BITS, &restart_index, 1, TAG_WORD, trap)) {
+        cpu_set_psw_flag(cpu, PSW_IN_PROGRESS, resumed);
+        return false;
+    }
+    cpu->stack_pointer = new_stack_pointer;
+    return true;
+}
+
+/*
  * CMP on two character slices: the first characters that differ, compared as
  * unsigned numbers, decide; if there are none, the shorter string is less.
  * Nothing past the first difference is read.
+ *
+ * IP is set while it runs. A page fault or an interrupt part way through
+ * saves the index of the next character to compare (save_restart_index), and
+ * CMP continues from there when it is executed again with IP set. `resumed`
+ * says that this is such a run: `first_index` was read from the top of the
+ * stack and is still there, with the slices below it. A `first_index` past
+ * the end of a string is harmless: only the lengths are compared.
  */
 static cpu_step_result_t character_compare_instruction(cpu_t *cpu, const stack_value_t *source,
-                                                       const stack_value_t *destination)
+                                                       const stack_value_t *destination,
+                                                       bool resumed, unsigned first_index)
 {
     character_slice_t source_slice = character_slice_from_words(source->words);
     character_slice_t destination_slice = character_slice_from_words(destination->words);
@@ -1348,13 +1382,34 @@ static cpu_step_result_t character_compare_instruction(cpu_t *cpu, const stack_v
     bool equal = destination_slice.length == source_slice.length;
     word_t source_word = 0;
     word_t destination_word = 0;
+    trap_t trap;
 
-    for (unsigned index = 0; index < common_length; index++) {
+    cpu_set_psw_flag(cpu, PSW_IN_PROGRESS, true);
+
+    for (unsigned index = first_index; index < common_length; index++) {
+        /* Never on the first character, so that every run makes progress. */
+        unsigned characters_done = index - first_index;
+        if (characters_done != 0 && characters_done % CHARACTERS_PER_INTERRUPT_CHECK == 0
+            && interrupt_is_pending(cpu)) {
+            if (!save_restart_index(cpu, resumed, (word_t)index, &trap)) {
+                return isa_take_trap(cpu, trap);
+            }
+            /* Back to the CMP: cpu_step() takes the interrupt before executing
+               it again. If another CPU got there first, it simply resumes. */
+            cpu_set_code_address(cpu, cpu->instruction_address);
+            return STEP_CONTINUE;
+        }
+
         uint8_t source_character;
         uint8_t destination_character;
-        trap_t trap;
-        if (!read_character(cpu, &source_slice, index, &source_word, &source_character, &trap)
-            || !read_character(cpu, &destination_slice, index, &destination_word, &destination_character, &trap)) {
+        if (!read_character(cpu, &source_slice, index, first_index, &source_word, &source_character, &trap)
+            || !read_character(cpu, &destination_slice, index, first_index, &destination_word,
+                               &destination_character, &trap)) {
+            /* If the index cannot be saved, that fault is taken instead. */
+            trap_t save_trap;
+            if (!save_restart_index(cpu, resumed, (word_t)index, &save_trap)) {
+                return isa_take_trap(cpu, save_trap);
+            }
             return isa_take_trap(cpu, trap);
         }
         if (source_character != destination_character) {
@@ -1364,9 +1419,39 @@ static cpu_step_result_t character_compare_instruction(cpu_t *cpu, const stack_v
         }
     }
 
-    cpu->stack_pointer = (word_t)(cpu->stack_pointer + source->word_count + destination->word_count);
+    unsigned words_to_pop = (resumed ? 1 : 0) + source->word_count + destination->word_count;
+    cpu->stack_pointer = (word_t)(cpu->stack_pointer + words_to_pop);
     set_arithmetic_flags(cpu, less, equal, false, false);
+    cpu_set_psw_flag(cpu, PSW_IN_PROGRESS, false);
     return STEP_CONTINUE;
+}
+
+/*
+ * CMP with IP set: continue a comparison of two strings. The top of the stack
+ * is its restart index, a word, and the slices are below. Anything else is a
+ * type error, which leaves the stack and IP as they are.
+ */
+static cpu_step_result_t resume_character_compare(cpu_t *cpu)
+{
+    stack_value_t restart_index;
+    stack_value_t source;
+    stack_value_t destination;
+    trap_t trap;
+    if (!cpu_read_stack_value(cpu, 0, restart_index.words, &restart_index.word_count, &restart_index.tag, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    if (restart_index.tag != TAG_WORD) {
+        return raise_type_error(cpu);
+    }
+    if (!cpu_read_stack_value(cpu, 1, source.words, &source.word_count, &source.tag, &trap)
+        || !cpu_read_stack_value(cpu, 1 + source.word_count, destination.words, &destination.word_count,
+                                 &destination.tag, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    if (source.tag != TAG_CHARACTER_SLICE || destination.tag != TAG_CHARACTER_SLICE) {
+        return raise_type_error(cpu);
+    }
+    return character_compare_instruction(cpu, &source, &destination, true, restart_index.words[0]);
 }
 
 /* Pop the source and combine it with the destination. */
@@ -1400,7 +1485,7 @@ static cpu_step_result_t two_operand_instruction(cpu_t *cpu, two_operand_operati
     }
     if (source.tag == TAG_CHARACTER_SLICE && destination.tag == TAG_CHARACTER_SLICE
         && operation == OPERATION_COMPARE) {
-        return character_compare_instruction(cpu, &source, &destination);
+        return character_compare_instruction(cpu, &source, &destination, false, 0);
     }
     return raise_type_error(cpu);
 }
@@ -1710,6 +1795,9 @@ static cpu_step_result_t execute_fused_multiply_add(cpu_t *cpu, uint8_t opcode)
 static cpu_step_result_t execute_compare(cpu_t *cpu, uint8_t opcode)
 {
     (void)opcode;
+    if (cpu_psw_flag(cpu, PSW_IN_PROGRESS)) {
+        return resume_character_compare(cpu);
+    }
     return two_operand_instruction(cpu, OPERATION_COMPARE);
 }
 
@@ -3230,7 +3318,8 @@ cpu_step_result_t isa_take_trap(cpu_t *cpu, trap_t trap)
 }
 
 /*
- * A hardware interrupt is taken between instructions: device vector v selects
+ * A hardware interrupt is taken between instructions (a long instruction
+ * saves its progress first: see save_restart_index()): device vector v selects
  * handler gate 2048 + v (v below 2048). The information pushed is a double
  * word: the vector in the low word and the level in the high word. The CPU's
  * priority becomes the interrupt's level; EIE is not changed.

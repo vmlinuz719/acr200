@@ -108,7 +108,7 @@ prints a summary line; `make test` fails if any case does. A single suite runs w
 | `test_loops.py` | SOBGTR and AOBLEQ: counters, displacements, flags, branching |
 | `test_conversions.py` | CVTW to CVTEF: truncation, saturation, rounding, exceptions, the floating-point trap |
 | `test_decimal.py` | Packed BCD slices: MKPS, CVTD, LD, arithmetic, CMP, TST, CVTW and CVTL against Python integers, invalid digits, faults |
-| `test_characters.py` | Character slices: MKCS, LD, CMP against Python byte strings, stack instructions and ST on them, type errors, faults, retrying CMP after page faults |
+| `test_characters.py` | Character slices: MKCS, LD, CMP against Python byte strings, stack instructions and ST on them, type errors, faults, resuming CMP after page faults and clock interrupts |
 | `test_fibonacci.py` | The example in `examples/fib.ini`, for n = 0 to 47 |
 | `test_collatz.py` | The example in `examples/collatz.ini`, for every n from 0 to 65535 |
 | `test_records.py` | SPLTR, MKR and MKIR: round trips, returning through a made record, type errors, privilege, faults |
@@ -166,6 +166,9 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
   machine stops. Device timing uses host real time.
 - `go` resumes CPU 0 after a HLT; `step` runs one CPU in the console
   thread, with devices not running.
+- A string CMP looks for interrupts after every 64 characters. One that is
+  interrupted and resumed counts as more than one instruction, and a
+  breakpoint on it stops the CPU again when it resumes.
 - In the source, `WORD_BIT(n)` turns an architectural bit number (bit 0 =
   MSB) into a mask.
 

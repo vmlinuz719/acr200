@@ -27,6 +27,12 @@ void interrupt_request(device_t *device);
 void interrupt_cancel(device_t *device);
 
 /*
+ * True if a request that `cpu` could take is pending. Another CPU may still
+ * be the one that takes it. Cheap: long instructions poll this.
+ */
+bool interrupt_is_pending(cpu_t *cpu);
+
+/*
  * Called by a CPU between instructions. If there is a request this CPU
  * should take, removes it and returns true with its level and vector.
  */

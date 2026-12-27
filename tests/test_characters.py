@@ -1,6 +1,7 @@
 """
-Tests for character slices: MKCS (60), LD type 5, CMP, and the instructions that handle a
-slice as a stack value or reject it.
+Tests for character slices: MKCS (60), LD type 5, CMP (and resuming it, with
+PSW.IP set), and the instructions that handle a slice as a stack value or
+reject it.
 """
 
 import random
@@ -16,6 +17,10 @@ TRAP_PAGE_NOT_PRESENT = 2
 TRAP_SLICE_BOUNDS = 13
 AREA = 0x3000
 OTHER_AREA = 0x4000
+PSW_IN_PROGRESS = 0x0200
+PSW_INTERRUPT_ENABLE = 0x0040
+PSW_VIRTUAL_MEMORY = 0x0020
+BCD_SLICE = Value(6, [0, 0])
 
 
 def character_slice(address, length, base_character=0):
@@ -104,17 +109,31 @@ def compare_flags(destination, source):
     return (int(destination < source), int(destination == source), 0, 0)  # bytes compare as CMP does
 
 
-def compare_case(destination, source, destination_base=0, source_base=0, addresses=(AREA, OTHER_AREA), **options):
+def compare_case(destination, source, destination_base=0, source_base=0, addresses=(AREA, OTHER_AREA),
+                 resume_at=None, stops_at=None, **options):
+    """`resume_at` is the restart index of a CMP run with IP set, `stops_at` the one left by a page fault."""
     values = [character_slice(address, len(text), base) for address, text, base in
               zip(addresses, (destination, source), (destination_base, source_base))]
     for value in values:
         value.words[1] |= 0xFD00  # reserved bits are ignored
     areas = {addresses[0]: string_image(destination, destination_base),
              addresses[1]: string_image(source, source_base)}
-    if "trap" not in options:
-        options.update(after=[BELOW], flags=compare_flags(destination, source))
-    return Case(f"CMP {destination[:20]}/{destination_base} {source[:20]}/{source_base}", OPCODE_COMPARE,
-                [BELOW] + values, areas=areas, **options)
+    if stops_at is not None:
+        options.update(after=[BELOW] + values + [word(stops_at)])
+    elif "trap" not in options:
+        first = resume_at or 0
+        flags = (compare_flags(destination[first:], source[first:]) if first <= min(len(destination), len(source))
+                 else compare_flags(len(destination), len(source)))
+        options.update(after=[BELOW], flags=flags)
+    operands = [BELOW] + values
+    psw = options.pop("psw", PSW_SUPERVISOR | PSW_FLAGS)
+    if resume_at is not None:
+        operands.append(word(resume_at))
+        psw |= PSW_IN_PROGRESS
+    case = Case(f"CMP {destination[:20]}/{destination_base} {source[:20]}/{source_base} from {resume_at}",
+                OPCODE_COMPARE, operands, areas=areas, psw=psw, **options)
+    case.in_progress = stops_at is not None
+    return case
 
 
 def compare_cases():
@@ -151,11 +170,91 @@ def compare_cases():
     paged = {"psw": PSW_SUPERVISOR | PSW_FLAGS | 0x0020, "setup": setup}
     edge = 0x30FE
     for addresses in ((edge, OTHER_AREA), (OTHER_AREA, edge)):
-        cases.append(compare_case(b"abcdef", b"abcdef", addresses=addresses, trap=TRAP_PAGE_NOT_PRESENT,
-                                  fault_address=0x3100, **paged))
+        for resume_at in (None, 0, 1, 2, 3, 4, 5):
+            cases.append(compare_case(b"abcdef", b"abcdef", addresses=addresses, trap=TRAP_PAGE_NOT_PRESENT,
+                                      fault_address=0x3100, resume_at=resume_at, stops_at=max(resume_at or 0, 4),
+                                      **paged))
         cases.append(compare_case(b"abcdef", b"abczzz", addresses=addresses, **paged))
         cases.append(compare_case(b"abcd", b"abcd", addresses=addresses, **paged))
     return cases
+
+
+def resume_cases():
+    """CMP with IP set: it starts at the index on the stack and does not look at earlier characters."""
+    cases = []
+    pairs = [(b"abcdefg", b"abcdefg"), (b"xbcdefg", b"abcdefg"), (b"abcdefg", b"abcxefg"), (b"abcd", b"zbcdefg"),
+             (b"zbcdefg", b"abcd"), (b"", b"")]
+    for first, second in pairs:
+        for first_base in (0, 1):
+            for second_base in (0, 1):
+                for resume_at in (*range(9), 0xFFFF):  # an index past the end leaves the lengths to decide
+                    cases.append(compare_case(first, second, first_base, second_base, resume_at=resume_at))
+
+    # The top of the stack must be a word, with two character slices below it.
+    one = character_slice(AREA, 1)
+    for operands in ([one, one], [one, one, double_word(0)], [one, one, float32(0.0)], [one, one, BCD_SLICE],
+                     [one, one, Value(9, [0])], [word(1), word(1)], [word(1), word(1), word(0)],
+                     [one, word(1), word(0)], [word(1), one, word(0)], [BCD_SLICE, BCD_SLICE, word(0)]):
+        case = Case(f"CMP with IP set on {operands}", OPCODE_COMPARE, operands, trap=TRAP_TYPE_ERROR,
+                    psw=PSW_SUPERVISOR | PSW_FLAGS | PSW_IN_PROGRESS)
+        case.in_progress = True
+        cases.append(case)
+
+    # The index does not fit on the stack: that fault is taken, and CMP has not started.
+    directory, table, present = 0x50, 0x51, 0x8000
+    setup = [f"d 0x{directory << 8:X} 0x{present | table:X}", f"d pdr 0x{directory:X}"]
+    setup += [f"d 0x{(table << 8) + page:X} 0x{present | page:X}" for page in (0x01, 0xFF)]
+    slices = [character_slice(AREA, 5), character_slice(OTHER_AREA, 5)]
+    case = Case("CMP without room for the index", OPCODE_COMPARE, [word(number) for number in range(0x100 - 6)] + slices,
+                trap=TRAP_PAGE_NOT_PRESENT, fault_address=0xFEFF, setup=setup,
+                psw=PSW_SUPERVISOR | PSW_FLAGS | PSW_VIRTUAL_MEMORY)
+    case.in_progress = False
+    cases.append(case)
+    return cases
+
+
+def check_interrupted_compare(binary, report):
+    """
+    Clock interrupts while a program compares strings of 65535 characters that differ in the
+    last one. The handler counts the interrupts whose record has IP set, keeps the restart
+    index it finds on the program's stack, and runs a string CMP itself. The program stops when it has seen five, or a wrong result, or after 5000 rounds.
+    """
+    clock_vector, clock_control, clock_reload = 0x44, 0xFF010, 0xFF011
+    gate_table, handler, count_address, wrong_address, index_address = 0x5000, 0x200, 0x280, 0x281, 0x282
+    gate = gate_table + 2 * (2048 + clock_vector)
+    slices, first, second = 0x290, 0x20000, 0x30000
+
+    def push(*values):
+        return [syllable for value in values for syllable in value.push_syllables()]
+
+    count = push(word(count_address))
+    nested = (push(word(first & 0xFFFF)) + push(word(200)) + [OPCODE_MAKE_SLICE]) * 2 + [OPCODE_COMPARE]
+    add_one = count + [0x18, 0x82] + count + [OPCODE_STORE_BY_POINTER]
+    add_one += [0x21, 3, 0x18] + push(word(index_address)) + [OPCODE_STORE_BY_POINTER]  # LDL FP+3 (old SP); LDW (TOS); ST
+    handler_code = (push(word(0xE000), double_word(clock_control)) + [OPCODE_STORE_BY_POINTER] + nested  # clear TICK
+                    + [0x20, 5] + push(word(PSW_IN_PROGRESS)) + [0x8C, 0x86, 0x52, len(add_one)]  # LDW FP+5; AND; TST; BEQL
+                    + add_one + [0x40])                                                           # RET
+    load_slices = push(word(slices)) + [0x1D] + push(word(slices + 3)) + [0x1D]                   # LDCS (TOS), twice
+    finish = push(word(1), word(wrong_address)) + [OPCODE_STORE_BY_POINTER, OPCODE_HALT]
+    # CMP; BLSS over `finish`; stop when the count is 5; SOBGTR FP, back to the start
+    body = load_slices + [OPCODE_COMPARE, 0x54, len(finish)] + finish
+    body += count + [0x18] + push(word(5)) + [OPCODE_COMPARE, 0x54, 1, OPCODE_HALT]
+    body += [0x5E, 0] + encode_displacement(-(len(body) + 3))
+    commands = (["reset", f"d 0x{gate:X} 0x{handler:X}", f"d 0x{gate + 1:X} 0x0200", f"d 0x{count_address:X} 0",
+                 f"d 0x{wrong_address:X} 0", f"d 0x{index_address:X} 0", f"d 0x{second + 0x7FFF:X} 0x0100", "d 0xFFFF 5000"]
+                + deposit_memory_image(slices, character_slice(first, 0xFFFF).memory_image()
+                                       + character_slice(second, 0xFFFF).memory_image())
+                + deposit_syllables(PROGRAM_ADDRESS, body + [OPCODE_HALT]) + deposit_syllables(handler, handler_code)
+                + ["d cgtr 0x50", "d issel 4", "d isp 0x1000", "d fp 0xFFFF", "d sp 0xFFFF",
+                   f"d 0x{clock_reload:X} 10000", f"d 0x{clock_control:X} 0xC000",
+                   f"d psw 0x{PSW_SUPERVISOR | PSW_INTERRUPT_ENABLE:X}", f"go 0x{PROGRAM_ADDRESS:X}",
+                   "e sp psw ssel", f"e 0x{count_address:X}-0x{index_address:X}"])
+    result = run_commands(binary, commands)
+    seen, wrong, index = (value for value, _ in result.words(count_address, index_address))
+    # The emulator looks for interrupts after every 64 characters.
+    good = (seen >= 5 and wrong == 0 and index > 0 and index % 64 == 0 and result.trap is None and result.registers["sp"] == 0xFFFF
+            and result.registers["ssel"] == 0 and result.registers["psw"] & PSW_IN_PROGRESS == 0)
+    report.check("CMP interrupted by the clock", good, f"{seen} interrupts in CMP, wrong {wrong}, index {index}: {result.text[-600:]}")
 
 
 def check_retry_after_page_faults(binary, report):
@@ -172,7 +271,9 @@ def check_retry_after_page_faults(binary, report):
 
     page_entries = word(table << 8).push_syllables()
     count = word(fault_count).push_syllables()
-    handler_code = ([0x21, 6] + word(-8).push_syllables() + [0x95, 0xC8]    # LDL FP+6; LDCW -8; LSHL; CVTW: the page
+    # First a string CMP of its own, which must not take itself for the interrupted one.
+    own_compare = (word(handler).push_syllables() + word(9).push_syllables() + [OPCODE_MAKE_SLICE]) * 2 + [OPCODE_COMPARE]
+    handler_code = (own_compare + [0x21, 6] + word(-8).push_syllables() + [0x95, 0xC8]    # LDL FP+6; LDCW -8; LSHL; CVTW: the page
                     + [0x80] + word(present).push_syllables() + [0x8D]      # CPY; LDCW; OR: its page table entry
                     + [0x89] + page_entries + [0x8A, 0x03]                  # SWP; LDCW; ADD; ST by pointer
                     + count + [0x18, 0x82] + count + [0x03, 0x40])          # add 1 to the count; RET
@@ -206,17 +307,32 @@ def check_retry_after_page_faults(binary, report):
                result.words(fault_count, fault_count)[0][0], result.words(STACK_END - 2, STACK_END - 1), entries)
         want = (None, code_location(PROGRAM_ADDRESS + 1, 0), STACK_END - 2, compare_flags(destination, source),
                 faults, BELOW.memory_image(), [present | page if page in now_mapped else 0 for page in later_pages])
+        first_missing = 4  # each string has 4 characters in its first page
+        inside = run_commands(binary, commands[:commands.index("step 200")]
+                              + ["step 1", "e sp fp psw", "d psw 0x80", f"e 0x{start - 1:X}",
+                                 f"e 0x{interrupt_stack_end - 8:X}-0x{interrupt_stack_end - 1:X}"])
+        saved_psw = PSW_SUPERVISOR | PSW_FLAGS | PSW_VIRTUAL_MEMORY | PSW_IN_PROGRESS
+        record = Value(TAG_INTERRUPT_RECORD, [PROGRAM_ADDRESS, 0, 0, start - 1, 0, saved_psw]).memory_image()
+        report.check(f"handler entered from CMP, {name}",
+                     inside.registers["psw"] == saved_psw & ~PSW_IN_PROGRESS | 0x0100
+                     and inside.words(start - 1, start - 1) == word(first_missing).memory_image()
+                     and inside.words(interrupt_stack_end - 8, interrupt_stack_end - 1)
+                     == record + double_word(0x4100).memory_image(), inside.text)
         report.check(f"CMP retried after page faults, {name}", got == want, f"{got}, want {want}: {result.text[-600:]}")
 
 
 def main():
     binary = binary_from_arguments()
     report = Report("characters")
-    cases = make_slice_cases() + stack_overflow_cases() + stack_value_cases() + load_cases() + compare_cases()
+    cases = make_slice_cases() + stack_overflow_cases() + stack_value_cases() + load_cases() + compare_cases() + resume_cases()
     for case, result in zip(cases, run_cases(binary, [case.commands for case in cases])):
         problems = case.problems(result)
+        in_progress = getattr(case, "in_progress", False)
+        if (result.registers["psw"] & PSW_IN_PROGRESS != 0) != in_progress:
+            problems.append(f"IP should be {int(in_progress)}")
         report.check(case.name, not problems, "; ".join(problems))
     check_retry_after_page_faults(binary, report)
+    check_interrupted_compare(binary, report)
     return report.finish()
 
 

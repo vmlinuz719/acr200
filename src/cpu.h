@@ -39,8 +39,9 @@
 #include "acr200.h"
 
 /* ---- Program status word, bits numbered from the MSB ---- */
-#define PSW_PRIORITY_SHIFT     12     /* bits 0-3: interrupt priority (bits 4-7 reserved) */
+#define PSW_PRIORITY_SHIFT     12     /* bits 0-3: interrupt priority (bits 4-5 reserved) */
 #define PSW_PRIORITY_MASK      0xF000u
+#define PSW_IN_PROGRESS        WORD_BIT(6)  /* IP: a long instruction is part way through */
 #define PSW_SUPERVISOR         WORD_BIT(8)  /* SVE: supervisor mode */
 #define PSW_INTERRUPT_ENABLE   WORD_BIT(9)  /* EIE: external interrupt enable */
 #define PSW_VIRTUAL_MEMORY     WORD_BIT(10) /* VME: virtual memory enable */

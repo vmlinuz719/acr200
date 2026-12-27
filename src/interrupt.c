@@ -125,20 +125,25 @@ static device_t *first_requesting_device_at_level(int level)
     return NULL;
 }
 
-bool interrupt_acknowledge(cpu_t *cpu, int *level, word_t *vector)
+bool interrupt_is_pending(cpu_t *cpu)
 {
     /* With EIE clear, a CPU takes no external interrupts at all. */
     if (!cpu_psw_flag(cpu, PSW_INTERRUPT_ENABLE)) {
         return false;
     }
 
-    /* Fast check without the lock: anything pending above this CPU's priority? */
+    /* Without the lock: anything pending above this CPU's priority? */
     int priority = cpu_get_priority(cpu);
-    unsigned levels_above_priority = atomic_load_explicit(&pending_level_mask, memory_order_relaxed) >> (priority + 1);
-    if (levels_above_priority == 0) {
+    return atomic_load_explicit(&pending_level_mask, memory_order_relaxed) >> (priority + 1) != 0;
+}
+
+bool interrupt_acknowledge(cpu_t *cpu, int *level, word_t *vector)
+{
+    if (!interrupt_is_pending(cpu)) {
         return false;
     }
 
+    int priority = cpu_get_priority(cpu);
     bool acknowledged = false;
     pthread_mutex_lock(&controller_lock);
 
