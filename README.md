@@ -117,7 +117,7 @@ prints a summary line; `make test` fails if any case does. A single suite runs w
 | `test_control_registers.py` | The MCR, PSW, PDR, CGTR and ISSEL:ISP instructions (`98`-`9F`, `A8`-`AF`) and FLSHPG: every type, privilege, faults, the reset state, rounding and masks, starting a user program, holding off an interrupt, turning on paging, switching page directories, what flushes the TLB |
 | `test_loader.py` | `loadb` and `loads`: byte order, odd lengths, S19/S28/S37, malformed files, memory limits |
 | `test_assembler.py` | `asm/acr200.asm`: every instruction and operand form, float constants, errors, the examples. Skipped unless customasm is on the PATH or named by `CUSTOMASM` |
-| `test_interrupt_stack.py` | Traps (including divide by zero), system calls, hardware interrupts, nested traps and double faults |
+| `test_interrupt_stack.py` | Traps (including divide by zero), system calls, hardware interrupts, nested traps, double faults, and every opcode that traps entering its handler cleanly |
 
 `tests/acr200.py` holds the shared helpers: typed values, program building,
 running the emulator and parsing what it prints.

@@ -11,6 +11,9 @@ the interrupt record:
     word 1  FP          word 4  old SSEL
     word 2  control     word 5  PSW
             (CB bit 7, CSEL bits 8-15)
+
+A sweep also runs every opcode on operands that make most of them trap, and
+checks that a handled trap does nothing but enter the handler.
 """
 
 from acr200 import *
@@ -249,6 +252,54 @@ def scenarios():
     return result
 
 
+def check_every_opcode_enters_its_handler(binary, report):
+    """
+    Run each opcode with operands of wrong types, or a stack in missing memory, first with
+    no handlers (a double fault names the trap) and then, if it trapped, with one for it.
+    One step must then leave the CPU at the start of the handler, with the interrupt record
+    holding the state from before the instruction.
+    """
+    reserved = Value(9, [0])
+    stacks = {
+        "a reserved type": [word(1), word(1), reserved],
+        "a word and a float": [word(1), word(1), float32(1.0)],
+        "a float and a word": [word(1), float32(1.0), word(1)],
+        "a word and a large number": [word(1), word(1), double_word(0x10000)],
+        "a missing stack": None,
+    }
+    psw = PSW_SUPERVISOR | PSW_FLAGS
+    cases = []
+    for stack_name, values in stacks.items():
+        for opcode in range(256):
+            image = stack_image(values) if values else []
+            selector, pointer = (0, 0x9000 - len(image)) if values else (8, 0x9000)
+            commands = ["reset", "set memory size=0x80000", f"d cgtr 0x{GATE_TABLE_PAGE:X}",
+                        f"d issel {INTERRUPT_STACK_SEGMENT}", f"d ssel {selector}", f"d sp 0x{pointer:X}",
+                        f"d fp 0x{USER_FRAME_POINTER:X}", "d isel 3", "d ix 0x4567"]
+            commands += deposit_memory_image(pointer, image) + deposit_syllables(PROGRAM_ADDRESS, [opcode, 0, 0, 0])
+            run = [f"d psw 0x{psw:X}", f"d pc 0x{PROGRAM_ADDRESS:X}", "step 1", "e pc csel cb sp ssel fp psw isel ix",
+                   f"e 0x{interrupt_stack(0xFFF8):X}-0x{interrupt_stack(0xFFFD):X}"]
+            cases.append((f"{opcode:02X} on {stack_name}", opcode, selector, pointer, commands, run))
+
+    unhandled = run_cases(binary, [commands + run for *_, commands, run in cases])
+    trapping = [(case, result.trap) for case, result in zip(cases, unhandled) if result.trap is not None]
+    handled = run_cases(binary, [commands + gate_commands(trap, 0x0300 + trap) + run
+                                 for (*_, commands, run), trap in trapping])
+    for ((name, _, selector, pointer, _, _), trap), result in zip(trapping, handled):
+        got = {register: result.registers.get(register)
+               for register in ("pc", "csel", "cb", "sp", "ssel", "fp", "psw", "isel", "ix")}
+        want = {"pc": 0x0300 + trap, "csel": HANDLER_SEGMENT, "cb": 0, "sp": 0xFFF8, "ssel": INTERRUPT_STACK_SEGMENT,
+                "fp": 0xFFF8, "psw": psw | 0x0100, "isel": 3, "ix": 0x4567}
+        record = result.words(interrupt_stack(0xFFF8), interrupt_stack(0xFFFD))
+        want_record = interrupt_record(PROGRAM_ADDRESS, USER_FRAME_POINTER, 0, pointer, selector, psw)
+        report.check(f"trap {trap} handled, {name}", got == want and record == want_record and not result.double_fault,
+                     f"{got}, record {describe_image(record)}")
+
+    # The sweep is worth little if these did not trap: ST, LD, LDA, CALLS, JMP, MKCS, MKPS, MOVC.
+    type_errors = {case[1] for case, trap in trapping if trap == TRAP_TYPE_ERROR}
+    report.check("instructions that must have trapped", {0x03, 0x18, 0x4B, 0x42, 0x43, 0x60, 0x61, 0x62} <= type_errors)
+
+
 def main():
     binary = binary_from_arguments()
     all_scenarios = scenarios()
@@ -271,6 +322,7 @@ def main():
         if result.double_fault != scenario.double_fault:
             problems.append(f"double fault {result.double_fault}, want {scenario.double_fault}")
         report.check(scenario.name, not problems, "; ".join(problems))
+    check_every_opcode_enters_its_handler(binary, report)
     return report.finish()
 
 

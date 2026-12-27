@@ -197,6 +197,11 @@ typedef cpu_step_result_t (*instruction_handler_t)(cpu_t *cpu, uint8_t opcode);
 
 static instruction_handler_t opcode_table[OPCODE_COUNT];
 
+/*
+ * Take a trap that the instruction itself causes. This returns STEP_CONTINUE
+ * once the handler has been entered, so a helper that can fail must return a
+ * bool and a trap_t for its caller to take, not a step result.
+ */
 static cpu_step_result_t raise_trap(cpu_t *cpu, trap_reason_t reason)
 {
     trap_t trap;
@@ -1252,25 +1257,25 @@ static cpu_step_result_t execute_convert_decimal(cpu_t *cpu, uint8_t opcode)
  * unchanged.
  */
 
-/* Read the operands of MKCS or MKPS. If they are not valid, take the trap
-   and return its result; otherwise return STEP_CONTINUE. */
-static cpu_step_result_t read_slice_operands(cpu_t *cpu, uint32_t maximum_length,
-                                             stack_value_t *length, stack_value_t *pointer)
+/* Read the operands of MKCS or MKPS. If they are not valid, returns false
+   with *trap filled in, but not taken. */
+static bool read_slice_operands(cpu_t *cpu, uint32_t maximum_length,
+                                stack_value_t *length, stack_value_t *pointer, trap_t *trap)
 {
-    trap_t trap;
-    if (!read_two_operands(cpu, length, pointer, &trap)) {
-        return isa_take_trap(cpu, trap);
+    if (!read_two_operands(cpu, length, pointer, trap)) {
+        return false;
     }
     if (!is_integer_type(length->tag) || !is_integer_type(pointer->tag)) {
-        return raise_type_error(cpu);
+        *trap = type_error_trap(cpu);
+        return false;
     }
     if (integer_value_of(length) > maximum_length) { /* unsigned */
-        trap.reason = TRAP_SLICE_BOUNDS;
-        trap.faulting_address = cpu_stack_address(cpu, 0);
-        trap.instruction_address = cpu->instruction_address;
-        return isa_take_trap(cpu, trap);
+        trap->reason = TRAP_SLICE_BOUNDS;
+        trap->faulting_address = cpu_stack_address(cpu, 0);
+        trap->instruction_address = cpu->instruction_address;
+        return false;
     }
-    return STEP_CONTINUE;
+    return true;
 }
 
 /* Replace the operands with the slice, which may be longer than they are. */
@@ -1292,9 +1297,9 @@ static cpu_step_result_t execute_make_character_slice(cpu_t *cpu, uint8_t opcode
     (void)opcode;
     stack_value_t length;
     stack_value_t pointer;
-    cpu_step_result_t operand_result = read_slice_operands(cpu, CHARACTER_SLICE_MAXIMUM_LENGTH, &length, &pointer);
-    if (operand_result != STEP_CONTINUE) {
-        return operand_result;
+    trap_t trap;
+    if (!read_slice_operands(cpu, CHARACTER_SLICE_MAXIMUM_LENGTH, &length, &pointer, &trap)) {
+        return isa_take_trap(cpu, trap);
     }
 
     character_slice_t slice;
@@ -1315,9 +1320,9 @@ static cpu_step_result_t execute_make_bcd_slice(cpu_t *cpu, uint8_t opcode)
     (void)opcode;
     stack_value_t length;
     stack_value_t pointer;
-    cpu_step_result_t operand_result = read_slice_operands(cpu, BCD_SLICE_MAXIMUM_DIGITS, &length, &pointer);
-    if (operand_result != STEP_CONTINUE) {
-        return operand_result;
+    trap_t trap;
+    if (!read_slice_operands(cpu, BCD_SLICE_MAXIMUM_DIGITS, &length, &pointer, &trap)) {
+        return isa_take_trap(cpu, trap);
     }
 
     bcd_slice_t slice;
@@ -2251,32 +2256,31 @@ static virtual_address_t effective_address(cpu_t *cpu, addressing_mode_t mode, i
 /*
  * The operand fetching shared by loads and stores: the displacement (modes
  * 4-7) and the index or pointer (modes 2 and 3, read from the top of the
- * stack but not yet popped). Returns STEP_CONTINUE if all went well;
- * otherwise the trap has been taken and its result is returned.
+ * stack but not yet popped). Returns false with *trap filled in, but not
+ * taken, if that fails.
  */
-static cpu_step_result_t fetch_address_operands(cpu_t *cpu, addressing_mode_t mode, int32_t *displacement,
-                                                stack_value_t *address_operand)
+static bool fetch_address_operands(cpu_t *cpu, addressing_mode_t mode, int32_t *displacement,
+                                   stack_value_t *address_operand, trap_t *trap)
 {
-    trap_t trap;
-
     *displacement = 0;
     if (mode >= MODE_FRAME) {
-        if (!fetch_displacement(cpu, displacement, &trap)) {
-            return isa_take_trap(cpu, trap);
+        if (!fetch_displacement(cpu, displacement, trap)) {
+            return false;
         }
     }
 
     address_operand->word_count = 0;
     if (mode_pops_address_operand(mode)) {
         if (!cpu_read_stack_value(cpu, 0, address_operand->words, &address_operand->word_count,
-                                  &address_operand->tag, &trap)) {
-            return isa_take_trap(cpu, trap);
+                                  &address_operand->tag, trap)) {
+            return false;
         }
         if (!is_integer_type(address_operand->tag)) {
-            return raise_type_error(cpu);
+            *trap = type_error_trap(cpu);
+            return false;
         }
     }
-    return STEP_CONTINUE;
+    return true;
 }
 
 static cpu_step_result_t execute_store(cpu_t *cpu, uint8_t opcode)
@@ -2286,9 +2290,8 @@ static cpu_step_result_t execute_store(cpu_t *cpu, uint8_t opcode)
 
     int32_t displacement;
     stack_value_t address_operand;
-    cpu_step_result_t operand_result = fetch_address_operands(cpu, mode, &displacement, &address_operand);
-    if (operand_result != STEP_CONTINUE) {
-        return operand_result;
+    if (!fetch_address_operands(cpu, mode, &displacement, &address_operand, &trap)) {
+        return isa_take_trap(cpu, trap);
     }
 
     /* The value is below the index or pointer, if there is one. */
@@ -2369,19 +2372,18 @@ static cpu_step_result_t execute_add_displacement_to_stack_pointer(cpu_t *cpu, u
  */
 /*
  * Read a code address from the top of the stack, without popping it: a word
- * is a PC in the current CSEL, a double word a far address. Returns
- * STEP_CONTINUE if all went well; otherwise the trap (a type error for any
- * other type) has been taken and its result is returned.
+ * is a PC in the current CSEL, a double word a far address. Any other type is
+ * a type error. Returns false with *trap filled in, but not taken, on any trap.
  */
-static cpu_step_result_t read_code_target(cpu_t *cpu, stack_value_t *target,
-                                          uint8_t *target_selector, word_t *target_counter)
+static bool read_code_target(cpu_t *cpu, stack_value_t *target,
+                             uint8_t *target_selector, word_t *target_counter, trap_t *trap)
 {
-    trap_t trap;
-    if (!cpu_read_stack_value(cpu, 0, target->words, &target->word_count, &target->tag, &trap)) {
-        return isa_take_trap(cpu, trap);
+    if (!cpu_read_stack_value(cpu, 0, target->words, &target->word_count, &target->tag, trap)) {
+        return false;
     }
     if (!is_integer_type(target->tag)) {
-        return raise_type_error(cpu);
+        *trap = type_error_trap(cpu);
+        return false;
     }
 
     *target_selector = cpu->code_selector;
@@ -2389,7 +2391,7 @@ static cpu_step_result_t read_code_target(cpu_t *cpu, stack_value_t *target,
     if (target->word_count == 2) {
         *target_selector = (uint8_t)(target->words[1] & 0xFFu);
     }
-    return STEP_CONTINUE;
+    return true;
 }
 
 static cpu_step_result_t execute_call_stack(cpu_t *cpu, uint8_t opcode)
@@ -2400,9 +2402,8 @@ static cpu_step_result_t execute_call_stack(cpu_t *cpu, uint8_t opcode)
     word_t procedure_counter = 0;
     trap_t trap;
 
-    cpu_step_result_t target_result = read_code_target(cpu, &target, &procedure_selector, &procedure_counter);
-    if (target_result != STEP_CONTINUE) {
-        return target_result;
+    if (!read_code_target(cpu, &target, &procedure_selector, &procedure_counter, &trap)) {
+        return isa_take_trap(cpu, trap);
     }
     if (!call_procedure(cpu, target.word_count, procedure_selector, procedure_counter, &trap)) {
         return isa_take_trap(cpu, trap);
@@ -2421,10 +2422,10 @@ static cpu_step_result_t execute_jump(cpu_t *cpu, uint8_t opcode)
     stack_value_t target;
     uint8_t target_selector = 0;
     word_t target_counter = 0;
+    trap_t trap;
 
-    cpu_step_result_t target_result = read_code_target(cpu, &target, &target_selector, &target_counter);
-    if (target_result != STEP_CONTINUE) {
-        return target_result;
+    if (!read_code_target(cpu, &target, &target_selector, &target_counter, &trap)) {
+        return isa_take_trap(cpu, trap);
     }
 
     /* Nothing below can trap. */
@@ -2858,9 +2859,8 @@ static cpu_step_result_t execute_load_address(cpu_t *cpu, uint8_t opcode)
 
     int32_t displacement;
     stack_value_t address_operand;
-    cpu_step_result_t operand_result = fetch_address_operands(cpu, mode, &displacement, &address_operand);
-    if (operand_result != STEP_CONTINUE) {
-        return operand_result;
+    if (!fetch_address_operands(cpu, mode, &displacement, &address_operand, &trap)) {
+        return isa_take_trap(cpu, trap);
     }
 
     /* A size of 1 makes mode 2's index unscaled; mode 1's advance is not applied. */
@@ -2928,9 +2928,8 @@ static cpu_step_result_t execute_load(cpu_t *cpu, uint8_t opcode)
 
     int32_t displacement;
     stack_value_t address_operand;
-    cpu_step_result_t operand_result = fetch_address_operands(cpu, mode, &displacement, &address_operand);
-    if (operand_result != STEP_CONTINUE) {
-        return operand_result;
+    if (!fetch_address_operands(cpu, mode, &displacement, &address_operand, &trap)) {
+        return isa_take_trap(cpu, trap);
     }
 
     address_wrap_t wrap;
