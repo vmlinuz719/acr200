@@ -700,7 +700,8 @@ static cpu_step_result_t execute_swap(cpu_t *cpu, uint8_t opcode)
  * word source with a double word destination is sign-extended; a double
  * word source with a word destination is narrowing, so a type error. Mixing
  * integers and floats is a type error. Floats: see float_arithmetic_instruction().
- * Two BCD slices: see decimal_arithmetic_instruction().
+ * Two BCD slices: see decimal_arithmetic_instruction(). Two character
+ * slices, CMP only: see character_compare_instruction().
  *
  * SUB subtracts the source from the destination. For integers, C is set
  * when there is no borrow (the destination is at least the source, as
@@ -1310,6 +1311,64 @@ static cpu_step_result_t execute_make_bcd_slice(cpu_t *cpu, uint8_t opcode)
     return push_slice(cpu, &length, &pointer, &result);
 }
 
+/* ---- Character strings ---------------------------------------------------------- */
+
+/*
+ * Read character `index` of a string. `*memory_word` keeps the word it is in
+ * between calls: reading the characters in order from 0 reads each word once.
+ */
+static bool read_character(cpu_t *cpu, const character_slice_t *slice, unsigned index,
+                           word_t *memory_word, uint8_t *character, trap_t *trap)
+{
+    unsigned position = slice->base_character + index;
+    bool is_low_byte = position % 2 != 0;
+    if (index == 0 || !is_low_byte) {
+        virtual_address_t address = (slice->base_address + position / 2) & VIRTUAL_ADDRESS_MASK;
+        if (!cpu_load_words(cpu, address, WRAP_AT_24_BITS, memory_word, 1, trap)) {
+            return false;
+        }
+    }
+    *character = (uint8_t)(is_low_byte ? *memory_word & 0xFFu : *memory_word >> 8);
+    return true;
+}
+
+/*
+ * CMP on two character slices: the first characters that differ, compared as
+ * unsigned numbers, decide; if there are none, the shorter string is less.
+ * Nothing past the first difference is read.
+ */
+static cpu_step_result_t character_compare_instruction(cpu_t *cpu, const stack_value_t *source,
+                                                       const stack_value_t *destination)
+{
+    character_slice_t source_slice = character_slice_from_words(source->words);
+    character_slice_t destination_slice = character_slice_from_words(destination->words);
+    unsigned common_length = source_slice.length < destination_slice.length ? source_slice.length
+                                                                            : destination_slice.length;
+    bool less = destination_slice.length < source_slice.length;
+    bool equal = destination_slice.length == source_slice.length;
+    word_t source_word = 0;
+    word_t destination_word = 0;
+
+    for (unsigned index = 0; index < common_length; index++) {
+        uint8_t source_character;
+        uint8_t destination_character;
+        trap_t trap;
+        if (!read_character(cpu, &source_slice, index, &source_word, &source_character, &trap)
+            || !read_character(cpu, &destination_slice, index, &destination_word, &destination_character, &trap)) {
+            return isa_take_trap(cpu, trap);
+        }
+        if (source_character != destination_character) {
+            less = destination_character < source_character;
+            equal = false;
+            break;
+        }
+    }
+
+    cpu->stack_pointer = (word_t)(cpu->stack_pointer + source->word_count + destination->word_count);
+    set_arithmetic_flags(cpu, less, equal, false, false);
+    return STEP_CONTINUE;
+}
+
 /* Pop the source and combine it with the destination. */
 static cpu_step_result_t two_operand_instruction(cpu_t *cpu, two_operand_operation_t operation)
 {
@@ -1338,6 +1397,10 @@ static cpu_step_result_t two_operand_instruction(cpu_t *cpu, two_operand_operati
     }
     if (source.tag == TAG_BCD_SLICE && destination.tag == TAG_BCD_SLICE) {
         return decimal_arithmetic_instruction(cpu, operation, &source, &destination);
+    }
+    if (source.tag == TAG_CHARACTER_SLICE && destination.tag == TAG_CHARACTER_SLICE
+        && operation == OPERATION_COMPARE) {
+        return character_compare_instruction(cpu, &source, &destination);
     }
     return raise_type_error(cpu);
 }

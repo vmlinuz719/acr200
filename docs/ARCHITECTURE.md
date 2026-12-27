@@ -228,7 +228,9 @@ A character slice points to a string of 8-bit characters in memory:
 
 - Bytes are numbered from the most significant end: byte 0 is bits 0-7 of
   the word, byte 1 is bits 8-15.
-- [MKCS](#mkcs) makes one. No instruction works on the characters yet.
+- A string runs on into the following words as a 24-bit address, carrying
+  into the selector.
+- [MKCS](#mkcs) makes a slice, and [CMP](#cmp) compares two strings.
 - A slice is a pointer: copying it with CPY does not copy the string.
 
 ### Packed BCD slices
@@ -270,6 +272,8 @@ A BCD slice points to a signed packed decimal number in memory:
   multiplicand, the multiplicand no wider than the addend. The amount of a
   shift or rotate is not combined with the value, so it may be either
   width.
+- A character slice combines only with another character slice, and only in
+  CMP.
 - A BCD slice combines only with another BCD slice. CVTW, CVTL and CVTD
   convert between BCD and integers.
 - Mixing integers and floats is a type error; converting between them
@@ -1264,8 +1268,9 @@ pushes a [character slice](#character-slices) that starts at base character
 CPY, DLT, CPYP, DLTP, SWP and ST handle the slice like any other value, and
 LDCS loads one. MKCS always makes base character 0; for a string that starts
 at the second character of a word, a program builds the slice's three words
-in memory and loads them with LDCS, which ignores their tags. Arithmetic, logic, conversions, CMP and TST
-give a type error.
+in memory and loads them with LDCS, which ignores their tags. [CMP](#cmp)
+compares two strings. Arithmetic, logic, conversions and TST give a type
+error.
 
 ### Packed BCD instructions
 
@@ -1531,6 +1536,16 @@ a trap the stack is unchanged.
   - V: unordered (either operand is a NaN). C: cleared.
   - Only a signalling NaN raises an exception (invalid), which takes trap
     10 if unmasked.
+- BCD slices: see [packed BCD instructions](#packed-bcd-instructions).
+- Character slices: the strings they point to are compared character by
+  character, as unsigned 8-bit numbers, and the first difference decides.
+  If one string is the start of the other, the shorter is less.
+  - N: destination < source. Z: equal (same length and characters). V and C:
+    cleared, so use the signed branches (BLSS, BGEQ, ...); the unsigned ones
+    mean nothing here.
+  - Nothing past the first difference is read, so only memory up to there
+    has to be present. If the lengths differ, that alone does not decide the
+    order, so the characters are still compared.
 
 ### TST
 
@@ -1551,7 +1566,7 @@ unchanged.
   - loading SP, FP and SSEL directly
   - compare-and-swap
   - unsigned division (DIV and RMD are signed)
-  - working on the characters of a character slice
+  - working on the characters of a character slice, other than CMP
 - Starting secondary CPUs; inter-processor interrupts.
 - Hardware multitasking.
 - Recovering a double-faulted CPU.

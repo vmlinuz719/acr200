@@ -25,6 +25,8 @@ typedef struct {
     word_t length;
 } character_slice_t;
 
+character_slice_t character_slice_from_words(const word_t *words); /* ignores the reserved bits */
+
 /* The reserved bits are written as 0. */
 void character_slice_to_words(const character_slice_t *slice, word_t *words);
 

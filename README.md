@@ -108,7 +108,7 @@ prints a summary line; `make test` fails if any case does. A single suite runs w
 | `test_loops.py` | SOBGTR and AOBLEQ: counters, displacements, flags, branching |
 | `test_conversions.py` | CVTW to CVTEF: truncation, saturation, rounding, exceptions, the floating-point trap |
 | `test_decimal.py` | Packed BCD slices: MKPS, CVTD, LD, arithmetic, CMP, TST, CVTW and CVTL against Python integers, invalid digits, faults |
-| `test_characters.py` | Character slices: MKCS, LD, stack instructions and ST on them, type errors, faults |
+| `test_characters.py` | Character slices: MKCS, LD, CMP against Python byte strings, stack instructions and ST on them, type errors, faults |
 | `test_fibonacci.py` | The example in `examples/fib.ini`, for n = 0 to 47 |
 | `test_collatz.py` | The example in `examples/collatz.ini`, for every n from 0 to 65535 |
 | `test_records.py` | SPLTR, MKR and MKIR: round trips, returning through a made record, type errors, privilege, faults |

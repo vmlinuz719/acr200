@@ -1,17 +1,21 @@
 """
-Tests for character slices: MKCS (60), LD type 5, and the instructions that handle a
+Tests for character slices: MKCS (60), LD type 5, CMP, and the instructions that handle a
 slice as a stack value or reject it.
 """
+
+import random
 
 from acr200 import *
 from test_decimal import AREA_WORDS, BELOW, FILLER, FILLER_TAG, Case, slice_load_cases
 
 OPCODE_MAKE_SLICE = 0x60
+OPCODE_COMPARE = 0x8F
 OPCODE_STORE_BY_POINTER = 0x03
 TAG_CHARACTER_SLICE = 5
 TRAP_PAGE_NOT_PRESENT = 2
 TRAP_SLICE_BOUNDS = 13
 AREA = 0x3000
+OTHER_AREA = 0x4000
 
 
 def character_slice(address, length, base_character=0):
@@ -74,9 +78,10 @@ def stack_value_cases():
     # INC, DEC, COM, NEG, TST and the conversions
     for opcode in [*range(0x82, 0x87), *range(0xC8, 0xD0)]:
         cases.append(Case(f"{opcode:X} on a slice", opcode, [BELOW, value], trap=TRAP_TYPE_ERROR))
-    # Two-operand arithmetic, logic, CMP and shifts
+    # Two-operand arithmetic, logic, CMP and shifts; CMP takes two slices
     for opcode in [*range(0x8A, 0x91), *range(0x92, 0x98)]:
-        for operands in ([value, value], [value, word(1)], [word(1), value]):
+        pairs = [[value, value], [value, word(1)], [word(1), value], [value, Value(6, [0, 0])], [Value(6, [0, 0]), value]]
+        for operands in pairs[1:] if opcode == OPCODE_COMPARE else pairs:
             cases.append(Case(f"{opcode:X} on {operands}", opcode, operands, trap=TRAP_TYPE_ERROR))
     return cases
 
@@ -87,10 +92,76 @@ def load_cases():
     return slice_load_cases(value, 5)
 
 
+def string_image(text, base_character):
+    """Memory holding `text`, with 0xEE in the bytes that do not belong to it."""
+    data = b"\xEE" * base_character + text
+    data += b"\xEE" * (len(data) % 2)
+    image = [(data[index] << 8 | data[index + 1], FILLER_TAG) for index in range(0, len(data), 2)]
+    return image + [(0xEEEE, FILLER_TAG)] * (AREA_WORDS - len(image))
+
+
+def compare_flags(destination, source):
+    return (int(destination < source), int(destination == source), 0, 0)  # bytes compare as CMP does
+
+
+def compare_case(destination, source, destination_base=0, source_base=0, addresses=(AREA, OTHER_AREA), **options):
+    values = [character_slice(address, len(text), base) for address, text, base in
+              zip(addresses, (destination, source), (destination_base, source_base))]
+    for value in values:
+        value.words[1] |= 0xFD00  # reserved bits are ignored
+    areas = {addresses[0]: string_image(destination, destination_base),
+             addresses[1]: string_image(source, source_base)}
+    if "trap" not in options:
+        options.update(after=[BELOW], flags=compare_flags(destination, source))
+    return Case(f"CMP {destination[:20]}/{destination_base} {source[:20]}/{source_base}", OPCODE_COMPARE,
+                [BELOW] + values, areas=areas, **options)
+
+
+def compare_cases():
+    generator = random.Random(60)
+    texts = [b"", b"a", b"b", b"ab", b"abc", b"abd", b"abcd", b"Abcd", b"\0", b"\x7F", b"\x80", b"\xFF", b"a\0", b"a\xEE"]
+    pairs = [(first, second) for first in texts for second in texts]
+    for _ in range(60):
+        first = bytes(generator.choice(b"\0a\xFF") for _ in range(generator.randrange(1, 19)))
+        second = bytearray(first[:generator.randrange(len(first) + 1)] if generator.random() < 0.5 else first)
+        if second and generator.random() < 0.7:
+            second[generator.randrange(len(second))] = generator.choice(b"\0a\xFF")
+        pairs.append((first, bytes(second)))
+    cases = [compare_case(first, second, first_base, second_base)
+             for first, second in pairs for first_base in (0, 1) for second_base in (0, 1)]
+
+    # Across a 64K boundary the address carries into the selector.
+    for second in (b"abcdefgh", b"abcdefgz"):
+        cases.append(compare_case(b"abcdefgh", second, 1, 0, addresses=(0x1FFFE, 0x2FFFF)))
+
+    # Overlapping strings, and the longest length: memory is 0 apart from what the case deposits.
+    for first, second, flags in ((character_slice(0x20000, 0xFFFF, 1), character_slice(0x30000, 0xFFFF), (0, 1, 0, 0)),
+                                 (character_slice(0x20000, 0xFFFE), character_slice(0x20001, 0xFFFF), (1, 0, 0, 0))):
+        cases.append(Case(f"CMP {first} {second}", OPCODE_COMPARE, [BELOW, first, second], [BELOW], flags))
+    last = 0x20000 + 0x7FFF  # holds the last character of a string of 65535, and one byte after it
+    for value, flags in ((0x00FF, (0, 1, 0, 0)), (0x0100, (0, 0, 0, 0))):
+        cases.append(Case(f"CMP last word {value:04X}", OPCODE_COMPARE,
+                          [BELOW, character_slice(0x20000, 0xFFFF), character_slice(0x30000, 0xFFFF)], [BELOW], flags,
+                          setup=[f"d 0x{last:X} 0x{value:04X}"]))
+
+    # A string that runs into a missing page faults only if CMP gets that far.
+    directory, table, present = 0x50, 0x51, 0x8000
+    setup = [f"d 0x{directory << 8:X} 0x{present | table:X}", f"d pdr 0x{directory:X}"]
+    setup += [f"d 0x{(table << 8) + page:X} 0x{present | page:X}" for page in (0x01, 0x30, 0x40, 0xFF)]
+    paged = {"psw": PSW_SUPERVISOR | PSW_FLAGS | 0x0020, "setup": setup}
+    edge = 0x30FE
+    for addresses in ((edge, OTHER_AREA), (OTHER_AREA, edge)):
+        cases.append(compare_case(b"abcdef", b"abcdef", addresses=addresses, trap=TRAP_PAGE_NOT_PRESENT,
+                                  fault_address=0x3100, **paged))
+        cases.append(compare_case(b"abcdef", b"abczzz", addresses=addresses, **paged))
+        cases.append(compare_case(b"abcd", b"abcd", addresses=addresses, **paged))
+    return cases
+
+
 def main():
     binary = binary_from_arguments()
     report = Report("characters")
-    cases = make_slice_cases() + stack_overflow_cases() + stack_value_cases() + load_cases()
+    cases = make_slice_cases() + stack_overflow_cases() + stack_value_cases() + load_cases() + compare_cases()
     for case, result in zip(cases, run_cases(binary, [case.commands for case in cases])):
         problems = case.problems(result)
         report.check(case.name, not problems, "; ".join(problems))
