@@ -1,5 +1,5 @@
 """
-Tests for packed BCD slices: MKPS (61), MOVC (62), MOVCLA (63), MOVCLAP (64), CVTD (CF), LD type 6, and CMP, TST, CVTW, CVTL,
+Tests for packed BCD slices: MKPS (61), MOVC (62), MOVCLA (63), MOVCLAP (64), MOVCRA (65), CVTD (CF), LD type 6, and CMP, TST, CVTW, CVTL,
 ADD, SUB, MUL, DIV and RMD on slices.
 
 Most cases deposit numbers in memory and slices on the stack, run one
@@ -16,6 +16,7 @@ OPCODE_MAKE_SLICE = 0x61
 OPCODE_MOVE = 0x62
 OPCODE_MOVE_LEFT = 0x63
 OPCODE_MOVE_PAD = 0x64
+OPCODE_MOVE_RIGHT = 0x65
 OPCODE_COPY = 0x80
 OPCODE_TEST = 0x86
 OPCODE_COMPARE = 0x8F
@@ -202,6 +203,17 @@ def move_left_case(destination, source, padding=None):
                 areas_after={DESTINATION: area_image(nibbles + [0xD if minus else 0xC], destination.base_digit, TAG_WORD)})
 
 
+def move_right_case(destination, source):
+    """MOVCRA: the last digits are replaced, the others kept, and the sign copied, unless the result is zero."""
+    slices = [operand.slice_at(address) for operand, address in ((destination, DESTINATION), (source, SOURCE))]
+    count = min(source.length, destination.length)
+    nibbles = destination.nibbles[:destination.length - count] + source.nibbles[source.length - count:-1]
+    minus = source.nibbles[-1] in (0xB, 0xD) and any(nibbles)
+    return Case(f"MOVCRA {source.nibbles} to {destination.nibbles}", OPCODE_MOVE_RIGHT, [BELOW] + slices,
+                [BELOW, slices[0]], areas={SOURCE: source.image(), DESTINATION: destination.image()},
+                areas_after={DESTINATION: area_image(nibbles + [0xD if minus else 0xC], destination.base_digit, TAG_WORD)})
+
+
 def one_operand_cases(operand):
     number = operand.number
     before = [BELOW, operand.slice_at(SOURCE)]
@@ -252,12 +264,14 @@ def value_cases():
                           nibbles=[0xF] * destination.length + [0])
         cases += [move_case(destination, source), move_case(source, destination), move_case(garbage, source)]
         cases += [move_left_case(destination, source), move_left_case(source, destination), move_left_case(garbage, source)]
+        cases += [move_right_case(destination, source), move_right_case(source, destination), move_right_case(garbage, source)]
         for padding in (0, 7, 0xFFA9):  # only the last digit counts
             cases += [move_left_case(garbage, source, padding), move_left_case(source, destination, padding)]
 
     # Minus zero copied over the start of a number: the digits left alone decide whether the sign stays.
     for length in range(4):
         for number in (0, 5, 9000, 12345):
+            cases.append(move_right_case(Operand(number, 6, 1), Operand(0, length, 2, sign=0xD)))
             for padding in (None, 0, 3):
                 cases.append(move_left_case(Operand(number, 6, 1), Operand(0, length, 2, sign=0xD), padding))
 
@@ -299,7 +313,7 @@ def type_error_cases():
     decimal = bcd_slice(SOURCE, 0, 3)
     cases = []
     two_operand = {**ARITHMETIC, "CMP": OPCODE_COMPARE, "MOVC": OPCODE_MOVE, "MOVCLA": OPCODE_MOVE_LEFT,
-                   "MOVCLAP": OPCODE_MOVE_PAD}
+                   "MOVCLAP": OPCODE_MOVE_PAD, "MOVCRA": OPCODE_MOVE_RIGHT}
     for name, opcode in two_operand.items():
         for other in (word(1), double_word(1), float64(1.0), Value(TAG_CHARACTER_SLICE, [0])):
             cases.append(Case(f"{name} slice, tag {other.tag}", opcode, [decimal, other], trap=TRAP_TYPE_ERROR))
@@ -333,7 +347,7 @@ def invalid_number_cases():
                                   areas={SOURCE: source.image(), DESTINATION: destination.image()},
                                   trap=TRAP_INVALID_DECIMAL, fault_address=address + bad_word))
         for name, opcode, padding in (("MOVC", OPCODE_MOVE, []), ("MOVCLA", OPCODE_MOVE_LEFT, []),
-                                      ("MOVCLAP", OPCODE_MOVE_PAD, [word(0)])):
+                                      ("MOVCLAP", OPCODE_MOVE_PAD, [word(0)]), ("MOVCRA", OPCODE_MOVE_RIGHT, [])):
             cases.append(Case(f"{name} of invalid number {nibbles}", opcode,
                               [good.slice_at(DESTINATION), bad.slice_at(SOURCE)] + padding,
                               areas={SOURCE: bad.image(), DESTINATION: good.image()},
@@ -364,7 +378,8 @@ def memory_cases():
     source, destination = Operand(-5, 1), Operand(123456789, 9)
     areas = {SOURCE: source.image(), address: destination.image()}
     virtual = PSW_SUPERVISOR | PSW_FLAGS | 0x0020
-    for name, opcode in {**ARITHMETIC, "MOVC": OPCODE_MOVE, "MOVCLA": OPCODE_MOVE_LEFT}.items():
+    for name, opcode in {**ARITHMETIC, "MOVC": OPCODE_MOVE, "MOVCLA": OPCODE_MOVE_LEFT,
+                         "MOVCRA": OPCODE_MOVE_RIGHT}.items():
         cases.append(Case(f"{name} into a read-only page", opcode,
                           [destination.slice_at(address), source.slice_at(SOURCE)], areas=areas,
                           trap=TRAP_READ_ONLY, fault_address=0x4100, psw=virtual, setup=setup))
@@ -395,6 +410,10 @@ def memory_cases():
     cases.append(Case("MOVC to an overlapping number", OPCODE_MOVE, [bcd_slice(SOURCE, 1, 4), low.slice_at(SOURCE)],
                       [bcd_slice(SOURCE, 1, 4)], areas={SOURCE: low.image()},
                       areas_after={SOURCE: [(0x1012, TAG_WORD), (0x3D57, TAG_WORD)] + low.image()[2:]}))
+    # MOVCRA to 2 digits that start at digit 1 of the same word: 23, then the sign.
+    cases.append(Case("MOVCRA to an overlapping number", OPCODE_MOVE_RIGHT, [bcd_slice(SOURCE, 1, 2), low.slice_at(SOURCE)],
+                      [bcd_slice(SOURCE, 1, 2)], areas={SOURCE: low.image()},
+                      areas_after={SOURCE: [(0x123D, TAG_WORD)] + low.image()[1:]}))
     # The same with MOVCLA: the fourth digit, 7 of the filler, is left alone.
     cases.append(Case("MOVCLA to an overlapping number", OPCODE_MOVE_LEFT, [bcd_slice(SOURCE, 1, 4), low.slice_at(SOURCE)],
                       [bcd_slice(SOURCE, 1, 4)], areas={SOURCE: low.image()},

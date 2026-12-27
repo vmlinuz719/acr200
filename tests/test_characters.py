@@ -1,5 +1,5 @@
 """
-Tests for character slices: MKCS (60), LD type 5, CMP, MOVC (62), MOVCLA (63) and MOVCLAP (64) (and
+Tests for character slices: MKCS (60), LD type 5, CMP, MOVC (62), MOVCLA (63), MOVCLAP (64) and MOVCRA (65) (and
 resuming them, with PSW.IP set), and the instructions that handle a slice as a
 stack value or reject it. The moves of BCD slices are in test_decimal.py.
 """
@@ -14,7 +14,9 @@ OPCODE_MAKE_SLICE = 0x60
 OPCODE_MOVE = 0x62
 OPCODE_MOVE_LEFT = 0x63
 OPCODE_MOVE_PAD = 0x64
-MOVES = {"MOVC": OPCODE_MOVE, "MOVCLA": OPCODE_MOVE_LEFT, "MOVCLAP": OPCODE_MOVE_PAD}
+OPCODE_MOVE_RIGHT = 0x65
+MOVES = {"MOVC": OPCODE_MOVE, "MOVCLA": OPCODE_MOVE_LEFT, "MOVCLAP": OPCODE_MOVE_PAD,
+         "MOVCRA": OPCODE_MOVE_RIGHT}
 PADDING = 0x2A
 PADDING_WORD = Value(TAG_WORD, [0xAB00 | PADDING])  # the high byte is ignored
 OPCODE_COMPARE = 0x8F
@@ -253,6 +255,8 @@ def move_case(name, destination, source, destination_base=0, source_base=0, addr
              addresses[1]: string_image(source, source_base)}
     padded = name == "MOVCLAP"
     copied = min(len(source), len(destination))
+    source_start, destination_start = ((len(source) - copied, len(destination) - copied) if name == "MOVCRA"
+                                       else (0, 0))
     done = range(resume_at or 0, stops_at if stops_at is not None else len(destination) if padded else copied)
     operands = [BELOW] + values + ([PADDING_WORD] if padded else [])
     if stops_at is not None:
@@ -260,8 +264,9 @@ def move_case(name, destination, source, destination_base=0, source_base=0, addr
     elif "trap" not in options:
         options.update(after=[BELOW, values[0]])
     if stops_at is not None or "trap" not in options:
-        options.update(areas_after={addresses[0]: moved_image(areas[addresses[0]], destination_base,
-                                                              {index: source[index] if index < copied else PADDING
+        options.update(areas_after={addresses[0]: moved_image(areas[addresses[0]],
+                                                              destination_base + destination_start,
+                                                              {index: source[source_start + index] if index < copied else PADDING
                                                                for index in done})})
     psw = options.pop("psw", PSW_SUPERVISOR | PSW_FLAGS)
     in_progress = stops_at is not None
@@ -283,18 +288,22 @@ def overlapping_move_case(name, source_offset, destination_offset, length, resum
     source_length = length if source_length is None else source_length
     copied = min(length, source_length)
     order = list(range(copied))
-    if 0 < destination_offset - source_offset < copied:
+    source_start, destination_start = source_offset, destination_offset
+    if name == "MOVCRA":
+        source_start += source_length - copied
+        destination_start += length - copied
+    if 0 < destination_start - source_start < copied:
         order.reverse()  # the last character first, which is what a restart index counts
     if name == "MOVCLAP":
         order += range(copied, length)
-    written = {index: data[source_offset + index] if index < copied else PADDING for index in order[resume_at or 0:]}
+    written = {index: data[source_start + index] if index < copied else PADDING for index in order[resume_at or 0:]}
     padding = [PADDING_WORD] if name == "MOVCLAP" else []
     slices = [character_slice(AREA + destination_offset // 2, length, destination_offset % 2),
               character_slice(AREA + source_offset // 2, source_length, source_offset % 2)]
     return Case(f"{name} {source_length} to {length} characters, {source_offset} to {destination_offset} from {resume_at}",
                 MOVES[name],
                 [BELOW] + slices + padding + ([] if resume_at is None else [word(resume_at)]), [BELOW, slices[0]],
-                areas={AREA: image}, areas_after={AREA: moved_image(image, destination_offset, written)},
+                areas={AREA: image}, areas_after={AREA: moved_image(image, destination_start, written)},
                 psw=PSW_SUPERVISOR | PSW_FLAGS | (0 if resume_at is None else PSW_IN_PROGRESS))
 
 
@@ -309,7 +318,7 @@ def move_cases(name):
                     for resume_at in (None, 0, 1, 2, 7, 8, 0xFFFF):
                         cases.append(move_case(name, destination, source, destination_base, source_base, resume_at=resume_at))
 
-    # Too long for the destination: MOVCLA and MOVCLAP copy what fits.
+    # Too long for the destination: the others copy what fits.
     if name != "MOVC":
         for source in texts[1:]:
             for length in range(len(source)):
@@ -362,16 +371,24 @@ def move_cases(name):
     for addresses, commands, trap in (((edge, OTHER_AREA), setup, TRAP_PAGE_NOT_PRESENT),
                                       ((OTHER_AREA, edge), setup, TRAP_PAGE_NOT_PRESENT),
                                       ((edge, OTHER_AREA), locked, TRAP_READ_ONLY)):
+        # MOVCRA does not write the first of the 7 characters.
+        reached = 3 if name == "MOVCRA" and addresses[0] == edge else 4
         for resume_at in (None, 0, 1, 3, 4, 5):
-            cases.append(move_case(name, b"ABCDEFG", b"abcdef", addresses=addresses, trap=trap, fault_address=0x3100,
-                                   resume_at=resume_at, stops_at=max(resume_at or 0, 4), setup=commands, **paged))
+            stops_at = max(resume_at or 0, reached)
+            cases.append(move_case(name, b"ABCDEFG", b"abcdef", addresses=addresses, trap=trap,
+                                   fault_address=edge + (stops_at + 4 - reached) // 2,
+                                   resume_at=resume_at, stops_at=stops_at, setup=commands, **paged))
         if name == "MOVCLAP" and addresses[0] == edge:  # stopped while padding, not copying
             for resume_at in (None, 0, 2, 3, 4, 5):
                 cases.append(move_case(name, b"ABCDEFG", b"ab", addresses=addresses, trap=trap, fault_address=0x3100,
                                        resume_at=resume_at, stops_at=max(resume_at or 0, 4), setup=commands, **paged))
-        if name != "MOVC":  # the part that does not fit is not read
+        if name in ("MOVCLA", "MOVCLAP"):  # the part that does not fit is not read
             cases.append(move_case(name, b"ABCD", b"abcdef", addresses=addresses, setup=commands, **paged))
         cases.append(move_case(name, b"ABCD", b"abcd", addresses=addresses, setup=commands, **paged))
+    if name == "MOVCRA":  # neither the part that does not fit nor the part left alone is touched: page 2F is missing
+        before_edge = 0x2FFF
+        cases.append(move_case(name, b"ABCD", b"abcdef", addresses=(OTHER_AREA, before_edge), setup=setup, **paged))
+        cases.append(move_case(name, b"ABCDEF", b"abcd", addresses=(before_edge, OTHER_AREA), setup=setup, **paged))
     cases.append(move_case(name, b"ABCDEFG", b"abcdef", addresses=(OTHER_AREA, edge), setup=locked, **paged))
     return cases
 
@@ -392,8 +409,10 @@ def check_move_after_page_faults(binary, report, name):
     for title, destination, faults in (("apart", 0x40FE, 4), ("up over itself", source + 10, 2),
                                        ("down over itself", source - 10, 2)):
         # MOVCLA: 7 source characters do not fit. MOVCLAP: the last 50 characters are padding.
-        source_length = len(text) + {"MOVC": 0, "MOVCLA": 7, "MOVCLAP": -50}[name]
-        slices = [character_slice(destination, len(text)), character_slice(source, source_length)]
+        # MOVCRA: the 8 source characters before the text do not fit.
+        source_length = len(text) + {"MOVC": 0, "MOVCLA": 7, "MOVCLAP": -50, "MOVCRA": 8}[name]
+        slices = [character_slice(destination, len(text)),
+                  character_slice(source - (4 if name == "MOVCRA" else 0), source_length)]
         stack = stack_image([BELOW] + slices + ([PADDING_WORD] if name == "MOVCLAP" else []))
         start, final = STACK_END - len(stack), STACK_END - 5
         commands = (["reset"] + deposit_memory_image(start, stack)

@@ -26,6 +26,7 @@
  *   62     MOVC    copy the string or BCD number one slice points to over another's
  *   63     MOVCLA  MOVC of as much as fits; BCD digits are left-aligned
  *   64     MOVCLAP pop a padding character or digit, then MOVCLA and pad the rest
+ *   65     MOVCRA  MOVCLA, but right-aligned
  *   80     CPY     push a copy of the top stack item
  *   81     DLT     delete the top stack item
  *   82     INC     add 1 to the top item
@@ -129,6 +130,7 @@
 #define OPCODE_MOVC  0x62
 #define OPCODE_MOVCLA 0x63
 #define OPCODE_MOVCLAP 0x64
+#define OPCODE_MOVCRA 0x65
 #define OPCODE_CPY   0x80
 #define OPCODE_DLT   0x81
 #define OPCODE_INC   0x82
@@ -1343,7 +1345,7 @@ static cpu_step_result_t execute_make_bcd_slice(cpu_t *cpu, uint8_t opcode)
 
 /* ---- Long instructions ------------------------------------------------------------
  *
- * CMP, MOVC, MOVCLA and MOVCLAP of character strings can run for a long time, so
+ * CMP and the moves (62-65) of character strings can run for a long time, so
  * they can stop part way through. IP is set while one runs. A page fault or an
  * interrupt saves the number of characters done, the restart index, on the
  * stack above the operands, and leaves IP set. The instruction continues from there when
@@ -1549,7 +1551,7 @@ static cpu_step_result_t character_compare_instruction(cpu_t *cpu, const stack_v
     return STEP_CONTINUE;
 }
 
-/* ---- Moving data (62-64) ---------------------------------------------------------------
+/* ---- Moving data (62-65) ---------------------------------------------------------------
  *
  * MOVC copies what the source slice (the top item) points to over what the
  * destination slice (the next item) points to, then pops the source slice.
@@ -1564,7 +1566,16 @@ static cpu_step_result_t character_compare_instruction(cpu_t *cpu, const stack_v
  * MOVCLAP is MOVCLA with a third operand, on top of the source slice, which it
  * also pops: a word with a character (low 8 bits) or a digit (low 4 bits) that
  * replaces the rest of the destination.
+ *
+ * MOVCRA is MOVCLA aligned at the right: the last characters or digits of the
+ * source, as many as fit, go to the end of the destination.
  */
+
+typedef enum {
+    MOVE_WHOLE,         /* MOVC: trap if the source does not fit */
+    MOVE_LEFT_ALIGNED,  /* MOVCLA, MOVCLAP */
+    MOVE_RIGHT_ALIGNED, /* MOVCRA */
+} move_alignment_t;
 
 /* MOVC does not fit: blame the source slice, which is below the restart index, if there is one. */
 static cpu_step_result_t raise_move_too_long(cpu_t *cpu, bool resumed)
@@ -1589,26 +1600,39 @@ static bool must_move_backward(const character_slice_t *source, const character_
     return distance > 0 && distance < length;
 }
 
+/* Make a slice start `count` characters later, with the same end. */
+static void skip_characters(character_slice_t *slice, unsigned count)
+{
+    unsigned position = slice->base_character + count;
+    slice->base_address = (slice->base_address + position / 2) & VIRTUAL_ADDRESS_MASK;
+    slice->base_character = position % 2;
+    slice->length = (word_t)(slice->length - count);
+}
+
 /*
- * MOVC or MOVCLA (`left_aligned`) on two character slices: a long instruction.
- * Destination characters past the source's length are left alone, or, for
- * MOVCLAP (`padding` is not NULL), padded. That happens after all the copying,
- * since they may overlap the source, and the restart index counts on. The direction depends only on the
- * slices, so a resumed run goes the same way.
+ * The moves on two character slices: a long instruction. Destination characters
+ * that the source does not reach are left alone, or, for MOVCLAP (`padding` is
+ * not NULL), padded. That happens after all the copying, since they may
+ * overlap the source, and the restart index counts on. The direction depends
+ * only on the slices, so a resumed run goes the same way.
  */
 static cpu_step_result_t character_move_instruction(cpu_t *cpu, const stack_value_t *padding,
                                                     const stack_value_t *source,
-                                                    const stack_value_t *destination, bool left_aligned,
+                                                    const stack_value_t *destination, move_alignment_t alignment,
                                                     bool resumed, unsigned first_index)
 {
     character_slice_t source_slice = character_slice_from_words(source->words);
     character_slice_t destination_slice = character_slice_from_words(destination->words);
     unsigned length = source_slice.length;
     if (length > destination_slice.length) {
-        if (!left_aligned) {
+        if (alignment == MOVE_WHOLE) {
             return raise_move_too_long(cpu, resumed);
         }
         length = destination_slice.length;
+    }
+    if (alignment == MOVE_RIGHT_ALIGNED) { /* leave only the parts that take part */
+        skip_characters(&source_slice, source_slice.length - length);
+        skip_characters(&destination_slice, destination_slice.length - length);
     }
     bool backward = must_move_backward(&source_slice, &destination_slice, length);
     unsigned end = padding != NULL ? destination_slice.length : length;
@@ -1662,22 +1686,26 @@ static cpu_step_result_t decimal_move_instruction(cpu_t *cpu, const stack_value_
 }
 
 /*
- * MOVCLA on two BCD slices: the source's first digits replace the
- * destination's first digits, as many as both have. The destination's other
+ * MOVCLA or MOVCRA on two BCD slices: the source's first digits replace the
+ * destination's first digits, as many as both have; for MOVCRA, the last. The destination's other
  * digits are left alone and not checked. It gets the source's sign, but plus
  * if the number it then holds is zero. Like MOVC, this is all or nothing.
  *
  * MOVCLAP (`padding` is not NULL) replaces the other digits too. A padding
  * digit above 9 raises trap 12, even if it is not needed.
  */
-static cpu_step_result_t decimal_move_left_instruction(cpu_t *cpu, const stack_value_t *padding,
+static cpu_step_result_t decimal_move_part_instruction(cpu_t *cpu, const stack_value_t *padding,
                                                        const stack_value_t *source,
-                                                       const stack_value_t *destination)
+                                                       const stack_value_t *destination,
+                                                       move_alignment_t alignment)
 {
     bcd_slice_t source_slice = bcd_slice_from_words(source->words);
     bcd_slice_t destination_slice = bcd_slice_from_words(destination->words);
     unsigned digit_count = source_slice.length < destination_slice.length ? source_slice.length
                                                                           : destination_slice.length;
+    bool right_aligned = alignment == MOVE_RIGHT_ALIGNED;
+    unsigned first_source_digit = right_aligned ? source_slice.length - digit_count : 0;
+    unsigned first_digit = right_aligned ? destination_slice.length - digit_count : 0;
     unsigned word_count = bcd_slice_memory_words(&destination_slice);
     word_t memory_words[BCD_MAXIMUM_MEMORY_WORDS];
     decimal_t number;
@@ -1695,9 +1723,10 @@ static cpu_step_result_t decimal_move_left_instruction(cpu_t *cpu, const stack_v
 
     decimal_t result = { { 0 }, number.negative };
     for (unsigned position = 0; position < digit_count; position++) {
-        result.digits[destination_slice.length - 1 - position] = number.digits[source_slice.length - 1 - position];
+        result.digits[destination_slice.length - 1 - (first_digit + position)] =
+            number.digits[source_slice.length - 1 - (first_source_digit + position)];
     }
-    if (padding != NULL) {
+    if (padding != NULL) { /* only when left-aligned */
         for (; digit_count < destination_slice.length; digit_count++) {
             result.digits[destination_slice.length - 1 - digit_count] = (uint8_t)padding_digit;
         }
@@ -1706,11 +1735,11 @@ static cpu_step_result_t decimal_move_left_instruction(cpu_t *cpu, const stack_v
         if (!cpu_load_words(cpu, destination_slice.base_address, WRAP_AT_24_BITS, memory_words, word_count, &trap)) {
             return isa_take_trap(cpu, trap);
         }
-        result.negative = !bcd_trailing_digits_are_zero(&destination_slice, digit_count, memory_words);
+        result.negative = !bcd_other_digits_are_zero(&destination_slice, first_digit, digit_count, memory_words);
     }
 
     word_t masks[BCD_MAXIMUM_MEMORY_WORDS];
-    decimal_pack_leading(&destination_slice, &result, digit_count, memory_words, masks);
+    decimal_pack_part(&destination_slice, &result, first_digit, digit_count, memory_words, masks);
     if (!cpu_store_masked_words(cpu, destination_slice.base_address, WRAP_AT_24_BITS, memory_words, masks,
                                 word_count, &trap)) {
         return isa_take_trap(cpu, trap);
@@ -1720,10 +1749,12 @@ static cpu_step_result_t decimal_move_left_instruction(cpu_t *cpu, const stack_v
     return STEP_CONTINUE;
 }
 
-/* MOVC, MOVCLA and MOVCLAP. */
+/* MOVC, MOVCLA, MOVCLAP and MOVCRA. */
 static cpu_step_result_t execute_move_characters(cpu_t *cpu, uint8_t opcode)
 {
-    bool left_aligned = opcode != OPCODE_MOVC;
+    move_alignment_t alignment = opcode == OPCODE_MOVC     ? MOVE_WHOLE
+                                 : opcode == OPCODE_MOVCRA ? MOVE_RIGHT_ALIGNED
+                                                           : MOVE_LEFT_ALIGNED;
     stack_value_t padding_value;
     stack_value_t *padding = opcode == OPCODE_MOVCLAP ? &padding_value : NULL;
     stack_value_t source;
@@ -1738,11 +1769,12 @@ static cpu_step_result_t execute_move_characters(cpu_t *cpu, uint8_t opcode)
     }
 
     if (source.tag == TAG_CHARACTER_SLICE && destination.tag == TAG_CHARACTER_SLICE) {
-        return character_move_instruction(cpu, padding, &source, &destination, left_aligned, resumed, first_index);
+        return character_move_instruction(cpu, padding, &source, &destination, alignment, resumed, first_index);
     }
     if (source.tag == TAG_BCD_SLICE && destination.tag == TAG_BCD_SLICE) {
-        return left_aligned ? decimal_move_left_instruction(cpu, padding, &source, &destination)
-                            : decimal_move_instruction(cpu, &source, &destination);
+        return alignment == MOVE_WHOLE
+                   ? decimal_move_instruction(cpu, &source, &destination)
+                   : decimal_move_part_instruction(cpu, padding, &source, &destination, alignment);
     }
     return raise_type_error(cpu);
 }
@@ -3439,6 +3471,7 @@ void isa_initialize(void)
     opcode_table[OPCODE_MOVC] = execute_move_characters;
     opcode_table[OPCODE_MOVCLA] = execute_move_characters;
     opcode_table[OPCODE_MOVCLAP] = execute_move_characters;
+    opcode_table[OPCODE_MOVCRA] = execute_move_characters;
 
     opcode_table[OPCODE_CPY] = execute_copy;
     opcode_table[OPCODE_DLT] = execute_delete;

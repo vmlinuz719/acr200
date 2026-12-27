@@ -71,9 +71,13 @@ bool decimal_unpack(const bcd_slice_t *slice, const word_t *memory_words, decima
     return true;
 }
 
-bool bcd_trailing_digits_are_zero(const bcd_slice_t *slice, unsigned digit_count, const word_t *memory_words)
+bool bcd_other_digits_are_zero(const bcd_slice_t *slice, unsigned first_digit, unsigned digit_count,
+                               const word_t *memory_words)
 {
-    for (unsigned position = digit_count; position < slice->length; position++) {
+    for (unsigned position = 0; position < slice->length; position++) {
+        if (position >= first_digit && position < first_digit + digit_count) {
+            continue;
+        }
         unsigned nibble_index = slice->base_digit + position;
         if (((memory_words[nibble_index / DIGITS_PER_WORD] >> nibble_shift(nibble_index)) & 0xFu) != 0) {
             return false;
@@ -84,18 +88,19 @@ bool bcd_trailing_digits_are_zero(const bcd_slice_t *slice, unsigned digit_count
 
 void decimal_pack(const bcd_slice_t *slice, const decimal_t *number, word_t *memory_words, word_t *masks)
 {
-    decimal_pack_leading(slice, number, slice->length, memory_words, masks);
+    decimal_pack_part(slice, number, 0, slice->length, memory_words, masks);
 }
 
-void decimal_pack_leading(const bcd_slice_t *slice, const decimal_t *number, unsigned digit_count,
-                          word_t *memory_words, word_t *masks)
+void decimal_pack_part(const bcd_slice_t *slice, const decimal_t *number, unsigned first_digit,
+                       unsigned digit_count, word_t *memory_words, word_t *masks)
 {
     unsigned word_count = bcd_slice_memory_words(slice);
     memset(memory_words, 0, word_count * sizeof *memory_words);
     memset(masks, 0, word_count * sizeof *masks);
 
     for (unsigned position = 0; position <= slice->length; position++) {
-        if (position >= digit_count && position < slice->length) {
+        bool is_in_part = position >= first_digit && position < first_digit + digit_count;
+        if (!is_in_part && position < slice->length) {
             continue;
         }
         unsigned nibble_index = slice->base_digit + position;
