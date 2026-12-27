@@ -59,6 +59,15 @@ bool decimal_unpack(const bcd_slice_t *slice, const word_t *memory_words, decima
  */
 void decimal_pack(const bcd_slice_t *slice, const decimal_t *number, word_t *memory_words, word_t *masks);
 
+/* The same, but `masks` leaves out every digit after the first `digit_count`
+   (the sign is always in it). */
+void decimal_pack_leading(const bcd_slice_t *slice, const decimal_t *number, unsigned digit_count,
+                          word_t *memory_words, word_t *masks);
+
+/* Whether every digit after the first `digit_count` is 0 in memory. Digits
+   and sign need not be valid. */
+bool bcd_trailing_digits_are_zero(const bcd_slice_t *slice, unsigned digit_count, const word_t *memory_words);
+
 bool decimal_is_zero(const decimal_t *number);
 
 /* Negative, zero or positive as first < second, equal or greater (+0 = -0). */

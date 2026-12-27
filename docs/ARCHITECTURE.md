@@ -234,8 +234,8 @@ A character slice points to a string of 8-bit characters in memory:
 - Writing a character changes only its own byte. The word becomes tag 0, and
   is updated atomically, so another CPU's change to its other byte is not
   lost.
-- [MKCS](#mkcs) makes a slice, [MOVC](#movc) copies a string and
-  [CMP](#cmp) compares two.
+- [MKCS](#mkcs) makes a slice, [MOVC](#movc) and [MOVCLA](#movcla)
+  copy a string and [CMP](#cmp) compares two.
 - A slice is a pointer: copying it with CPY does not copy the string.
 
 ### Packed BCD slices
@@ -278,7 +278,7 @@ A BCD slice points to a signed packed decimal number in memory:
   shift or rotate is not combined with the value, so it may be either
   width.
 - A character slice combines only with another character slice, and only in
-  CMP and MOVC.
+  CMP, MOVC and MOVCLA.
 - A BCD slice combines only with another BCD slice. CVTW, CVTL and CVTD
   convert between BCD and integers.
 - Mixing integers and floats is a type error; converting between them
@@ -494,7 +494,8 @@ are not changed. On any trap, SP, FP and the stack are unchanged.
   two exceptions: the MCR's last-exception field records why a
   floating-point operation trapped, and a page fault part way through a
   [long instruction](#long-instructions) sets PSW.IP and leaves a restart
-  index on the stack (and, for MOVC, the characters already copied).
+  index on the stack (and, for MOVC and MOVCLA, the characters already
+  copied).
 - Trap *n* enters the handler at gate **2048 + n**; a hardware interrupt
   with vector *v* enters the handler at gate **2048 + v**. Software can
   raise trap *n* with CALLF 2048 + *n* only if that gate's C bit is set. That
@@ -638,7 +639,7 @@ stack.
 
 An instruction that can run for a long time does not hold off interrupts
 until it is done, and does not start again after a page fault. These are
-[CMP](#cmp) and [MOVC](#movc) of two strings. **PSW.IP** (in progress, bit 6) is set
+[CMP](#cmp), [MOVC](#movc) and [MOVCLA](#movcla) of two strings. **PSW.IP** (in progress, bit 6) is set
 when it starts and cleared when it finishes.
 
 If a page fault happens part way through, or an interrupt arrives from any
@@ -769,6 +770,7 @@ instruction trap.
 | `60` | MKCS | | Pop a length and a pointer and push a character slice |
 | `61` | MKPS | | Pop a length and a pointer and push a signed packed BCD slice |
 | `62` | MOVC | | Copy the string or BCD number the top slice points to over that of the slice below |
+| `63` | MOVCLA | | MOVC of as much as fits; BCD digits are left-aligned |
 | `80` | CPY | | Push a copy of the top item |
 | `81` | DLT | | Delete the top item |
 | `82` | INC | | Add 1 to the top item |
@@ -1314,7 +1316,7 @@ CPY, DLT, CPYP, DLTP, SWP and ST handle the slice like any other value, and
 LDCS loads one. MKCS always makes base character 0; for a string that starts
 at the second character of a word, a program builds the slice's three words
 in memory and loads them with LDCS, which ignores their tags. [MOVC](#movc)
-copies a string and [CMP](#cmp) compares two. Arithmetic, logic, conversions and TST give a type
+and [MOVCLA](#movcla) copy a string and [CMP](#cmp) compares two. Arithmetic, logic, conversions and TST give a type
 error.
 
 ### MOVC
@@ -1362,6 +1364,33 @@ C0 02 00  C0 00 05  60    LDCW 0200, LDCW 5, MKCS    source slice
 62                        MOVC
 ```
 
+### MOVCLA
+
+MOVCLA (`63`, Move Characters Left-Aligned) is [MOVC](#movc) with two
+differences: a source longer than the destination is cut short instead of
+raising trap 13, and BCD digits are aligned at the left. The operands, type
+errors, overlap, flags and what is left on the stack are the same.
+
+- **Character slices**: as many characters are copied as fit, starting with
+  the first. Source characters that do not fit are not read. This is a
+  [long instruction](#long-instructions), exactly as for MOVC.
+- **BCD slices**: the source's first digits replace the destination's first
+  digits, as many as both have. The destination's remaining digits are left
+  alone, not cleared.
+  - The destination gets the source's sign, written as C or D, but plus if
+    the number it then holds is zero.
+  - An invalid digit or sign anywhere in the source raises trap 12, even in
+    a digit that does not fit. The destination's old digits and sign are not
+    checked, so an invalid digit that is left alone stays.
+  - As for MOVC, the number is written all or nothing.
+
+For example, with the source −12:
+
+| Destination before | MOVC | MOVCLA |
+|---|---|---|
+| `99999C` (5 digits) | `00012D` | `12999D` |
+| `9C` (1 digit) | trap 13 | `1D` |
+
 ### Packed BCD instructions
 
 These work on the numbers that [BCD slices](#packed-bcd-slices) point to.
@@ -1374,6 +1403,7 @@ The stack is shown top item first:
 | CVTW, CVTL | *slice* → *integer* | Read the number as a signed word or double word |
 | ADD, SUB, MUL, DIV, RMD | *source*, *destination* → *destination* | Destination number = destination number *op* source number, **in memory** |
 | MOVC (`62`) | *source*, *destination* → *destination* | Destination number = source number; see [MOVC](#movc) |
+| MOVCLA (`63`) | *source*, *destination* → *destination* | Replace the destination's first digits and sign with the source's; see [MOVCLA](#movcla) |
 | CMP | *source*, *destination* → (nothing) | Compare the numbers |
 | TST | *slice* → (nothing) | Compare the number with zero |
 
@@ -1391,7 +1421,8 @@ The stack is shown top item first:
   so the signed branches work. **TST** sets N and Z from the number. Both
   clear V and C, so the unsigned branches mean nothing here.
 - An invalid digit or sign in an operand raises **trap 12**, before the
-  check for a zero divisor. CVTD and MOVC do not read the old destination number.
+  check for a zero divisor. CVTD, MOVC and MOVCLA do not check the old
+  destination number.
 - The operands may overlap in memory: both are read before the result is
   written.
 - On any trap, memory, the stack and the flags are unchanged.
@@ -1666,7 +1697,8 @@ unchanged.
   - loading SP, FP and SSEL directly
   - compare-and-swap
   - unsigned division (DIV and RMD are signed)
-  - working on the characters of a character slice, other than CMP and MOVC
+  - working on the characters of a character slice, other than CMP, MOVC
+    and MOVCLA
 - Starting secondary CPUs; inter-processor interrupts.
 - Hardware multitasking.
 - Recovering a double-faulted CPU.

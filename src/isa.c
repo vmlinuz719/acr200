@@ -24,6 +24,7 @@
  *   60     MKCS    pop a length and a pointer, push a character string slice
  *   61     MKPS    pop a length and a pointer, push a signed packed BCD slice
  *   62     MOVC    copy the string or BCD number one slice points to over another's
+ *   63     MOVCLA  MOVC of as much as fits; BCD digits are left-aligned
  *   80     CPY     push a copy of the top stack item
  *   81     DLT     delete the top stack item
  *   82     INC     add 1 to the top item
@@ -125,6 +126,7 @@
 #define OPCODE_MKCS  0x60
 #define OPCODE_MKPS  0x61
 #define OPCODE_MOVC  0x62
+#define OPCODE_MOVCLA 0x63
 #define OPCODE_CPY   0x80
 #define OPCODE_DLT   0x81
 #define OPCODE_INC   0x82
@@ -1339,7 +1341,7 @@ static cpu_step_result_t execute_make_bcd_slice(cpu_t *cpu, uint8_t opcode)
 
 /* ---- Long instructions ------------------------------------------------------------
  *
- * CMP and MOVC of character strings can run for a long time, so they can stop
+ * CMP, MOVC and MOVCLA of character strings can run for a long time, so they can stop
  * part way through. IP is set while one runs. A page fault or an interrupt
  * saves the number of characters done, the restart index, on the stack above
  * the operands, and leaves IP set. The instruction continues from there when
@@ -1522,13 +1524,17 @@ static cpu_step_result_t character_compare_instruction(cpu_t *cpu, const stack_v
     return STEP_CONTINUE;
 }
 
-/* ---- Moving data (62) ---------------------------------------------------------------
+/* ---- Moving data (62, 63) ---------------------------------------------------------------
  *
  * MOVC copies what the source slice (the top item) points to over what the
  * destination slice (the next item) points to, then pops the source slice.
  * The slices must be of the same type. A source longer than the destination
  * raises trap 13 with the address of the source slice. The source and
  * destination may overlap. Flags are not changed.
+ *
+ * MOVCLA is the same, except that a source longer than the destination does
+ * not trap: only what fits is copied. The digits of BCD numbers are aligned
+ * at the left, not the right.
  */
 
 /* MOVC does not fit: blame the source slice, which is below the restart index, if there is one. */
@@ -1555,19 +1561,22 @@ static bool must_move_backward(const character_slice_t *source, const character_
 }
 
 /*
- * MOVC on two character slices: a long instruction. Destination characters
- * past the source's length are left alone. The direction depends only on the
+ * MOVC or MOVCLA (`left_aligned`) on two character slices: a long instruction.
+ * Destination characters past the source's length are left alone. The direction depends only on the
  * slices, so a resumed run goes the same way.
  */
 static cpu_step_result_t character_move_instruction(cpu_t *cpu, const stack_value_t *source,
-                                                    const stack_value_t *destination,
+                                                    const stack_value_t *destination, bool left_aligned,
                                                     bool resumed, unsigned first_index)
 {
     character_slice_t source_slice = character_slice_from_words(source->words);
     character_slice_t destination_slice = character_slice_from_words(destination->words);
     unsigned length = source_slice.length;
     if (length > destination_slice.length) {
-        return raise_move_too_long(cpu, resumed);
+        if (!left_aligned) {
+            return raise_move_too_long(cpu, resumed);
+        }
+        length = destination_slice.length;
     }
     bool backward = must_move_backward(&source_slice, &destination_slice, length);
 
@@ -1617,9 +1626,52 @@ static cpu_step_result_t decimal_move_instruction(cpu_t *cpu, const stack_value_
     return STEP_CONTINUE;
 }
 
+/*
+ * MOVCLA on two BCD slices: the source's first digits replace the
+ * destination's first digits, as many as both have. The destination's other
+ * digits are left alone and not checked. It gets the source's sign, but plus
+ * if the number it then holds is zero. Like MOVC, this is all or nothing.
+ */
+static cpu_step_result_t decimal_move_left_instruction(cpu_t *cpu, const stack_value_t *source,
+                                                       const stack_value_t *destination)
+{
+    bcd_slice_t source_slice = bcd_slice_from_words(source->words);
+    bcd_slice_t destination_slice = bcd_slice_from_words(destination->words);
+    unsigned digit_count = source_slice.length < destination_slice.length ? source_slice.length
+                                                                          : destination_slice.length;
+    unsigned word_count = bcd_slice_memory_words(&destination_slice);
+    word_t memory_words[BCD_MAXIMUM_MEMORY_WORDS];
+    decimal_t number;
+    trap_t trap;
+    if (!read_decimal(cpu, source, &number, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+
+    decimal_t result = { { 0 }, number.negative };
+    for (unsigned position = 0; position < digit_count; position++) {
+        result.digits[destination_slice.length - 1 - position] = number.digits[source_slice.length - 1 - position];
+    }
+    if (result.negative && decimal_is_zero(&result)) {
+        if (!cpu_load_words(cpu, destination_slice.base_address, WRAP_AT_24_BITS, memory_words, word_count, &trap)) {
+            return isa_take_trap(cpu, trap);
+        }
+        result.negative = !bcd_trailing_digits_are_zero(&destination_slice, digit_count, memory_words);
+    }
+
+    word_t masks[BCD_MAXIMUM_MEMORY_WORDS];
+    decimal_pack_leading(&destination_slice, &result, digit_count, memory_words, masks);
+    if (!cpu_store_masked_words(cpu, destination_slice.base_address, WRAP_AT_24_BITS, memory_words, masks,
+                                word_count, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    cpu->stack_pointer = (word_t)(cpu->stack_pointer + source->word_count);
+    return STEP_CONTINUE;
+}
+
+/* MOVC and MOVCLA. */
 static cpu_step_result_t execute_move_characters(cpu_t *cpu, uint8_t opcode)
 {
-    (void)opcode;
+    bool left_aligned = opcode == OPCODE_MOVCLA;
     stack_value_t source;
     stack_value_t destination;
     unsigned first_index = 0;
@@ -1632,10 +1684,11 @@ static cpu_step_result_t execute_move_characters(cpu_t *cpu, uint8_t opcode)
     }
 
     if (source.tag == TAG_CHARACTER_SLICE && destination.tag == TAG_CHARACTER_SLICE) {
-        return character_move_instruction(cpu, &source, &destination, resumed, first_index);
+        return character_move_instruction(cpu, &source, &destination, left_aligned, resumed, first_index);
     }
     if (source.tag == TAG_BCD_SLICE && destination.tag == TAG_BCD_SLICE) {
-        return decimal_move_instruction(cpu, &source, &destination);
+        return left_aligned ? decimal_move_left_instruction(cpu, &source, &destination)
+                            : decimal_move_instruction(cpu, &source, &destination);
     }
     return raise_type_error(cpu);
 }
@@ -3330,6 +3383,7 @@ void isa_initialize(void)
     opcode_table[OPCODE_MKCS] = execute_make_character_slice;
     opcode_table[OPCODE_MKPS] = execute_make_bcd_slice;
     opcode_table[OPCODE_MOVC] = execute_move_characters;
+    opcode_table[OPCODE_MOVCLA] = execute_move_characters;
 
     opcode_table[OPCODE_CPY] = execute_copy;
     opcode_table[OPCODE_DLT] = execute_delete;

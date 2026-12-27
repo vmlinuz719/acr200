@@ -71,13 +71,33 @@ bool decimal_unpack(const bcd_slice_t *slice, const word_t *memory_words, decima
     return true;
 }
 
+bool bcd_trailing_digits_are_zero(const bcd_slice_t *slice, unsigned digit_count, const word_t *memory_words)
+{
+    for (unsigned position = digit_count; position < slice->length; position++) {
+        unsigned nibble_index = slice->base_digit + position;
+        if (((memory_words[nibble_index / DIGITS_PER_WORD] >> nibble_shift(nibble_index)) & 0xFu) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
 void decimal_pack(const bcd_slice_t *slice, const decimal_t *number, word_t *memory_words, word_t *masks)
+{
+    decimal_pack_leading(slice, number, slice->length, memory_words, masks);
+}
+
+void decimal_pack_leading(const bcd_slice_t *slice, const decimal_t *number, unsigned digit_count,
+                          word_t *memory_words, word_t *masks)
 {
     unsigned word_count = bcd_slice_memory_words(slice);
     memset(memory_words, 0, word_count * sizeof *memory_words);
     memset(masks, 0, word_count * sizeof *masks);
 
     for (unsigned position = 0; position <= slice->length; position++) {
+        if (position >= digit_count && position < slice->length) {
+            continue;
+        }
         unsigned nibble_index = slice->base_digit + position;
         unsigned word_index = nibble_index / DIGITS_PER_WORD;
         unsigned nibble;

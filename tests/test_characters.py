@@ -1,7 +1,7 @@
 """
-Tests for character slices: MKCS (60), LD type 5, CMP and MOVC (62) (and
+Tests for character slices: MKCS (60), LD type 5, CMP, MOVC (62) and MOVCLA (63) (and
 resuming them, with PSW.IP set), and the instructions that handle a slice as a
-stack value or reject it. MOVC of BCD slices is in test_decimal.py.
+stack value or reject it. MOVC and MOVCLA of BCD slices are in test_decimal.py.
 """
 
 import random
@@ -12,6 +12,8 @@ from test_decimal import AREA_WORDS, BELOW, FILLER, FILLER_TAG, Case, slice_load
 
 OPCODE_MAKE_SLICE = 0x60
 OPCODE_MOVE = 0x62
+OPCODE_MOVE_LEFT = 0x63
+MOVES = {"MOVC": OPCODE_MOVE, "MOVCLA": OPCODE_MOVE_LEFT}
 OPCODE_COMPARE = 0x8F
 OPCODE_STORE_BY_POINTER = 0x03
 TAG_CHARACTER_SLICE = 5
@@ -199,7 +201,7 @@ def resume_cases():
                      [one, one, Value(9, [0])], [word(1), word(1)], [word(1), word(1), word(0)],
                      [one, word(1), word(0)], [word(1), one, word(0)], [BCD_SLICE, BCD_SLICE, word(0)],
                      [BCD_SLICE, BCD_SLICE], [one, BCD_SLICE, word(0)], [BCD_SLICE, one, word(0)]):
-        for opcode in (OPCODE_COMPARE, OPCODE_MOVE):
+        for opcode in (OPCODE_COMPARE, OPCODE_MOVE, OPCODE_MOVE_LEFT):
             case = Case(f"{opcode:X} with IP set on {operands}", opcode, operands, trap=TRAP_TYPE_ERROR,
                         psw=PSW_SUPERVISOR | PSW_FLAGS | PSW_IN_PROGRESS)
             case.in_progress = True
@@ -210,7 +212,7 @@ def resume_cases():
     setup = [f"d 0x{directory << 8:X} 0x{present | table:X}", f"d pdr 0x{directory:X}"]
     setup += [f"d 0x{(table << 8) + page:X} 0x{present | page:X}" for page in (0x01, 0xFF)]
     slices = [character_slice(AREA, 5), character_slice(OTHER_AREA, 5)]
-    for opcode in (OPCODE_COMPARE, OPCODE_MOVE):
+    for opcode in (OPCODE_COMPARE, OPCODE_MOVE, OPCODE_MOVE_LEFT):
         cases.append(Case(f"{opcode:X} without room for the index", opcode,
                           [word(number) for number in range(0x100 - 6)] + slices,
                           trap=TRAP_PAGE_NOT_PRESENT, fault_address=0xFEFF, setup=setup,
@@ -228,16 +230,16 @@ def moved_image(image, position, characters):
     return [(data[2 * index] << 8 | data[2 * index + 1], tag) for index, tag in enumerate(tags)]
 
 
-def move_case(destination, source, destination_base=0, source_base=0, addresses=(AREA, OTHER_AREA),
+def move_case(name, destination, source, destination_base=0, source_base=0, addresses=(AREA, OTHER_AREA),
               resume_at=None, stops_at=None, **options):
-    """MOVC between two areas; `resume_at` and `stops_at` as in compare_case()."""
+    """MOVC or MOVCLA (`name`) between two areas; `resume_at` and `stops_at` as in compare_case()."""
     values = [character_slice(address, len(text), base) for address, text, base in
               zip(addresses, (destination, source), (destination_base, source_base))]
     for value in values:
         value.words[1] |= 0xFD00
     areas = {addresses[0]: string_image(destination, destination_base),
              addresses[1]: string_image(source, source_base)}
-    done = range(resume_at or 0, len(source) if stops_at is None else stops_at)
+    done = range(resume_at or 0, min(len(source), len(destination)) if stops_at is None else stops_at)
     if stops_at is not None:
         options.update(after=[BELOW] + values + [word(stops_at)])
     elif "trap" not in options:
@@ -252,28 +254,31 @@ def move_case(destination, source, destination_base=0, source_base=0, addresses=
         operands.append(word(resume_at))
         psw |= PSW_IN_PROGRESS
         in_progress = in_progress or "trap" in options
-    case = Case(f"MOVC {destination}/{destination_base} {source}/{source_base} from {resume_at}, options {options.keys()}",
-                OPCODE_MOVE, operands, areas=areas, psw=psw, **options)
+    case = Case(f"{name} {destination}/{destination_base} {source}/{source_base} from {resume_at}, {list(options)}",
+                MOVES[name], operands, areas=areas, psw=psw, **options)
     case.in_progress = in_progress
     return case
 
 
-def overlapping_move_case(source_offset, destination_offset, length, resume_at=None):
-    """MOVC within one area. The result is as if the source were read before anything is written."""
+def overlapping_move_case(name, source_offset, destination_offset, length, resume_at=None, source_length=None):
+    """MOVC or MOVCLA within one area, the source longer than `length` if `source_length` is given."""
+    # The result is as if the source were read before anything is written.
     data = bytes(range(0x41, 0x41 + 2 * AREA_WORDS))
     image = [(data[index] << 8 | data[index + 1], FILLER_TAG) for index in range(0, len(data), 2)]
     order = list(range(length))
     if 0 < destination_offset - source_offset < length:
         order.reverse()  # the last character first, which is what a restart index counts
     written = {index: data[source_offset + index] for index in order[resume_at or 0:]}
-    slices = [character_slice(AREA + offset // 2, length, offset % 2) for offset in (destination_offset, source_offset)]
-    return Case(f"MOVC {length} characters from {source_offset} to {destination_offset} from {resume_at}", OPCODE_MOVE,
+    slices = [character_slice(AREA + destination_offset // 2, length, destination_offset % 2),
+              character_slice(AREA + source_offset // 2, source_length or length, source_offset % 2)]
+    return Case(f"{name} {source_length} to {length} characters, {source_offset} to {destination_offset} from {resume_at}",
+                MOVES[name],
                 [BELOW] + slices + ([] if resume_at is None else [word(resume_at)]), [BELOW, slices[0]],
                 areas={AREA: image}, areas_after={AREA: moved_image(image, destination_offset, written)},
                 psw=PSW_SUPERVISOR | PSW_FLAGS | (0 if resume_at is None else PSW_IN_PROGRESS))
 
 
-def move_cases():
+def move_cases(name):
     cases = []
     texts = [b"", b"a", b"ab", b"abc", b"\0\xFF\x80", b"abcdefgh"]
     for source in texts:
@@ -282,29 +287,43 @@ def move_cases():
                 for source_base in (0, 1):
                     destination = b"Z" * (len(source) + extra)
                     for resume_at in (None, 0, 1, 2, 7, 8, 0xFFFF):
-                        cases.append(move_case(destination, source, destination_base, source_base, resume_at=resume_at))
+                        cases.append(move_case(name, destination, source, destination_base, source_base, resume_at=resume_at))
 
-    # Too long for the destination: the fault address is that of the source slice.
-    for destination, source in ((b"", b"a"), (b"ab", b"abc"), (b"a", b"abcdefgh")):
+    # Too long for the destination: MOVCLA copies what fits.
+    if name == "MOVCLA":
+        for source in texts[1:]:
+            for length in range(len(source)):
+                for destination_base in (0, 1):
+                    for source_base in (0, 1):
+                        for resume_at in (None, 0, 1, 2, 7, 8, 0xFFFF):
+                            cases.append(move_case(name, b"Z" * length, source, destination_base, source_base,
+                                                   resume_at=resume_at))
+        for source_offset in range(6):
+            for destination_offset in range(6):
+                for resume_at in (None, 1, 3, 9):
+                    cases.append(overlapping_move_case(name, source_offset, destination_offset, 4, resume_at, 8))
+
+    # MOVC traps, and the fault address is that of the source slice.
+    for destination, source in ((b"", b"a"), (b"ab", b"abc"), (b"a", b"abcdefgh")) if name == "MOVC" else ():
         for resume_at in (None, 0, 2):
-            cases.append(move_case(destination, source, resume_at=resume_at, trap=TRAP_SLICE_BOUNDS,
+            cases.append(move_case(name, destination, source, resume_at=resume_at, trap=TRAP_SLICE_BOUNDS,
                                    fault_address=STACK_END - 8))  # BELOW is 2 words, a slice 3
 
     for source_offset in range(6):
         for destination_offset in range(6):
             for length in (0, 1, 2, 3, 4, 5, 13):
-                cases.append(overlapping_move_case(source_offset, destination_offset, length))
+                cases.append(overlapping_move_case(name, source_offset, destination_offset, length))
             for resume_at in (0, 1, 2, 4, 5, 9):
-                cases.append(overlapping_move_case(source_offset, destination_offset, 5, resume_at))
+                cases.append(overlapping_move_case(name, source_offset, destination_offset, 5, resume_at))
 
     for addresses in ((0x1FFFE, OTHER_AREA), (AREA, 0x1FFFE)):  # across a 64K boundary
-        cases.append(move_case(b"ABCDEFGH", b"abcdefg", 1, 1, addresses=addresses))
+        cases.append(move_case(name, b"ABCDEFGH", b"abcdefg", 1, 1, addresses=addresses))
 
     one, other = character_slice(AREA, 1), character_slice(OTHER_AREA, 1)
     for wrong in (word(1), double_word(1), float32(1.0), float64(1.0), BCD_SLICE, Value(9, [0])):
         for operands in ([one, wrong], [wrong, other], [wrong, wrong]):
             if operands != [BCD_SLICE, BCD_SLICE]:
-                cases.append(Case(f"MOVC on {operands}", OPCODE_MOVE, operands, trap=TRAP_TYPE_ERROR))
+                cases.append(Case(f"{name} on {operands}", MOVES[name], operands, trap=TRAP_TYPE_ERROR))
 
     # Stopped by a missing or read-only page after 4 characters; what was copied stays.
     directory, table, present, read_only = 0x50, 0x51, 0x8000, 0x2000
@@ -317,15 +336,17 @@ def move_cases():
                                       ((OTHER_AREA, edge), setup, TRAP_PAGE_NOT_PRESENT),
                                       ((edge, OTHER_AREA), locked, TRAP_READ_ONLY)):
         for resume_at in (None, 0, 1, 3, 4, 5):
-            cases.append(move_case(b"ABCDEFG", b"abcdef", addresses=addresses, trap=trap, fault_address=0x3100,
+            cases.append(move_case(name, b"ABCDEFG", b"abcdef", addresses=addresses, trap=trap, fault_address=0x3100,
                                    resume_at=resume_at, stops_at=max(resume_at or 0, 4), setup=commands, **paged))
-        cases.append(move_case(b"ABCD", b"abcd", addresses=addresses, setup=commands, **paged))
-    cases.append(move_case(b"ABCDEFG", b"abcdef", addresses=(OTHER_AREA, edge), setup=locked, **paged))
+        if name == "MOVCLA":  # the part that does not fit is not read
+            cases.append(move_case(name, b"ABCD", b"abcdef", addresses=addresses, setup=commands, **paged))
+        cases.append(move_case(name, b"ABCD", b"abcd", addresses=addresses, setup=commands, **paged))
+    cases.append(move_case(name, b"ABCDEFG", b"abcdef", addresses=(OTHER_AREA, edge), setup=locked, **paged))
     return cases
 
 
-def check_move_after_page_faults(binary, report):
-    """MOVC over missing pages, with a handler that maps them; it moves a string itself first."""
+def check_move_after_page_faults(binary, report, name):
+    """MOVC or MOVCLA (`name`) over missing pages, with a handler that maps them; it moves a string itself first."""
     gate_table, directory, table, present = 0x50, 0x60, 0x61, 0x8000
     gate = (gate_table << 8) + 2 * (2048 + TRAP_PAGE_NOT_PRESENT)
     handler, fault_count = 0x200, 0x280
@@ -337,13 +358,14 @@ def check_move_after_page_faults(binary, report):
                     + count + [0x18, 0x82] + count + [0x03, 0x40])                # add 1 to the count; RET
     text = random.Random(63).randbytes(600)
     source = 0x30FE  # 600 characters from here end in the third page
-    for name, destination, faults in (("apart", 0x40FE, 4), ("up over itself", source + 10, 2),
-                                      ("down over itself", source - 10, 2)):
-        slices = [character_slice(destination, len(text)), character_slice(source, len(text))]
+    for title, destination, faults in (("apart", 0x40FE, 4), ("up over itself", source + 10, 2),
+                                       ("down over itself", source - 10, 2)):
+        excess = 7 if name == "MOVCLA" else 0  # source characters that do not fit
+        slices = [character_slice(destination, len(text)), character_slice(source, len(text) + excess)]
         stack = stack_image([BELOW] + slices)
         start, final = STACK_END - len(stack), STACK_END - 5
         commands = (["reset"] + deposit_memory_image(start, stack)
-                    + deposit_syllables(PROGRAM_ADDRESS, [OPCODE_MOVE, OPCODE_HALT])
+                    + deposit_syllables(PROGRAM_ADDRESS, [MOVES[name], OPCODE_HALT])
                     + deposit_syllables(handler, handler_code) + [f"d 0x{fault_count:X} 0"]
                     + deposit_syllables(source, text)
                     + [f"d 0x{gate:X} 0x{handler:X}", f"d 0x{gate + 1:X} 0x0200",
@@ -360,7 +382,7 @@ def check_move_after_page_faults(binary, report):
         want = (None, code_location(PROGRAM_ADDRESS + 1, 0), final, (1, 1, 1, 1), faults,
                 stack_image([BELOW, slices[0]]))
         moved = [value for value, _ in result.words(destination, destination + len(text) // 2 - 1)]
-        report.check(f"MOVC retried after page faults, {name}", got == want and moved == syllables_to_words(text),
+        report.check(f"{name} retried after page faults, {title}", got == want and moved == syllables_to_words(text),
                      f"{got}, want {want}: {result.text[:300]}")
 
 
@@ -437,7 +459,7 @@ def check_interrupted_compare(binary, report, device):
     report.check(f"CMP interrupted by the {device}", interrupts_were_seen(result), result.text[-600:])
 
 
-def check_interrupted_move(binary, report, device):
+def check_interrupted_move(binary, report, device, name):
     """
     Move a long random string up by 3 characters and back down, over itself, again and again.
     A character skipped or moved twice after an interrupt damages the string for good.
@@ -445,8 +467,9 @@ def check_interrupted_move(binary, report, device):
     work, length = 0x30000, 65000
     down, up = character_slice(work, length), character_slice(work + 1, length, 1)
     nested = push(word(0x340), word(100)) + [OPCODE_MAKE_SLICE] + push(word(0x2F0), word(100)) + [OPCODE_MAKE_SLICE]
-    nested += [OPCODE_MOVE, 0x81]  # DLT
-    one_round = load_slice(1) + load_slice(0) + [OPCODE_MOVE, 0x81] + load_slice(0) + load_slice(1) + [OPCODE_MOVE, 0x81]
+    move = [MOVES[name], 0x81]  # DLT
+    nested += move
+    one_round = load_slice(1) + load_slice(0) + move + load_slice(0) + load_slice(1) + move
     text = random.Random(62).randbytes(length)
     with tempfile.NamedTemporaryFile() as file:
         file.write(text)
@@ -454,9 +477,9 @@ def check_interrupted_move(binary, report, device):
         commands = interrupted_program_commands(device, [down, up], one_round, nested)
         commands.insert(1, f"loadb {file.name} 0x{work:X}")
         result = run_commands(binary, commands + [f"e 0x{work:X}-0x{work + length // 2 - 1:X}"])
-    report.check(f"MOVC interrupted by the {device}", interrupts_were_seen(result), result.text[:600])
+    report.check(f"{name} interrupted by the {device}", interrupts_were_seen(result), result.text[:600])
     expected = [(value, TAG_WORD) for value in syllables_to_words(text)]
-    report.check(f"the string after MOVCs interrupted by the {device}",
+    report.check(f"the string after {name}s interrupted by the {device}",
                  result.words(work, work + length // 2 - 1) == expected, "the string is damaged")
 
 
@@ -528,7 +551,7 @@ def main():
     binary = binary_from_arguments()
     report = Report("characters")
     cases = make_slice_cases() + stack_overflow_cases() + stack_value_cases() + load_cases() + compare_cases()
-    cases += resume_cases() + move_cases()
+    cases += resume_cases() + move_cases("MOVC") + move_cases("MOVCLA")
     for case, result in zip(cases, run_cases(binary, [case.commands for case in cases])):
         problems = case.problems(result)
         in_progress = getattr(case, "in_progress", False)
@@ -536,10 +559,12 @@ def main():
             problems.append(f"IP should be {int(in_progress)}")
         report.check(case.name, not problems, "; ".join(problems))
     check_retry_after_page_faults(binary, report)
-    check_move_after_page_faults(binary, report)
+    for name in MOVES:
+        check_move_after_page_faults(binary, report, name)
     for device in ("clock", "disk"):
         check_interrupted_compare(binary, report, device)
-        check_interrupted_move(binary, report, device)
+        for name in MOVES:
+            check_interrupted_move(binary, report, device, name)
     return report.finish()
 
 
