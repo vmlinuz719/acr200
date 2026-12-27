@@ -158,6 +158,57 @@ def compare_cases():
     return cases
 
 
+def check_retry_after_page_faults(binary, report):
+    """
+    CMP on strings whose later pages are missing. The page fault handler maps the page
+    that holds the faulting address, counts the fault and returns, which retries CMP.
+    """
+    gate_table, directory, table, present = 0x50, 0x60, 0x61, 0x8000
+    gate = (gate_table << 8) + 2 * (2048 + TRAP_PAGE_NOT_PRESENT)
+    handler, fault_count, interrupt_stack_end = 0x200, 0x280, 0x1000
+    first, second = 0x30FE, 0x40FE  # 600 characters from here end in the third page
+    later_pages = (0x31, 0x32, 0x41, 0x42)
+    mapped = (0x01, 0x02, 0x0F, gate >> 8, table, 0x30, 0x40, 0xFF)
+
+    page_entries = word(table << 8).push_syllables()
+    count = word(fault_count).push_syllables()
+    handler_code = ([0x21, 6] + word(-8).push_syllables() + [0x95, 0xC8]    # LDL FP+6; LDCW -8; LSHL; CVTW: the page
+                    + [0x80] + word(present).push_syllables() + [0x8D]      # CPY; LDCW; OR: its page table entry
+                    + [0x89] + page_entries + [0x8A, 0x03]                  # SWP; LDCW; ADD; ST by pointer
+                    + count + [0x18, 0x82] + count + [0x03, 0x40])          # add 1 to the count; RET
+
+    text = bytes(index % 251 for index in range(600))
+    after_all_pages = text[:-1] + b"\xFF"
+    in_second_page = text[:100] + b"\xFF" + text[101:]
+    for name, destination, source, faults, now_mapped in (
+            ("equal", text, text, 4, later_pages),
+            ("less at the end", text, after_all_pages, 4, later_pages),
+            ("greater at the end", after_all_pages, text, 4, later_pages),
+            ("different before the third page", text, in_second_page, 2, (0x31, 0x41))):
+        stack = stack_image([BELOW, character_slice(first, len(text)), character_slice(second, len(text))])
+        start = STACK_END - len(stack)
+        commands = (["reset"] + deposit_memory_image(start, stack)
+                    + deposit_syllables(PROGRAM_ADDRESS, [OPCODE_COMPARE, OPCODE_HALT])
+                    + deposit_syllables(handler, handler_code) + [f"d 0x{fault_count:X} 0"]
+                    + deposit_syllables(first, destination) + deposit_syllables(second, source)
+                    + [f"d 0x{gate:X} 0x{handler:X}", f"d 0x{gate + 1:X} 0x0200",
+                       f"d 0x{directory << 8:X} 0x{present | table:X}"]
+                    + [f"d 0x{(table << 8) + page:X} 0x{present | page:X}" for page in mapped]
+                    + [f"d cgtr 0x{gate_table:X}", f"d pdr 0x{directory:X}", f"d isp 0x{interrupt_stack_end:X}",
+                       f"d sp 0x{start:X}", f"d psw 0x{PSW_SUPERVISOR | PSW_FLAGS | 0x0020:X}",
+                       f"d pc 0x{PROGRAM_ADDRESS:X}",
+                       "step 200",  # rather than go: a retry that never succeeds must not hang
+                       "e sp psw", "d psw 0x80", f"e 0x{fault_count:X}", f"e 0x{STACK_END - 2:X}-0xFFFF"]
+                    + [f"e 0x{(table << 8) + page:X}" for page in later_pages])
+        result = run_commands(binary, commands)
+        entries = [result.words((table << 8) + page, (table << 8) + page)[0][0] for page in later_pages]
+        got = (result.trap, result.stopped_at, result.registers.get("sp"), result.flags(),
+               result.words(fault_count, fault_count)[0][0], result.words(STACK_END - 2, STACK_END - 1), entries)
+        want = (None, code_location(PROGRAM_ADDRESS + 1, 0), STACK_END - 2, compare_flags(destination, source),
+                faults, BELOW.memory_image(), [present | page if page in now_mapped else 0 for page in later_pages])
+        report.check(f"CMP retried after page faults, {name}", got == want, f"{got}, want {want}: {result.text[-600:]}")
+
+
 def main():
     binary = binary_from_arguments()
     report = Report("characters")
@@ -165,6 +216,7 @@ def main():
     for case, result in zip(cases, run_cases(binary, [case.commands for case in cases])):
         problems = case.problems(result)
         report.check(case.name, not problems, "; ".join(problems))
+    check_retry_after_page_faults(binary, report)
     return report.finish()
 
 
