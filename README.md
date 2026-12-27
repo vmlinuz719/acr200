@@ -107,8 +107,8 @@ prints a summary line; `make test` fails if any case does. A single suite runs w
 | `test_branches.py` | BR and the conditional branches against all 16 flag combinations |
 | `test_loops.py` | SOBGTR and AOBLEQ: counters, displacements, flags, branching |
 | `test_conversions.py` | CVTW to CVTEF: truncation, saturation, rounding, exceptions, the floating-point trap |
-| `test_decimal.py` | Packed BCD slices: MKPS, MOVC, MOVCLA, CVTD, LD, arithmetic, CMP, TST, CVTW and CVTL against Python integers, invalid digits, faults |
-| `test_characters.py` | Character slices: MKCS, LD, CMP, MOVC and MOVCLA against Python byte strings, overlapping moves, stack instructions and ST on them, type errors, faults, resuming CMP, MOVC and MOVCLA after page faults and clock and disk interrupts |
+| `test_decimal.py` | Packed BCD slices: MKPS, MOVC, MOVCLA, MOVCLAP, CVTD, LD, arithmetic, CMP, TST, CVTW and CVTL against Python integers, invalid digits, faults |
+| `test_characters.py` | Character slices: MKCS, LD, CMP, MOVC, MOVCLA and MOVCLAP against Python byte strings, overlapping moves, stack instructions and ST on them, type errors, faults, resuming CMP and the moves after page faults and clock and disk interrupts |
 | `test_fibonacci.py` | The example in `examples/fib.ini`, for n = 0 to 47 |
 | `test_collatz.py` | The example in `examples/collatz.ini`, for every n from 0 to 65535 |
 | `test_records.py` | SPLTR, MKR and MKIR: round trips, returning through a made record, type errors, privilege, faults |
@@ -166,8 +166,8 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
   machine stops. Device timing uses host real time.
 - `go` resumes CPU 0 after a HLT; `step` runs one CPU in the console
   thread, with devices not running.
-- A string CMP, MOVC or MOVCLA looks for interrupts, from any device, after
-  every 64 characters. One that is
+- A string CMP, MOVC, MOVCLA or MOVCLAP looks for interrupts, from any device,
+  after every 64 characters. One that is
   interrupted and resumed counts as more than one instruction, and a
   breakpoint on it stops the CPU again when it resumes.
 - In the source, `WORD_BIT(n)` turns an architectural bit number (bit 0 =

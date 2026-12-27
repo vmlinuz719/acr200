@@ -25,6 +25,7 @@
  *   61     MKPS    pop a length and a pointer, push a signed packed BCD slice
  *   62     MOVC    copy the string or BCD number one slice points to over another's
  *   63     MOVCLA  MOVC of as much as fits; BCD digits are left-aligned
+ *   64     MOVCLAP pop a padding character or digit, then MOVCLA and pad the rest
  *   80     CPY     push a copy of the top stack item
  *   81     DLT     delete the top stack item
  *   82     INC     add 1 to the top item
@@ -127,6 +128,7 @@
 #define OPCODE_MKPS  0x61
 #define OPCODE_MOVC  0x62
 #define OPCODE_MOVCLA 0x63
+#define OPCODE_MOVCLAP 0x64
 #define OPCODE_CPY   0x80
 #define OPCODE_DLT   0x81
 #define OPCODE_INC   0x82
@@ -1341,13 +1343,13 @@ static cpu_step_result_t execute_make_bcd_slice(cpu_t *cpu, uint8_t opcode)
 
 /* ---- Long instructions ------------------------------------------------------------
  *
- * CMP, MOVC and MOVCLA of character strings can run for a long time, so they can stop
- * part way through. IP is set while one runs. A page fault or an interrupt
- * saves the number of characters done, the restart index, on the stack above
- * the operands, and leaves IP set. The instruction continues from there when
+ * CMP, MOVC, MOVCLA and MOVCLAP of character strings can run for a long time, so
+ * they can stop part way through. IP is set while one runs. A page fault or an
+ * interrupt saves the number of characters done, the restart index, on the
+ * stack above the operands, and leaves IP set. The instruction continues from there when
  * it is executed again. `resumed` says that this is such a run: its restart
  * index was read from the top of the stack and is still there, with the
- * slices below it. An index past the end of a string is harmless.
+ * operands below it. An index past the end of a string is harmless.
  */
 
 /* How many characters are done between looks for a pending interrupt. */
@@ -1406,13 +1408,38 @@ static cpu_step_result_t stop_for_trap(cpu_t *cpu, bool resumed, unsigned index,
 }
 
 /*
- * Read the operands of a long instruction executed with IP set. The top of
- * the stack must be its restart index, a word, with two character slices
- * below. Anything else is a type error, which leaves the stack and IP as they
- * are. Returns false with *trap filled in, but not taken, on any trap.
+ * Read the operands of a move or comparison, which start `offset` words above
+ * SP: the padding, a word, if `padding` is not NULL, then the source and the
+ * destination, whose types are not checked. Returns false with *trap filled
+ * in, but not taken, on any trap.
  */
-static bool read_interrupted_operands(cpu_t *cpu, stack_value_t *source, stack_value_t *destination,
-                                      unsigned *first_index, trap_t *trap)
+static bool read_slices(cpu_t *cpu, unsigned offset, stack_value_t *padding, stack_value_t *source,
+                        stack_value_t *destination, trap_t *trap)
+{
+    if (padding != NULL) {
+        if (!cpu_read_stack_value(cpu, offset, padding->words, &padding->word_count, &padding->tag, trap)) {
+            return false;
+        }
+        if (padding->tag != TAG_WORD) {
+            *trap = type_error_trap(cpu);
+            return false;
+        }
+        offset += padding->word_count;
+    }
+    return cpu_read_stack_value(cpu, offset, source->words, &source->word_count, &source->tag, trap)
+           && cpu_read_stack_value(cpu, offset + source->word_count, destination->words, &destination->word_count,
+                                   &destination->tag, trap);
+}
+
+/*
+ * Read the operands of a long instruction executed with IP set. The top of
+ * the stack must be its restart index, a word, with the operands below: the
+ * padding if `padding` is not NULL, and two character slices. Anything else
+ * is a type error, which leaves the stack and IP as they are. Returns false
+ * with *trap filled in, but not taken, on any trap.
+ */
+static bool read_interrupted_operands(cpu_t *cpu, stack_value_t *padding, stack_value_t *source,
+                                      stack_value_t *destination, unsigned *first_index, trap_t *trap)
 {
     stack_value_t restart_index;
     if (!cpu_read_stack_value(cpu, 0, restart_index.words, &restart_index.word_count, &restart_index.tag, trap)) {
@@ -1422,9 +1449,7 @@ static bool read_interrupted_operands(cpu_t *cpu, stack_value_t *source, stack_v
         *trap = type_error_trap(cpu);
         return false;
     }
-    if (!cpu_read_stack_value(cpu, 1, source->words, &source->word_count, &source->tag, trap)
-        || !cpu_read_stack_value(cpu, 1 + source->word_count, destination->words, &destination->word_count,
-                                 &destination->tag, trap)) {
+    if (!read_slices(cpu, 1, padding, source, destination, trap)) {
         return false;
     }
     if (source->tag != TAG_CHARACTER_SLICE || destination->tag != TAG_CHARACTER_SLICE) {
@@ -1524,7 +1549,7 @@ static cpu_step_result_t character_compare_instruction(cpu_t *cpu, const stack_v
     return STEP_CONTINUE;
 }
 
-/* ---- Moving data (62, 63) ---------------------------------------------------------------
+/* ---- Moving data (62-64) ---------------------------------------------------------------
  *
  * MOVC copies what the source slice (the top item) points to over what the
  * destination slice (the next item) points to, then pops the source slice.
@@ -1535,6 +1560,10 @@ static cpu_step_result_t character_compare_instruction(cpu_t *cpu, const stack_v
  * MOVCLA is the same, except that a source longer than the destination does
  * not trap: only what fits is copied. The digits of BCD numbers are aligned
  * at the left, not the right.
+ *
+ * MOVCLAP is MOVCLA with a third operand, on top of the source slice, which it
+ * also pops: a word with a character (low 8 bits) or a digit (low 4 bits) that
+ * replaces the rest of the destination.
  */
 
 /* MOVC does not fit: blame the source slice, which is below the restart index, if there is one. */
@@ -1562,10 +1591,13 @@ static bool must_move_backward(const character_slice_t *source, const character_
 
 /*
  * MOVC or MOVCLA (`left_aligned`) on two character slices: a long instruction.
- * Destination characters past the source's length are left alone. The direction depends only on the
+ * Destination characters past the source's length are left alone, or, for
+ * MOVCLAP (`padding` is not NULL), padded. That happens after all the copying,
+ * since they may overlap the source, and the restart index counts on. The direction depends only on the
  * slices, so a resumed run goes the same way.
  */
-static cpu_step_result_t character_move_instruction(cpu_t *cpu, const stack_value_t *source,
+static cpu_step_result_t character_move_instruction(cpu_t *cpu, const stack_value_t *padding,
+                                                    const stack_value_t *source,
                                                     const stack_value_t *destination, bool left_aligned,
                                                     bool resumed, unsigned first_index)
 {
@@ -1579,26 +1611,29 @@ static cpu_step_result_t character_move_instruction(cpu_t *cpu, const stack_valu
         length = destination_slice.length;
     }
     bool backward = must_move_backward(&source_slice, &destination_slice, length);
+    unsigned end = padding != NULL ? destination_slice.length : length;
 
     cpu_set_psw_flag(cpu, PSW_IN_PROGRESS, true);
 
-    for (unsigned index = first_index; index < length; index++) {
+    for (unsigned index = first_index; index < end; index++) {
         if (should_stop_for_interrupt(cpu, first_index, index)) {
             return stop_for_interrupt(cpu, resumed, index);
         }
 
-        unsigned position = backward ? length - 1 - index : index;
+        bool is_padding = index >= length;
+        unsigned position = backward && !is_padding ? length - 1 - index : index;
         word_t memory_word;
-        uint8_t character;
+        uint8_t character = is_padding ? (uint8_t)(padding->words[0] & 0xFFu) : 0;
         trap_t trap;
         /* `position` as the first index: always read memory. */
-        if (!read_character(cpu, &source_slice, position, position, &memory_word, &character, &trap)
+        if ((!is_padding && !read_character(cpu, &source_slice, position, position, &memory_word, &character, &trap))
             || !write_character(cpu, &destination_slice, position, character, &trap)) {
             return stop_for_trap(cpu, resumed, index, trap);
         }
     }
 
-    cpu->stack_pointer = (word_t)(cpu->stack_pointer + (resumed ? 1 : 0) + source->word_count);
+    unsigned words_to_pop = (resumed ? 1 : 0) + (padding != NULL ? padding->word_count : 0) + source->word_count;
+    cpu->stack_pointer = (word_t)(cpu->stack_pointer + words_to_pop);
     cpu_set_psw_flag(cpu, PSW_IN_PROGRESS, false);
     return STEP_CONTINUE;
 }
@@ -1631,8 +1666,12 @@ static cpu_step_result_t decimal_move_instruction(cpu_t *cpu, const stack_value_
  * destination's first digits, as many as both have. The destination's other
  * digits are left alone and not checked. It gets the source's sign, but plus
  * if the number it then holds is zero. Like MOVC, this is all or nothing.
+ *
+ * MOVCLAP (`padding` is not NULL) replaces the other digits too. A padding
+ * digit above 9 raises trap 12, even if it is not needed.
  */
-static cpu_step_result_t decimal_move_left_instruction(cpu_t *cpu, const stack_value_t *source,
+static cpu_step_result_t decimal_move_left_instruction(cpu_t *cpu, const stack_value_t *padding,
+                                                       const stack_value_t *source,
                                                        const stack_value_t *destination)
 {
     bcd_slice_t source_slice = bcd_slice_from_words(source->words);
@@ -1643,6 +1682,13 @@ static cpu_step_result_t decimal_move_left_instruction(cpu_t *cpu, const stack_v
     word_t memory_words[BCD_MAXIMUM_MEMORY_WORDS];
     decimal_t number;
     trap_t trap;
+    unsigned padding_digit = padding != NULL ? padding->words[0] & 0xFu : 0;
+    if (padding_digit > 9) {
+        trap.reason = TRAP_INVALID_DECIMAL;
+        trap.faulting_address = cpu_stack_address(cpu, 0);
+        trap.instruction_address = cpu->instruction_address;
+        return isa_take_trap(cpu, trap);
+    }
     if (!read_decimal(cpu, source, &number, &trap)) {
         return isa_take_trap(cpu, trap);
     }
@@ -1650,6 +1696,11 @@ static cpu_step_result_t decimal_move_left_instruction(cpu_t *cpu, const stack_v
     decimal_t result = { { 0 }, number.negative };
     for (unsigned position = 0; position < digit_count; position++) {
         result.digits[destination_slice.length - 1 - position] = number.digits[source_slice.length - 1 - position];
+    }
+    if (padding != NULL) {
+        for (; digit_count < destination_slice.length; digit_count++) {
+            result.digits[destination_slice.length - 1 - digit_count] = (uint8_t)padding_digit;
+        }
     }
     if (result.negative && decimal_is_zero(&result)) {
         if (!cpu_load_words(cpu, destination_slice.base_address, WRAP_AT_24_BITS, memory_words, word_count, &trap)) {
@@ -1664,30 +1715,33 @@ static cpu_step_result_t decimal_move_left_instruction(cpu_t *cpu, const stack_v
                                 word_count, &trap)) {
         return isa_take_trap(cpu, trap);
     }
-    cpu->stack_pointer = (word_t)(cpu->stack_pointer + source->word_count);
+    unsigned words_to_pop = (padding != NULL ? padding->word_count : 0) + source->word_count;
+    cpu->stack_pointer = (word_t)(cpu->stack_pointer + words_to_pop);
     return STEP_CONTINUE;
 }
 
-/* MOVC and MOVCLA. */
+/* MOVC, MOVCLA and MOVCLAP. */
 static cpu_step_result_t execute_move_characters(cpu_t *cpu, uint8_t opcode)
 {
-    bool left_aligned = opcode == OPCODE_MOVCLA;
+    bool left_aligned = opcode != OPCODE_MOVC;
+    stack_value_t padding_value;
+    stack_value_t *padding = opcode == OPCODE_MOVCLAP ? &padding_value : NULL;
     stack_value_t source;
     stack_value_t destination;
     unsigned first_index = 0;
     trap_t trap;
     bool resumed = cpu_psw_flag(cpu, PSW_IN_PROGRESS);
-    bool operands_read = resumed ? read_interrupted_operands(cpu, &source, &destination, &first_index, &trap)
-                                 : read_two_operands(cpu, &source, &destination, &trap);
+    bool operands_read = resumed ? read_interrupted_operands(cpu, padding, &source, &destination, &first_index, &trap)
+                                 : read_slices(cpu, 0, padding, &source, &destination, &trap);
     if (!operands_read) {
         return isa_take_trap(cpu, trap);
     }
 
     if (source.tag == TAG_CHARACTER_SLICE && destination.tag == TAG_CHARACTER_SLICE) {
-        return character_move_instruction(cpu, &source, &destination, left_aligned, resumed, first_index);
+        return character_move_instruction(cpu, padding, &source, &destination, left_aligned, resumed, first_index);
     }
     if (source.tag == TAG_BCD_SLICE && destination.tag == TAG_BCD_SLICE) {
-        return left_aligned ? decimal_move_left_instruction(cpu, &source, &destination)
+        return left_aligned ? decimal_move_left_instruction(cpu, padding, &source, &destination)
                             : decimal_move_instruction(cpu, &source, &destination);
     }
     return raise_type_error(cpu);
@@ -2039,7 +2093,7 @@ static cpu_step_result_t execute_compare(cpu_t *cpu, uint8_t opcode)
         stack_value_t destination;
         unsigned first_index;
         trap_t trap;
-        if (!read_interrupted_operands(cpu, &source, &destination, &first_index, &trap)) {
+        if (!read_interrupted_operands(cpu, NULL, &source, &destination, &first_index, &trap)) {
             return isa_take_trap(cpu, trap);
         }
         return character_compare_instruction(cpu, &source, &destination, true, first_index);
@@ -3384,6 +3438,7 @@ void isa_initialize(void)
     opcode_table[OPCODE_MKPS] = execute_make_bcd_slice;
     opcode_table[OPCODE_MOVC] = execute_move_characters;
     opcode_table[OPCODE_MOVCLA] = execute_move_characters;
+    opcode_table[OPCODE_MOVCLAP] = execute_move_characters;
 
     opcode_table[OPCODE_CPY] = execute_copy;
     opcode_table[OPCODE_DLT] = execute_delete;
