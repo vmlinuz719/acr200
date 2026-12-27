@@ -254,6 +254,7 @@
     JMP   => 0x43
     MKCS  => 0x60
     MKPS  => 0x61
+    MOVC  => 0x62
     CPY   => 0x80
     DLT   => 0x81
     INC   => 0x82

@@ -130,7 +130,7 @@ typedef enum {
     TRAP_FLOATING_POINT,         /* an unmasked floating-point exception */
     TRAP_DIVIDE_BY_ZERO,         /* integer or BCD DIV or RMD by zero */
     TRAP_INVALID_DECIMAL,        /* a BCD number has a bad digit or sign */
-    TRAP_SLICE_BOUNDS,           /* a slice length out of range */
+    TRAP_SLICE_BOUNDS,           /* a slice length out of range, or a MOVC source longer than its destination */
 } trap_reason_t;
 
 typedef struct {

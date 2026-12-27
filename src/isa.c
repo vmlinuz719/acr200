@@ -23,6 +23,7 @@
  *   5F     AOBLEQ  add 1 to the counter at FP + dispA, branch dispB if <= 0
  *   60     MKCS    pop a length and a pointer, push a character string slice
  *   61     MKPS    pop a length and a pointer, push a signed packed BCD slice
+ *   62     MOVC    copy the string or BCD number one slice points to over another's
  *   80     CPY     push a copy of the top stack item
  *   81     DLT     delete the top stack item
  *   82     INC     add 1 to the top item
@@ -123,6 +124,7 @@
 #define OPCODE_JMP   0x43
 #define OPCODE_MKCS  0x60
 #define OPCODE_MKPS  0x61
+#define OPCODE_MOVC  0x62
 #define OPCODE_CPY   0x80
 #define OPCODE_DLT   0x81
 #define OPCODE_INC   0x82
@@ -250,14 +252,19 @@ static bool is_call_record(word_tag_t tag)
     return tag == TAG_ACTIVATION_RECORD || tag == TAG_INTERRUPT_RECORD;
 }
 
-/* Raise a type error that blames the instruction itself. */
-static cpu_step_result_t raise_type_error(cpu_t *cpu)
+/* A type error that blames the instruction itself. */
+static trap_t type_error_trap(cpu_t *cpu)
 {
     trap_t trap;
     trap.reason = TRAP_TYPE_ERROR;
     trap.faulting_address = cpu_stack_address(cpu, 0);
     trap.instruction_address = cpu->instruction_address;
-    return isa_take_trap(cpu, trap);
+    return trap;
+}
+
+static cpu_step_result_t raise_type_error(cpu_t *cpu)
+{
+    return isa_take_trap(cpu, type_error_trap(cpu));
 }
 
 /* ---- Return (40) -----------------------------------------------------------
@@ -1138,20 +1145,31 @@ static bool read_decimal(cpu_t *cpu, const stack_value_t *slice_value, decimal_t
     return true;
 }
 
+/*
+ * Store a number where `slice_value` points. *number becomes the number
+ * stored: the low digits that fit, a zero always plus. *overflow tells
+ * whether nonzero digits were lost.
+ */
+static bool store_decimal(cpu_t *cpu, const stack_value_t *slice_value, decimal_t *number, bool *overflow,
+                          trap_t *trap)
+{
+    bcd_slice_t slice = bcd_slice_from_words(slice_value->words);
+    *overflow = decimal_truncate(number, slice.length);
+
+    word_t memory_words[BCD_MAXIMUM_MEMORY_WORDS];
+    word_t masks[BCD_MAXIMUM_MEMORY_WORDS];
+    decimal_pack(&slice, number, memory_words, masks);
+    return cpu_store_masked_words(cpu, slice.base_address, WRAP_AT_24_BITS, memory_words, masks,
+                                  bcd_slice_memory_words(&slice), trap);
+}
+
 /* Store a result where `slice_value` points, pop `words_to_pop` words and set the flags. */
 static cpu_step_result_t finish_decimal_result(cpu_t *cpu, unsigned words_to_pop, const stack_value_t *slice_value,
                                                decimal_t *result)
 {
-    bcd_slice_t slice = bcd_slice_from_words(slice_value->words);
-    bool overflow = decimal_truncate(result, slice.length);
-
-    word_t memory_words[BCD_MAXIMUM_MEMORY_WORDS];
-    word_t masks[BCD_MAXIMUM_MEMORY_WORDS];
-    decimal_pack(&slice, result, memory_words, masks);
-
+    bool overflow;
     trap_t trap;
-    if (!cpu_store_masked_words(cpu, slice.base_address, WRAP_AT_24_BITS, memory_words, masks,
-                                bcd_slice_memory_words(&slice), &trap)) {
+    if (!store_decimal(cpu, slice_value, result, &overflow, &trap)) {
         return isa_take_trap(cpu, trap);
     }
     cpu->stack_pointer = (word_t)(cpu->stack_pointer + words_to_pop);
@@ -1314,30 +1332,19 @@ static cpu_step_result_t execute_make_bcd_slice(cpu_t *cpu, uint8_t opcode)
     return push_slice(cpu, &length, &pointer, &result);
 }
 
-/* ---- Character strings ---------------------------------------------------------- */
-
-/* How many characters CMP compares between looks for a pending interrupt. */
-#define CHARACTERS_PER_INTERRUPT_CHECK 64
-
-/*
- * Read character `index` of a string. `*memory_word` keeps the word it is in
- * between calls: reading the characters in order from `first_index` reads
- * each word once.
+/* ---- Long instructions ------------------------------------------------------------
+ *
+ * CMP and MOVC of character strings can run for a long time, so they can stop
+ * part way through. IP is set while one runs. A page fault or an interrupt
+ * saves the number of characters done, the restart index, on the stack above
+ * the operands, and leaves IP set. The instruction continues from there when
+ * it is executed again. `resumed` says that this is such a run: its restart
+ * index was read from the top of the stack and is still there, with the
+ * slices below it. An index past the end of a string is harmless.
  */
-static bool read_character(cpu_t *cpu, const character_slice_t *slice, unsigned index, unsigned first_index,
-                           word_t *memory_word, uint8_t *character, trap_t *trap)
-{
-    unsigned position = slice->base_character + index;
-    bool is_low_byte = position % 2 != 0;
-    if (index == first_index || !is_low_byte) {
-        virtual_address_t address = (slice->base_address + position / 2) & VIRTUAL_ADDRESS_MASK;
-        if (!cpu_load_words(cpu, address, WRAP_AT_24_BITS, memory_word, 1, trap)) {
-            return false;
-        }
-    }
-    *character = (uint8_t)(is_low_byte ? *memory_word & 0xFFu : *memory_word >> 8);
-    return true;
-}
+
+/* How many characters are done between looks for a pending interrupt. */
+#define CHARACTERS_PER_INTERRUPT_CHECK 64
 
 /*
  * Leave a long instruction part way through: put its restart index on the
@@ -1358,17 +1365,115 @@ static bool save_restart_index(cpu_t *cpu, bool resumed, word_t restart_index, t
     return true;
 }
 
+/* Whether to stop for an interrupt, having started at `first_index` and got
+   to `index`. Never on the first character, so that every run makes progress. */
+static bool should_stop_for_interrupt(cpu_t *cpu, unsigned first_index, unsigned index)
+{
+    unsigned characters_done = index - first_index;
+    return characters_done != 0 && characters_done % CHARACTERS_PER_INTERRUPT_CHECK == 0
+           && interrupt_is_pending(cpu);
+}
+
+/* Save the restart index and go back to the start of the instruction:
+   cpu_step() takes the interrupt before executing it again. If another CPU
+   got there first, it simply resumes. */
+static cpu_step_result_t stop_for_interrupt(cpu_t *cpu, bool resumed, unsigned index)
+{
+    trap_t trap;
+    if (!save_restart_index(cpu, resumed, (word_t)index, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    cpu_set_code_address(cpu, cpu->instruction_address);
+    return STEP_CONTINUE;
+}
+
+/* Save the restart index and take the trap that stopped the instruction. If
+   the index cannot be saved, that fault is taken instead. */
+static cpu_step_result_t stop_for_trap(cpu_t *cpu, bool resumed, unsigned index, trap_t trap)
+{
+    trap_t save_trap;
+    if (!save_restart_index(cpu, resumed, (word_t)index, &save_trap)) {
+        return isa_take_trap(cpu, save_trap);
+    }
+    return isa_take_trap(cpu, trap);
+}
+
+/*
+ * Read the operands of a long instruction executed with IP set. The top of
+ * the stack must be its restart index, a word, with two character slices
+ * below. Anything else is a type error, which leaves the stack and IP as they
+ * are. Returns false with *trap filled in, but not taken, on any trap.
+ */
+static bool read_interrupted_operands(cpu_t *cpu, stack_value_t *source, stack_value_t *destination,
+                                      unsigned *first_index, trap_t *trap)
+{
+    stack_value_t restart_index;
+    if (!cpu_read_stack_value(cpu, 0, restart_index.words, &restart_index.word_count, &restart_index.tag, trap)) {
+        return false;
+    }
+    if (restart_index.tag != TAG_WORD) {
+        *trap = type_error_trap(cpu);
+        return false;
+    }
+    if (!cpu_read_stack_value(cpu, 1, source->words, &source->word_count, &source->tag, trap)
+        || !cpu_read_stack_value(cpu, 1 + source->word_count, destination->words, &destination->word_count,
+                                 &destination->tag, trap)) {
+        return false;
+    }
+    if (source->tag != TAG_CHARACTER_SLICE || destination->tag != TAG_CHARACTER_SLICE) {
+        *trap = type_error_trap(cpu);
+        return false;
+    }
+    *first_index = restart_index.words[0];
+    return true;
+}
+
+/* ---- Character strings ---------------------------------------------------------- */
+
+/* The word that holds character `index` of a string. */
+static virtual_address_t character_word_address(const character_slice_t *slice, unsigned index)
+{
+    return (slice->base_address + (slice->base_character + index) / 2) & VIRTUAL_ADDRESS_MASK;
+}
+
+static bool character_is_low_byte(const character_slice_t *slice, unsigned index)
+{
+    return (slice->base_character + index) % 2 != 0;
+}
+
+/*
+ * Read character `index` of a string. `*memory_word` keeps the word it is in
+ * between calls: reading the characters in order from `first_index` reads
+ * each word once.
+ */
+static bool read_character(cpu_t *cpu, const character_slice_t *slice, unsigned index, unsigned first_index,
+                           word_t *memory_word, uint8_t *character, trap_t *trap)
+{
+    bool is_low_byte = character_is_low_byte(slice, index);
+    if (index == first_index || !is_low_byte) {
+        if (!cpu_load_words(cpu, character_word_address(slice, index), WRAP_AT_24_BITS, memory_word, 1, trap)) {
+            return false;
+        }
+    }
+    *character = (uint8_t)(is_low_byte ? *memory_word & 0xFFu : *memory_word >> 8);
+    return true;
+}
+
+/* Replace character `index` of a string, leaving the other byte of its word alone. */
+static bool write_character(cpu_t *cpu, const character_slice_t *slice, unsigned index, uint8_t character,
+                            trap_t *trap)
+{
+    unsigned shift = character_is_low_byte(slice, index) ? 0 : 8;
+    word_t memory_word = (word_t)(character << shift);
+    word_t mask = (word_t)(0xFFu << shift);
+    return cpu_store_masked_words(cpu, character_word_address(slice, index), WRAP_AT_24_BITS, &memory_word, &mask,
+                                  1, trap);
+}
+
 /*
  * CMP on two character slices: the first characters that differ, compared as
  * unsigned numbers, decide; if there are none, the shorter string is less.
- * Nothing past the first difference is read.
- *
- * IP is set while it runs. A page fault or an interrupt part way through
- * saves the index of the next character to compare (save_restart_index), and
- * CMP continues from there when it is executed again with IP set. `resumed`
- * says that this is such a run: `first_index` was read from the top of the
- * stack and is still there, with the slices below it. A `first_index` past
- * the end of a string is harmless: only the lengths are compared.
+ * Nothing past the first difference is read. This is a long instruction.
  */
 static cpu_step_result_t character_compare_instruction(cpu_t *cpu, const stack_value_t *source,
                                                        const stack_value_t *destination,
@@ -1382,35 +1487,21 @@ static cpu_step_result_t character_compare_instruction(cpu_t *cpu, const stack_v
     bool equal = destination_slice.length == source_slice.length;
     word_t source_word = 0;
     word_t destination_word = 0;
-    trap_t trap;
 
     cpu_set_psw_flag(cpu, PSW_IN_PROGRESS, true);
 
     for (unsigned index = first_index; index < common_length; index++) {
-        /* Never on the first character, so that every run makes progress. */
-        unsigned characters_done = index - first_index;
-        if (characters_done != 0 && characters_done % CHARACTERS_PER_INTERRUPT_CHECK == 0
-            && interrupt_is_pending(cpu)) {
-            if (!save_restart_index(cpu, resumed, (word_t)index, &trap)) {
-                return isa_take_trap(cpu, trap);
-            }
-            /* Back to the CMP: cpu_step() takes the interrupt before executing
-               it again. If another CPU got there first, it simply resumes. */
-            cpu_set_code_address(cpu, cpu->instruction_address);
-            return STEP_CONTINUE;
+        if (should_stop_for_interrupt(cpu, first_index, index)) {
+            return stop_for_interrupt(cpu, resumed, index);
         }
 
         uint8_t source_character;
         uint8_t destination_character;
+        trap_t trap;
         if (!read_character(cpu, &source_slice, index, first_index, &source_word, &source_character, &trap)
             || !read_character(cpu, &destination_slice, index, first_index, &destination_word,
                                &destination_character, &trap)) {
-            /* If the index cannot be saved, that fault is taken instead. */
-            trap_t save_trap;
-            if (!save_restart_index(cpu, resumed, (word_t)index, &save_trap)) {
-                return isa_take_trap(cpu, save_trap);
-            }
-            return isa_take_trap(cpu, trap);
+            return stop_for_trap(cpu, resumed, index, trap);
         }
         if (source_character != destination_character) {
             less = destination_character < source_character;
@@ -1426,32 +1517,122 @@ static cpu_step_result_t character_compare_instruction(cpu_t *cpu, const stack_v
     return STEP_CONTINUE;
 }
 
-/*
- * CMP with IP set: continue a comparison of two strings. The top of the stack
- * is its restart index, a word, and the slices are below. Anything else is a
- * type error, which leaves the stack and IP as they are.
+/* ---- Moving data (62) ---------------------------------------------------------------
+ *
+ * MOVC copies what the source slice (the top item) points to over what the
+ * destination slice (the next item) points to, then pops the source slice.
+ * The slices must be of the same type. A source longer than the destination
+ * raises trap 13 with the address of the source slice. The source and
+ * destination may overlap. Flags are not changed.
  */
-static cpu_step_result_t resume_character_compare(cpu_t *cpu)
+
+/* MOVC does not fit: blame the source slice, which is below the restart index, if there is one. */
+static cpu_step_result_t raise_move_too_long(cpu_t *cpu, bool resumed)
 {
-    stack_value_t restart_index;
+    trap_t trap;
+    trap.reason = TRAP_SLICE_BOUNDS;
+    trap.faulting_address = cpu_stack_address(cpu, resumed ? 1 : 0);
+    trap.instruction_address = cpu->instruction_address;
+    return isa_take_trap(cpu, trap);
+}
+
+/*
+ * Whether a destination of `length` characters starts inside the source, after
+ * its first character. The copy must then start from the last character, so
+ * as not to overwrite characters it has still to read.
+ */
+static bool must_move_backward(const character_slice_t *source, const character_slice_t *destination, unsigned length)
+{
+    uint32_t source_start = source->base_address * 2 + source->base_character;
+    uint32_t destination_start = destination->base_address * 2 + destination->base_character;
+    uint32_t distance = (destination_start - source_start) & (2 * VIRTUAL_ADDRESS_MASK + 1);
+    return distance > 0 && distance < length;
+}
+
+/*
+ * MOVC on two character slices: a long instruction. Destination characters
+ * past the source's length are left alone. The direction depends only on the
+ * slices, so a resumed run goes the same way.
+ */
+static cpu_step_result_t character_move_instruction(cpu_t *cpu, const stack_value_t *source,
+                                                    const stack_value_t *destination,
+                                                    bool resumed, unsigned first_index)
+{
+    character_slice_t source_slice = character_slice_from_words(source->words);
+    character_slice_t destination_slice = character_slice_from_words(destination->words);
+    unsigned length = source_slice.length;
+    if (length > destination_slice.length) {
+        return raise_move_too_long(cpu, resumed);
+    }
+    bool backward = must_move_backward(&source_slice, &destination_slice, length);
+
+    cpu_set_psw_flag(cpu, PSW_IN_PROGRESS, true);
+
+    for (unsigned index = first_index; index < length; index++) {
+        if (should_stop_for_interrupt(cpu, first_index, index)) {
+            return stop_for_interrupt(cpu, resumed, index);
+        }
+
+        unsigned position = backward ? length - 1 - index : index;
+        word_t memory_word;
+        uint8_t character;
+        trap_t trap;
+        /* `position` as the first index: always read memory. */
+        if (!read_character(cpu, &source_slice, position, position, &memory_word, &character, &trap)
+            || !write_character(cpu, &destination_slice, position, character, &trap)) {
+            return stop_for_trap(cpu, resumed, index, trap);
+        }
+    }
+
+    cpu->stack_pointer = (word_t)(cpu->stack_pointer + (resumed ? 1 : 0) + source->word_count);
+    cpu_set_psw_flag(cpu, PSW_IN_PROGRESS, false);
+    return STEP_CONTINUE;
+}
+
+/*
+ * MOVC on two BCD slices: the destination becomes the source's number, with
+ * zeros in front. At most 9 words are written, all or nothing, so this never
+ * stops part way through and does not use IP.
+ */
+static cpu_step_result_t decimal_move_instruction(cpu_t *cpu, const stack_value_t *source,
+                                                  const stack_value_t *destination)
+{
+    if (bcd_slice_from_words(source->words).length > bcd_slice_from_words(destination->words).length) {
+        return raise_move_too_long(cpu, false);
+    }
+
+    decimal_t number;
+    bool overflow; /* never set: the number fits */
+    trap_t trap;
+    if (!read_decimal(cpu, source, &number, &trap)
+        || !store_decimal(cpu, destination, &number, &overflow, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    cpu->stack_pointer = (word_t)(cpu->stack_pointer + source->word_count);
+    return STEP_CONTINUE;
+}
+
+static cpu_step_result_t execute_move_characters(cpu_t *cpu, uint8_t opcode)
+{
+    (void)opcode;
     stack_value_t source;
     stack_value_t destination;
+    unsigned first_index = 0;
     trap_t trap;
-    if (!cpu_read_stack_value(cpu, 0, restart_index.words, &restart_index.word_count, &restart_index.tag, &trap)) {
+    bool resumed = cpu_psw_flag(cpu, PSW_IN_PROGRESS);
+    bool operands_read = resumed ? read_interrupted_operands(cpu, &source, &destination, &first_index, &trap)
+                                 : read_two_operands(cpu, &source, &destination, &trap);
+    if (!operands_read) {
         return isa_take_trap(cpu, trap);
     }
-    if (restart_index.tag != TAG_WORD) {
-        return raise_type_error(cpu);
+
+    if (source.tag == TAG_CHARACTER_SLICE && destination.tag == TAG_CHARACTER_SLICE) {
+        return character_move_instruction(cpu, &source, &destination, resumed, first_index);
     }
-    if (!cpu_read_stack_value(cpu, 1, source.words, &source.word_count, &source.tag, &trap)
-        || !cpu_read_stack_value(cpu, 1 + source.word_count, destination.words, &destination.word_count,
-                                 &destination.tag, &trap)) {
-        return isa_take_trap(cpu, trap);
+    if (source.tag == TAG_BCD_SLICE && destination.tag == TAG_BCD_SLICE) {
+        return decimal_move_instruction(cpu, &source, &destination);
     }
-    if (source.tag != TAG_CHARACTER_SLICE || destination.tag != TAG_CHARACTER_SLICE) {
-        return raise_type_error(cpu);
-    }
-    return character_compare_instruction(cpu, &source, &destination, true, restart_index.words[0]);
+    return raise_type_error(cpu);
 }
 
 /* Pop the source and combine it with the destination. */
@@ -1796,7 +1977,14 @@ static cpu_step_result_t execute_compare(cpu_t *cpu, uint8_t opcode)
 {
     (void)opcode;
     if (cpu_psw_flag(cpu, PSW_IN_PROGRESS)) {
-        return resume_character_compare(cpu);
+        stack_value_t source;
+        stack_value_t destination;
+        unsigned first_index;
+        trap_t trap;
+        if (!read_interrupted_operands(cpu, &source, &destination, &first_index, &trap)) {
+            return isa_take_trap(cpu, trap);
+        }
+        return character_compare_instruction(cpu, &source, &destination, true, first_index);
     }
     return two_operand_instruction(cpu, OPERATION_COMPARE);
 }
@@ -3142,6 +3330,7 @@ void isa_initialize(void)
 
     opcode_table[OPCODE_MKCS] = execute_make_character_slice;
     opcode_table[OPCODE_MKPS] = execute_make_bcd_slice;
+    opcode_table[OPCODE_MOVC] = execute_move_characters;
 
     opcode_table[OPCODE_CPY] = execute_copy;
     opcode_table[OPCODE_DLT] = execute_delete;
