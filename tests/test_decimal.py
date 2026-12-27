@@ -1,5 +1,5 @@
 """
-Tests for packed BCD slices: MKPS (61), MOVC (62), MOVCLA (63), MOVCLAP (64), MOVCRA (65), CVTD (CF), LD type 6, and CMP, TST, CVTW, CVTL,
+Tests for packed BCD slices: MKPS (61), MOVC (62), MOVCLA (63), MOVCLAP (64), MOVCRA (65), MOVCRAP (66), CVTD (CF), LD type 6, and CMP, TST, CVTW, CVTL,
 ADD, SUB, MUL, DIV and RMD on slices.
 
 Most cases deposit numbers in memory and slices on the stack, run one
@@ -17,6 +17,7 @@ OPCODE_MOVE = 0x62
 OPCODE_MOVE_LEFT = 0x63
 OPCODE_MOVE_PAD = 0x64
 OPCODE_MOVE_RIGHT = 0x65
+OPCODE_MOVE_RIGHT_PAD = 0x66
 OPCODE_COPY = 0x80
 OPCODE_TEST = 0x86
 OPCODE_COMPARE = 0x8F
@@ -203,13 +204,18 @@ def move_left_case(destination, source, padding=None):
                 areas_after={DESTINATION: area_image(nibbles + [0xD if minus else 0xC], destination.base_digit, TAG_WORD)})
 
 
-def move_right_case(destination, source):
-    """MOVCRA: the last digits are replaced, the others kept, and the sign copied, unless the result is zero."""
+def move_right_case(destination, source, padding=None):
+    """MOVCRA, or MOVCRAP with `padding`: as move_left_case(), but the last digits are replaced."""
     slices = [operand.slice_at(address) for operand, address in ((destination, DESTINATION), (source, SOURCE))]
     count = min(source.length, destination.length)
-    nibbles = destination.nibbles[:destination.length - count] + source.nibbles[source.length - count:-1]
+    others = destination.nibbles[:destination.length - count]
+    if padding is not None:
+        others = [padding & 0xF] * len(others)
+    nibbles = others + source.nibbles[source.length - count:-1]
     minus = source.nibbles[-1] in (0xB, 0xD) and any(nibbles)
-    return Case(f"MOVCRA {source.nibbles} to {destination.nibbles}", OPCODE_MOVE_RIGHT, [BELOW] + slices,
+    return Case(f"MOVCRA {source.nibbles} to {destination.nibbles}, padding {padding}",
+                OPCODE_MOVE_RIGHT if padding is None else OPCODE_MOVE_RIGHT_PAD,
+                [BELOW] + slices + ([] if padding is None else [word(padding)]),
                 [BELOW, slices[0]], areas={SOURCE: source.image(), DESTINATION: destination.image()},
                 areas_after={DESTINATION: area_image(nibbles + [0xD if minus else 0xC], destination.base_digit, TAG_WORD)})
 
@@ -266,14 +272,15 @@ def value_cases():
         cases += [move_left_case(destination, source), move_left_case(source, destination), move_left_case(garbage, source)]
         cases += [move_right_case(destination, source), move_right_case(source, destination), move_right_case(garbage, source)]
         for padding in (0, 7, 0xFFA9):  # only the last digit counts
-            cases += [move_left_case(garbage, source, padding), move_left_case(source, destination, padding)]
+            cases += [move_left_case(garbage, source, padding), move_left_case(source, destination, padding),
+                      move_right_case(garbage, source, padding), move_right_case(source, destination, padding)]
 
     # Minus zero copied over the start of a number: the digits left alone decide whether the sign stays.
     for length in range(4):
         for number in (0, 5, 9000, 12345):
-            cases.append(move_right_case(Operand(number, 6, 1), Operand(0, length, 2, sign=0xD)))
             for padding in (None, 0, 3):
-                cases.append(move_left_case(Operand(number, 6, 1), Operand(0, length, 2, sign=0xD), padding))
+                for make_case in (move_left_case, move_right_case):
+                    cases.append(make_case(Operand(number, 6, 1), Operand(0, length, 2, sign=0xD), padding))
 
     singles = edges + [random_operand(generator) for _ in range(60)]
     for limit in (1 << 15, 1 << 16, 1 << 31, 1 << 32):
@@ -313,7 +320,8 @@ def type_error_cases():
     decimal = bcd_slice(SOURCE, 0, 3)
     cases = []
     two_operand = {**ARITHMETIC, "CMP": OPCODE_COMPARE, "MOVC": OPCODE_MOVE, "MOVCLA": OPCODE_MOVE_LEFT,
-                   "MOVCLAP": OPCODE_MOVE_PAD, "MOVCRA": OPCODE_MOVE_RIGHT}
+                   "MOVCLAP": OPCODE_MOVE_PAD, "MOVCRA": OPCODE_MOVE_RIGHT,
+                   "MOVCRAP": OPCODE_MOVE_RIGHT_PAD}
     for name, opcode in two_operand.items():
         for other in (word(1), double_word(1), float64(1.0), Value(TAG_CHARACTER_SLICE, [0])):
             cases.append(Case(f"{name} slice, tag {other.tag}", opcode, [decimal, other], trap=TRAP_TYPE_ERROR))
@@ -321,7 +329,8 @@ def type_error_cases():
     for operands in ([decimal, decimal, double_word(1)], [decimal, decimal, float32(1.0)], [decimal, decimal, decimal],
                      [decimal, word(1), word(1)], [word(1), decimal, word(1)],
                      [Value(TAG_CHARACTER_SLICE, [SOURCE, 0, 1]), decimal, word(1)]):
-        cases.append(Case(f"MOVCLAP on {operands}", OPCODE_MOVE_PAD, operands, trap=TRAP_TYPE_ERROR))
+        for opcode in (OPCODE_MOVE_PAD, OPCODE_MOVE_RIGHT_PAD):
+            cases.append(Case(f"{opcode:X} on {operands}", opcode, operands, trap=TRAP_TYPE_ERROR))
     areas = {SOURCE: Operand(123, 3).image()}
     for opcode in (0x8C, 0x8D, 0x8E, 0x94):
         cases.append(Case(f"{opcode:X} on slices", opcode, [decimal, decimal], areas=areas, trap=TRAP_TYPE_ERROR))
@@ -347,7 +356,8 @@ def invalid_number_cases():
                                   areas={SOURCE: source.image(), DESTINATION: destination.image()},
                                   trap=TRAP_INVALID_DECIMAL, fault_address=address + bad_word))
         for name, opcode, padding in (("MOVC", OPCODE_MOVE, []), ("MOVCLA", OPCODE_MOVE_LEFT, []),
-                                      ("MOVCLAP", OPCODE_MOVE_PAD, [word(0)]), ("MOVCRA", OPCODE_MOVE_RIGHT, [])):
+                                      ("MOVCLAP", OPCODE_MOVE_PAD, [word(0)]), ("MOVCRA", OPCODE_MOVE_RIGHT, []),
+                                      ("MOVCRAP", OPCODE_MOVE_RIGHT_PAD, [word(0)])):
             cases.append(Case(f"{name} of invalid number {nibbles}", opcode,
                               [good.slice_at(DESTINATION), bad.slice_at(SOURCE)] + padding,
                               areas={SOURCE: bad.image(), DESTINATION: good.image()},
@@ -359,10 +369,11 @@ def invalid_number_cases():
     # A padding digit above 9: the fault address is the padding's, on the stack. It need not be needed.
     for padding in (0xA, 0xF, 0x123B):
         for source in (Operand(1, 1), good):
-            cases.append(Case(f"MOVCLAP with padding {padding:X}", OPCODE_MOVE_PAD,
-                              [good.slice_at(DESTINATION), source.slice_at(SOURCE), word(padding)],
-                              areas={SOURCE: source.image(), DESTINATION: good.image()},
-                              trap=TRAP_INVALID_DECIMAL, fault_address=STACK_END - 5))
+            for opcode in (OPCODE_MOVE_PAD, OPCODE_MOVE_RIGHT_PAD):
+                cases.append(Case(f"{opcode:X} with padding {padding:X}", opcode,
+                                  [good.slice_at(DESTINATION), source.slice_at(SOURCE), word(padding)],
+                                  areas={SOURCE: source.image(), DESTINATION: good.image()},
+                                  trap=TRAP_INVALID_DECIMAL, fault_address=STACK_END - 5))
     return cases
 
 
@@ -383,9 +394,10 @@ def memory_cases():
         cases.append(Case(f"{name} into a read-only page", opcode,
                           [destination.slice_at(address), source.slice_at(SOURCE)], areas=areas,
                           trap=TRAP_READ_ONLY, fault_address=0x4100, psw=virtual, setup=setup))
-    cases.append(Case("MOVCLAP into a read-only page", OPCODE_MOVE_PAD,
-                      [destination.slice_at(address), source.slice_at(SOURCE), word(1)], areas=areas,
-                      trap=TRAP_READ_ONLY, fault_address=0x4100, psw=virtual, setup=setup))
+    for opcode in (OPCODE_MOVE_PAD, OPCODE_MOVE_RIGHT_PAD):
+        cases.append(Case(f"{opcode:X} into a read-only page", opcode,
+                          [destination.slice_at(address), source.slice_at(SOURCE), word(1)], areas=areas,
+                          trap=TRAP_READ_ONLY, fault_address=0x4100, psw=virtual, setup=setup))
     cases.append(Case("CVTD into a read-only page", OPCODE_CONVERT_DECIMAL,
                       [destination.slice_at(address), word(1)], areas=areas,
                       trap=TRAP_READ_ONLY, fault_address=0x4100, psw=virtual, setup=setup))

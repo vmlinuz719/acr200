@@ -258,6 +258,7 @@
     MOVCLA => 0x63
     MOVCLAP => 0x64
     MOVCRA => 0x65
+    MOVCRAP => 0x66
     CPY   => 0x80
     DLT   => 0x81
     INC   => 0x82
