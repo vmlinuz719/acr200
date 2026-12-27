@@ -185,7 +185,7 @@ the following words of a multi-word value are tagged 15 (invalid).
 | 2 | float32 | 2 | IEEE 754 binary32 |
 | 3 | float64 | 4 | IEEE 754 binary64 |
 | 4 | float80 | 5 | 80-bit extended, x87 layout: words 0-3 the 64-bit significand (explicit integer bit), word 4 sign and exponent |
-| 5 | Character string slice | | 8-bit characters; format **not yet defined** |
+| 5 | Character string slice | 3 | Pointer to a string of 8-bit characters; see [below](#character-slices) |
 | 6 | Packed BCD slice | 2 | Pointer to a signed packed decimal number; see [below](#packed-bcd-slices) |
 | 7 | Activation record | 3 | See [section 6](#activation-records) |
 | 8 | Interrupt record | 6 | See [section 7](#interrupt-records) |
@@ -212,6 +212,24 @@ the following words of a multi-word value are tagged 15 (invalid).
   bits are ignored (LDA writes them as 0). Like every double word, it is
   stored least significant word first, so on the stack the offset is on
   top, at SP, and the word below holds the selector in its low byte.
+
+### Character slices
+
+A character slice points to a string of 8-bit characters in memory:
+
+| Word | Bits | Contents |
+|---|---|---|
+| 0 | 0-15 | Base address, low 16 bits |
+| 1 | 0-5 | Reserved |
+| 1 | 6 | Base character: which byte of the base word is the first character |
+| 1 | 7 | Reserved |
+| 1 | 8-15 | Base address, selector |
+| 2 | 0-15 | Length in characters, 0-65535 |
+
+- Bytes are numbered from the most significant end: byte 0 is bits 0-7 of
+  the word, byte 1 is bits 8-15.
+- [MKCS](#mkcs) makes one. No instruction works on the characters yet.
+- A slice is a pointer: copying it with CPY does not copy the string.
 
 ### Packed BCD slices
 
@@ -273,8 +291,7 @@ A BCD slice points to a signed packed decimal number in memory:
   some new words and some old ones. Shared data needs a lock built on
   compare-and-swap.
 - Popping a value whose top word has a reserved (9-14) or invalid (15) tag
-  is a type error, and so, for now, is popping a character slice (its size
-  is not defined yet).
+  is a type error.
 - Only calls, returns, SPLTR, MKR and MKIR handle **activation and
   interrupt records**: every other instruction that takes an operand from the
   stack gives a type error on one. [SPLTR](#records-spltr-mkr-mkir) turns a
@@ -621,7 +638,7 @@ stack.
 | 10 | 2058 | Floating-point exception (unmasked) | The destination operand (the addend for FMAD); for an instruction with one operand, that operand |
 | 11 | 2059 | Integer or BCD divide by zero (DIV, RMD) | The divisor on the stack (for BCD, its slice) |
 | 12 | 2060 | Invalid decimal digit or sign | The word in memory holding the bad nibble |
-| 13 | 2061 | Slice length out of range (MKPS) | The length operand |
+| 13 | 2061 | Slice length out of range (MKCS, MKPS) | The length operand |
 
 ### Double faults
 
@@ -692,7 +709,7 @@ instruction trap.
 |---|---|---|---|
 | `00` | HLT | | Halt this CPU. Privileged |
 | `01`-`07` | ST | mode, disp | Pop a value and store it; the low 3 bits select the addressing mode |
-| `08`-`3F` | LDW, LDL, LDSF, LDDF, LDEF, LDPS | mode, disp | Typed load (LD): `00mmmttt` (mode 1-7, type 0-4 or 6) |
+| `08`-`3F` | LDW, LDL, LDSF, LDDF, LDEF, LDCS, LDPS | mode, disp | Typed load (LD): `00mmmttt` (mode 1-7, type 0-6) |
 | `40` | RET | | Return through the activation or interrupt record at FP ([section 6](#ret-and-retdl-imm8)) |
 | `41` | RETDL | imm8 | RET, then remove imm8 + 1 more words |
 | `42` | CALLS | | Pop a word or far pointer and call that procedure ([section 6](#calls)) |
@@ -703,6 +720,7 @@ instruction trap.
 | `52`-`5D` | Bcc | disp | Conditional branches ([below](#branches)) |
 | `5E` | SOBGTR | dispA, dispB | Subtract 1 from the counter at FP + dispA; branch dispB if the result > 0 |
 | `5F` | AOBLEQ | dispA, dispB | Add 1 to the counter at FP + dispA; branch dispB if the result ≤ 0 |
+| `60` | MKCS | | Pop a length and a pointer and push a character slice |
 | `61` | MKPS | | Pop a length and a pointer and push a signed packed BCD slice |
 | `80` | CPY | | Push a copy of the top item |
 | `81` | DLT | | Delete the top item |
@@ -849,7 +867,7 @@ Constant:
 | 2 | LDSF | float32 | 2 |
 | 3 | LDDF | float64 | 4 |
 | 4 | LDEF | float80 | 5 |
-| 5 | | reserved (illegal instruction) | |
+| 5 | LDCS | character slice | 3 |
 | 6 | LDPS | packed BCD slice | 2 |
 | 7 | | reserved (illegal instruction) | |
 
@@ -863,12 +881,13 @@ For modes 2 and 3 the index or pointer is popped and the value pushed in
 its place. Mode 1 advances ISEL:IX past the value. Flags are not changed,
 and on any trap the stack and IX are unchanged.
 
-Loading a BCD slice pushes the slice, not the number it points to, and does
-not check either.
+Loading a character or BCD slice pushes the slice, not the string or number it
+points to, and does not check either.
 
 Load Constant (`C0`-`C4`) is in effect a load with an immediate operand,
 and uses the same type codes 0-4 in its low 3 bits. Neither it nor Load Zero
-has a form for a BCD slice.
+has a form for a slice. (LDCSF, with an F, loads a float32 constant, not a
+character slice.)
 
 ### LDA
 
@@ -1228,6 +1247,26 @@ C7          MKIR         a record at FP again
 40          RET
 ```
 
+### MKCS
+
+MKCS (`60`) pops a length in characters (the top item), then a pointer, and
+pushes a [character slice](#character-slices) that starts at base character
+0 of the word the pointer names, with the reserved bits 0.
+
+- The length and pointer may each be a word or a double word; a word pointer
+  is near (relative to ISEL). Any other type is a type error.
+- The length is unsigned, so the word `FFFF` is 65535. A double word above
+  65535 raises trap 13.
+- The string is not accessed, and flags are not changed.
+- The slice can be a word longer than the operands, so MKCS can overflow
+  the stack. On any trap the stack is unchanged.
+
+CPY, DLT, CPYP, DLTP, SWP and ST handle the slice like any other value, and
+LDCS loads one. MKCS always makes base character 0; for a string that starts
+at the second character of a word, a program builds the slice's three words
+in memory and loads them with LDCS, which ignores their tags. Arithmetic, logic, conversions, CMP and TST
+give a type error.
+
 ### Packed BCD instructions
 
 These work on the numbers that [BCD slices](#packed-bcd-slices) point to.
@@ -1512,7 +1551,7 @@ unchanged.
   - loading SP, FP and SSEL directly
   - compare-and-swap
   - unsigned division (DIV and RMD are signed)
-- The format of the character slice.
+  - working on the characters of a character slice
 - Starting secondary CPUs; inter-processor interrupts.
 - Hardware multitasking.
 - Recovering a double-faulted CPU.

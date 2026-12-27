@@ -334,33 +334,39 @@ def memory_cases():
     return cases
 
 
-def load_cases():
-    """LD type 6 in every mode, whatever the memory tags; types 5 and 7 stay illegal."""
-    value = bcd_slice(0x123456, 3, 31)
-    value.words[1] |= 0x8000  # the reserved bit is kept too
-    at = SOURCE + 4
+def slice_load_cases(value, type_code):
+    """LD of a slice in every mode, whatever the memory tags."""
+    size = len(value.words)
+    at = SOURCE + 2 * size
     filler = [(FILLER, FILLER_TAG)] * AREA_WORDS
     base = [f"d ix 0x{SOURCE:X}"]
     # mode: (operands on the stack, displacement syllables, setup, final IX)
     modes = {
-        1: ([], [], [f"d ix 0x{at:X}"], at + 2),
-        2: ([word(2)], [], base, SOURCE),  # the index is scaled by the slice's 2 words
+        1: ([], [], [f"d ix 0x{at:X}"], at + size),
+        2: ([word(2)], [], base, SOURCE),  # the index is scaled by the slice's size
         3: ([word(at)], [], [], 0),
-        4: ([], encode_displacement(4), [f"d fp 0x{SOURCE:X}"], 0),
+        4: ([], encode_displacement(2 * size), [f"d fp 0x{SOURCE:X}"], 0),
         5: ([], encode_displacement(at - (STACK_END - 2)), [], 0),
-        6: ([], encode_displacement(4), base, SOURCE),
+        6: ([], encode_displacement(2 * size), base, SOURCE),
         7: ([], encode_displacement(at - (PROGRAM_ADDRESS + 1)), [], 0),
     }
     cases = []
     for mode, (operands, displacement, setup, index) in modes.items():
-        for tags in ((TAG_BCD_SLICE, TAG_CONTINUATION), (TAG_WORD, TAG_WORD)):
-            stored = filler[:4] + list(zip(value.words, tags)) + filler[6:]
-            cases.append(Case(f"LD type 6, mode {mode}, memory tags {tags}", [mode << 3 | 6] + displacement,
+        for image in (value.memory_image(), [(number, TAG_WORD) for number in value.words]):
+            stored = filler[:2 * size] + image + filler[3 * size:]
+            cases.append(Case(f"LD type {type_code}, mode {mode}, memory {image}", [mode << 3 | type_code] + displacement,
                               [BELOW] + operands, [BELOW, value], areas={SOURCE: stored}, setup=setup, index=index))
-        for type_code in (5, 7):
-            cases.append(Case(f"LD type {type_code}, mode {mode}", [mode << 3 | type_code] + displacement,
-                              [BELOW] + operands, trap=TRAP_ILLEGAL_INSTRUCTION))
-    cases.append(Case("Load Zero of a slice", 0xD6, [BELOW], trap=TRAP_ILLEGAL_INSTRUCTION))
+    cases.append(Case("Load Zero of a slice", 0xD0 | type_code, [BELOW], trap=TRAP_ILLEGAL_INSTRUCTION))
+    return cases
+
+
+def load_cases():
+    value = bcd_slice(0x123456, 3, 31)
+    value.words[1] |= 0x8000  # the reserved bit is kept too
+    cases = slice_load_cases(value, 6)
+    for mode in range(1, 8):
+        cases.append(Case(f"LD type 7, mode {mode}", [mode << 3 | 7, 0], [BELOW, word(0)],
+                          trap=TRAP_ILLEGAL_INSTRUCTION))
     return cases
 
 

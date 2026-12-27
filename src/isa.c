@@ -10,7 +10,7 @@
  * Defined so far:
  *   00     HLT     halt this CPU (privileged)
  *   01-07  ST      pop a value and store it (addressing mode = low 3 bits)
- *   08-3F  LD      typed load: 00mmmttt, mode mmm 1-7, type ttt 0-4 or 6 (BCD slice)
+ *   08-3F  LD      typed load: 00mmmttt, mode mmm 1-7, type ttt 0-6 (5 character slice, 6 BCD slice)
  *   40     RET     return: SP = FP, then pop the activation or interrupt record there
  *   41     RETDL   RET, then remove imm8 + 1 more words (the arguments)
  *   42     CALLS   call the procedure whose address is popped off the stack
@@ -21,6 +21,7 @@
  *                  BGEQU BLEQU BGTRU BVS BVC (51 is reserved)
  *   5E     SOBGTR  subtract 1 from the counter at FP + dispA, branch dispB if > 0
  *   5F     AOBLEQ  add 1 to the counter at FP + dispA, branch dispB if <= 0
+ *   60     MKCS    pop a length and a pointer, push a character string slice
  *   61     MKPS    pop a length and a pointer, push a signed packed BCD slice
  *   80     CPY     push a copy of the top stack item
  *   81     DLT     delete the top stack item
@@ -105,6 +106,7 @@
 #include <stdio.h>
 
 #include "activation.h"
+#include "characters.h"
 #include "decimal.h"
 #include "floats.h"
 #include "machine.h"
@@ -118,6 +120,7 @@
 #define OPCODE_RETDL 0x41
 #define OPCODE_CALLS 0x42
 #define OPCODE_JMP   0x43
+#define OPCODE_MKCS  0x60
 #define OPCODE_MKPS  0x61
 #define OPCODE_CPY   0x80
 #define OPCODE_DLT   0x81
@@ -1218,49 +1221,93 @@ static cpu_step_result_t execute_convert_decimal(cpu_t *cpu, uint8_t opcode)
     return finish_decimal_result(cpu, source.word_count, &destination, &result);
 }
 
-/*
- * MKPS: pop a length in digits (0-31, not counting the sign), then a near or
- * far pointer, and push a BCD slice starting at the first digit of the word
- * it names. A length out of range raises trap 13. No memory but the stack is
- * read, and flags are not changed.
+/* ---- Making slices (60, 61) ----------------------------------------------------
+ *
+ * MKCS and MKPS pop a length, then a near or far pointer, and push a slice
+ * starting at the first character or digit of the word it names. The length
+ * is a word or double word; one out of range raises trap 13. No memory but
+ * the stack is read, and flags are not changed. On any trap the stack is
+ * unchanged.
  */
-static cpu_step_result_t execute_make_bcd_slice(cpu_t *cpu, uint8_t opcode)
+
+/* Read the operands of MKCS or MKPS. If they are not valid, take the trap
+   and return its result; otherwise return STEP_CONTINUE. */
+static cpu_step_result_t read_slice_operands(cpu_t *cpu, uint32_t maximum_length,
+                                             stack_value_t *length, stack_value_t *pointer)
 {
-    (void)opcode;
-    stack_value_t length;
-    stack_value_t pointer;
     trap_t trap;
-    if (!read_two_operands(cpu, &length, &pointer, &trap)) {
+    if (!read_two_operands(cpu, length, pointer, &trap)) {
         return isa_take_trap(cpu, trap);
     }
-    if (!is_integer_type(length.tag) || !is_integer_type(pointer.tag)) {
+    if (!is_integer_type(length->tag) || !is_integer_type(pointer->tag)) {
         return raise_type_error(cpu);
     }
-
-    /* Read as unsigned, a negative length is out of range too. */
-    uint32_t digit_count = integer_value_of(&length);
-    if (digit_count > BCD_SLICE_MAXIMUM_DIGITS) {
+    if (integer_value_of(length) > maximum_length) { /* unsigned */
         trap.reason = TRAP_SLICE_BOUNDS;
         trap.faulting_address = cpu_stack_address(cpu, 0);
         trap.instruction_address = cpu->instruction_address;
         return isa_take_trap(cpu, trap);
     }
+    return STEP_CONTINUE;
+}
+
+/* Replace the operands with the slice, which may be longer than they are. */
+static cpu_step_result_t push_slice(cpu_t *cpu, const stack_value_t *length, const stack_value_t *pointer,
+                                    const stack_value_t *slice)
+{
+    /* This wraps if SP must move down; so does the addition to SP, which undoes it. */
+    unsigned words_to_pop = length->word_count + pointer->word_count - slice->word_count;
+    trap_t trap;
+    if (!pop_and_store_result(cpu, words_to_pop, slice, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    return STEP_CONTINUE;
+}
+
+/* MKCS: the length is in characters, 0-65535. */
+static cpu_step_result_t execute_make_character_slice(cpu_t *cpu, uint8_t opcode)
+{
+    (void)opcode;
+    stack_value_t length;
+    stack_value_t pointer;
+    cpu_step_result_t operand_result = read_slice_operands(cpu, CHARACTER_SLICE_MAXIMUM_LENGTH, &length, &pointer);
+    if (operand_result != STEP_CONTINUE) {
+        return operand_result;
+    }
+
+    character_slice_t slice;
+    slice.base_address = pointer_address(cpu, &pointer);
+    slice.base_character = 0;
+    slice.length = (word_t)integer_value_of(&length);
+
+    stack_value_t result;
+    result.tag = TAG_CHARACTER_SLICE;
+    result.word_count = CHARACTER_SLICE_WORDS;
+    character_slice_to_words(&slice, result.words);
+    return push_slice(cpu, &length, &pointer, &result);
+}
+
+/* MKPS: the length is in digits, 0-31, not counting the sign. */
+static cpu_step_result_t execute_make_bcd_slice(cpu_t *cpu, uint8_t opcode)
+{
+    (void)opcode;
+    stack_value_t length;
+    stack_value_t pointer;
+    cpu_step_result_t operand_result = read_slice_operands(cpu, BCD_SLICE_MAXIMUM_DIGITS, &length, &pointer);
+    if (operand_result != STEP_CONTINUE) {
+        return operand_result;
+    }
 
     bcd_slice_t slice;
     slice.base_address = pointer_address(cpu, &pointer);
     slice.base_digit = 0;
-    slice.length = digit_count;
+    slice.length = integer_value_of(&length);
 
     stack_value_t result;
     result.tag = TAG_BCD_SLICE;
     result.word_count = BCD_SLICE_WORDS;
     bcd_slice_to_words(&slice, result.words);
-
-    /* The operands take 2 to 4 words, so the slice always fits over them. */
-    if (!pop_and_store_result(cpu, length.word_count + pointer.word_count - BCD_SLICE_WORDS, &result, &trap)) {
-        return isa_take_trap(cpu, trap);
-    }
-    return STEP_CONTINUE;
+    return push_slice(cpu, &length, &pointer, &result);
 }
 
 /* Pop the source and combine it with the destination. */
@@ -2500,7 +2547,7 @@ static cpu_step_result_t execute_load_address(cpu_t *cpu, uint8_t opcode)
  * Opcodes 00mmmttt (bits from the MSB): mode mmm (1-7) in bits 2-4, type ttt
  * in bits 5-7. The modes are those of ST. The type codes are those of Load
  * Constant: 0 word, 1 double word, 2 float32, 3 float64, 4 float80; and
- * also 6 BCD slice. 5 and 7 are reserved (illegal instruction).
+ * also 5 character slice and 6 BCD slice. 7 is reserved (illegal instruction).
  *
  * The load reads as many words as the type needs, whatever their tags, and
  * pushes them tagged with the instruction's type. Memory tags are not
@@ -2523,7 +2570,9 @@ static word_tag_t type_for_type_code(unsigned type_code)
     case 2: return TAG_FLOAT_32;
     case 3: return TAG_FLOAT_64;
     case 4: return TAG_FLOAT_80;
-    case 6: return TAG_BCD_SLICE; /* LD only: there is no such Load Constant or Load Zero */
+    /* LD only: there is no such Load Constant or Load Zero */
+    case 5: return TAG_CHARACTER_SLICE;
+    case 6: return TAG_BCD_SLICE;
     }
     return TAG_INVALID;
 }
@@ -2940,6 +2989,7 @@ void isa_initialize(void)
     opcode_table[OPCODE_SOBGTR] = execute_loop_branch;
     opcode_table[OPCODE_AOBLEQ] = execute_loop_branch;
 
+    opcode_table[OPCODE_MKCS] = execute_make_character_slice;
     opcode_table[OPCODE_MKPS] = execute_make_bcd_slice;
 
     opcode_table[OPCODE_CPY] = execute_copy;

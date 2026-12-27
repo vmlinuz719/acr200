@@ -304,8 +304,7 @@ bool cpu_push_value(cpu_t *cpu, const word_t *words, unsigned word_count,
  * word at SSEL:SP; the type decides how many words the value has. Checking
  * that the type suits the instruction is the caller's job.
  *
- * A reserved or invalid tag on top raises a type error. So, for now, does a
- * character slice: its format, and so its size, is not defined yet. If
+ * A reserved or invalid tag on top raises a type error. If
  * anything faults, the trap is reported and SP is unchanged.
  */
 

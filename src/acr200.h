@@ -56,9 +56,9 @@ typedef uint32_t virtual_address_t;  /* 24 significant bits */
  * unless given a tag) are tagged TAG_WORD.
  *
  * Floats are IEEE 754 (binary32, binary64 and 80-bit extended), computed
- * with Berkeley SoftFloat (third_party/berkeley-softfloat-3). BCD slices are
- * described in decimal.h, activation and interrupt records in activation.h.
- * The format of the character slice is not defined yet.
+ * with Berkeley SoftFloat (third_party/berkeley-softfloat-3). Character
+ * slices are described in characters.h, BCD slices in decimal.h, activation
+ * and interrupt records in activation.h.
  */
 typedef enum {
     TAG_WORD              = 0x0, /* 16-bit word or near pointer */
@@ -66,7 +66,7 @@ typedef enum {
     TAG_FLOAT_32          = 0x2, /* IEEE 754 binary32 */
     TAG_FLOAT_64          = 0x3, /* IEEE 754 binary64 */
     TAG_FLOAT_80          = 0x4, /* IEEE 754 80-bit extended */
-    TAG_CHARACTER_SLICE   = 0x5, /* 8-bit character string slice */
+    TAG_CHARACTER_SLICE   = 0x5, /* pointer to a string of 8-bit characters */
     TAG_BCD_SLICE         = 0x6, /* pointer to a signed packed BCD number */
     TAG_ACTIVATION_RECORD = 0x7, /* procedure call activation record */
     TAG_INTERRUPT_RECORD  = 0x8, /* activation record of a trap, interrupt or privileged call */
@@ -80,8 +80,8 @@ typedef enum {
 const char *tag_name(word_tag_t tag);
 
 /*
- * Number of words a value of this type occupies, or 0 if that is not known
- * yet (character slices) or the tag is reserved or invalid.
+ * Number of words a value of this type occupies, or 0 if the tag is
+ * reserved or invalid.
  */
 unsigned tag_value_size_in_words(word_tag_t tag);
 

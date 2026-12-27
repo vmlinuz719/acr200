@@ -21,7 +21,7 @@ from acr200 import *
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEFINITION = ROOT / "asm" / "acr200.asm"
 
-TYPE_CODES = {"W": 0, "L": 1, "SF": 2, "DF": 3, "EF": 4, "PS": 6}
+TYPE_CODES = {"W": 0, "L": 1, "SF": 2, "DF": 3, "EF": 4, "CS": 5, "PS": 6}
 DISPLACEMENTS = (0, 1, 5, 63, 64, 100, 16383, -1, -64, -65, -16384)
 FLOATS_PER_FORMAT = 150
 

@@ -242,6 +242,7 @@
     SF => 0b010         ; float32
     DF => 0b011         ; float64
     EF => 0b100         ; float80
+    CS => 0b101         ; character slice
     PS => 0b110         ; packed BCD slice
 }
 
@@ -251,6 +252,7 @@
     RET   => 0x40
     CALLS => 0x42
     JMP   => 0x43
+    MKCS  => 0x60
     MKPS  => 0x61
     CPY   => 0x80
     DLT   => 0x81

@@ -390,8 +390,7 @@ static bool read_value_header(cpu_t *cpu, virtual_address_t address, tagged_word
 
     unsigned value_size = tag_value_size_in_words((word_tag_t)first_word->tag);
 
-    /* Reserved and invalid tags have no size. Nor, for now, has the
-       character slice, whose format is not defined yet. */
+    /* Reserved and invalid tags have no size. */
     if (value_size == 0 || value_size > MAXIMUM_STACK_VALUE_WORDS) {
         fill_in_trap(cpu, trap, TRAP_TYPE_ERROR, address);
         return false;
