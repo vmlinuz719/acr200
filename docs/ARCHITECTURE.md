@@ -220,9 +220,9 @@ A character slice points to a string of 8-bit characters in memory:
 | Word | Bits | Contents |
 |---|---|---|
 | 0 | 0-15 | Base address, low 16 bits |
-| 1 | 0-5 | Reserved |
+| 1 | 0-5 | Reserved (ignored) |
 | 1 | 6 | Base character: which byte of the base word is the first character |
-| 1 | 7 | Reserved |
+| 1 | 7 | Reserved (ignored) |
 | 1 | 8-15 | Base address, selector |
 | 2 | 0-15 | Length in characters, 0-65535 |
 
@@ -933,7 +933,9 @@ pair differs only in its lowest opcode bit, which inverts the condition:
 | `5A` | BLEQU | ¬C or Z | `5B` | BGTRU | C and ¬Z |
 | `5C` | BVS | V | `5D` | BVC | ¬V |
 
-- The unsigned branches rely on C meaning "no borrow" after SUB and CMP.
+- The unsigned branches rely on C meaning "no borrow" after SUB and CMP of
+  integers. CMP of floats, BCD slices or character slices clears C, so use
+  the signed branches after it.
 - After a **float** CMP, V means unordered (a NaN). Then BLSS and BLEQ are
   taken and BGEQ and BGTR are not; code that must treat NaNs specially
   tests BVS first.
@@ -1526,8 +1528,9 @@ Each replaces the top item with a result of the same type:
 
 CMP compares the next item down (the destination) with the popped source,
 then pops the destination too, so both operands are gone and only the
-flags remain. Types, promotion and type errors work as for ADD and SUB; on
-a trap the stack is unchanged.
+flags remain. Types, promotion and type errors work as for ADD and SUB,
+except that CMP also takes two character slices; on a trap the stack and the
+arithmetic flags are unchanged.
 
 - Integers: the flags are exactly those of SUB.
 - Floats: an IEEE comparison, not a subtraction (so ∞ compares equal to ∞,
@@ -1546,6 +1549,10 @@ a trap the stack is unchanged.
   - Nothing past the first difference is read, so only memory up to there
     has to be present. If the lengths differ, that alone does not decide the
     order, so the characters are still compared.
+  - A retry after a page fault starts again from the first character, so
+    every page up to the first difference has to be present at once: up to
+    129 for each string.
+  - Interrupts wait until the whole comparison is done.
 
 ### TST
 
