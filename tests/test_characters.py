@@ -1,7 +1,7 @@
 """
-Tests for character slices: MKCS (60), LD type 5, CMP, MOVC (62), MOVCLA (63), MOVCLAP (64), MOVCRA (65) and
-MOVCRAP (66) (and resuming them, with PSW.IP set), and the instructions that handle a slice as a
-stack value or reject it. The moves of BCD slices are in test_decimal.py.
+Tests for character slices: MKCS (60), LD type 5, CMP, MOVC (62), MOVCLA (63), MOVCLAP (64), MOVCRA (65),
+MOVCRAP (66) and FILL (67) (and resuming them, with PSW.IP set), and the instructions that handle a slice as a
+stack value or reject it. The moves and FILL of BCD slices are in test_decimal.py.
 """
 
 import random
@@ -16,9 +16,11 @@ OPCODE_MOVE_LEFT = 0x63
 OPCODE_MOVE_PAD = 0x64
 OPCODE_MOVE_RIGHT = 0x65
 OPCODE_MOVE_RIGHT_PAD = 0x66
+OPCODE_FILL = 0x67
 MOVES = {"MOVC": OPCODE_MOVE, "MOVCLA": OPCODE_MOVE_LEFT, "MOVCLAP": OPCODE_MOVE_PAD,
          "MOVCRA": OPCODE_MOVE_RIGHT, "MOVCRAP": OPCODE_MOVE_RIGHT_PAD}
-PADDED = ("MOVCLAP", "MOVCRAP")
+OPCODES = {**MOVES, "FILL": OPCODE_FILL}  # FILL is tested as a move of b"", without a source slice
+PADDED = ("MOVCLAP", "MOVCRAP", "FILL")
 RIGHT_ALIGNED = ("MOVCRA", "MOVCRAP")
 PADDING = 0x2A
 PADDING_WORD = Value(TAG_WORD, [0xAB00 | PADDING])  # the high byte is ignored
@@ -218,19 +220,19 @@ def resume_cases():
     for operands in ([one, one, word(0)], [one, one, double_word(0), word(0)], [one, one, BCD_SLICE, word(0)],
                      [BCD_SLICE, BCD_SLICE, word(0), word(0)], [one, BCD_SLICE, word(0), word(0)],
                      [one, one, word(0), double_word(0)]):
-        for name in PADDED:
+        for name in ("MOVCLAP", "MOVCRAP"):
             case = Case(f"{name} with IP set on {operands}", MOVES[name], operands, trap=TRAP_TYPE_ERROR,
                         psw=PSW_SUPERVISOR | PSW_FLAGS | PSW_IN_PROGRESS)
             case.in_progress = True
             cases.append(case)
 
-    # The index does not fit on the stack: that fault is taken, and CMP has not started.
+    # The index does not fit on the stack: that fault is taken, and the instruction has not started.
     directory, table, present = 0x50, 0x51, 0x8000
     setup = [f"d 0x{directory << 8:X} 0x{present | table:X}", f"d pdr 0x{directory:X}"]
     setup += [f"d 0x{(table << 8) + page:X} 0x{present | page:X}" for page in (0x01, 0xFF)]
     slices = [character_slice(AREA, 5), character_slice(OTHER_AREA, 5)]
-    for opcode in (OPCODE_COMPARE, *MOVES.values()):
-        operands = slices + ([PADDING_WORD] if opcode in (OPCODE_MOVE_PAD, OPCODE_MOVE_RIGHT_PAD) else [])
+    for name, opcode in {"CMP": OPCODE_COMPARE, **OPCODES}.items():
+        operands = (slices[:1] if name == "FILL" else slices) + ([PADDING_WORD] if name in PADDED else [])
         cases.append(Case(f"{opcode:X} without room for the index", opcode,
                           [word(number) for number in range(0x100 - len(stack_image(operands)))] + operands,
                           trap=TRAP_PAGE_NOT_PRESENT, fault_address=0xFEFF, setup=setup,
@@ -276,6 +278,8 @@ def move_case(name, destination, source, destination_base=0, source_base=0, addr
     areas = {addresses[0]: string_image(destination, destination_base),
              addresses[1]: string_image(source, source_base)}
     written = dict(characters_written(name, source, len(destination))[resume_at or 0:stops_at])
+    if name == "FILL":
+        values.pop()  # it has no source
     operands = [BELOW] + values + ([PADDING_WORD] if name in PADDED else [])
     if stops_at is not None:
         options.update(after=operands + [word(stops_at)])
@@ -291,7 +295,7 @@ def move_case(name, destination, source, destination_base=0, source_base=0, addr
         psw |= PSW_IN_PROGRESS
         in_progress = in_progress or "trap" in options
     case = Case(f"{name} {destination}/{destination_base} {source}/{source_base} from {resume_at}, {list(options)}",
-                MOVES[name], operands, areas=areas, psw=psw, **options)
+                OPCODES[name], operands, areas=areas, psw=psw, **options)
     case.in_progress = in_progress
     return case
 
@@ -413,8 +417,49 @@ def move_cases(name):
     return cases
 
 
+def fill_cases():
+    cases = []
+    for length in (0, 1, 2, 3, 4, 7, 16):
+        for destination_base in (0, 1):
+            for resume_at in (None, 0, 1, 2, 7, 16, 0xFFFF):
+                for psw in (PSW_SUPERVISOR, PSW_SUPERVISOR | PSW_FLAGS):
+                    cases.append(move_case("FILL", b"Z" * length, b"", destination_base, resume_at=resume_at, psw=psw))
+    cases.append(move_case("FILL", b"ABCDEFGH", b"", 1, addresses=(0x1FFFE, OTHER_AREA)))  # across a 64K boundary
+
+    one = character_slice(AREA, 1)
+    in_progress = PSW_SUPERVISOR | PSW_FLAGS | PSW_IN_PROGRESS
+    for wrong in (double_word(1), float32(1.0), float64(1.0), BCD_SLICE, one, Value(9, [0])):
+        cases.append(Case(f"FILL with {wrong}", OPCODE_FILL, [one, wrong], trap=TRAP_TYPE_ERROR))
+        for operands in ([one, PADDING_WORD, wrong], [one, wrong, word(0)]):
+            cases.append(Case(f"FILL resumed on {operands}", OPCODE_FILL, operands, trap=TRAP_TYPE_ERROR, psw=in_progress))
+            cases[-1].in_progress = True
+    for wrong in (word(1), double_word(1), float32(1.0), Value(9, [0])):
+        cases.append(Case(f"FILL of {wrong}", OPCODE_FILL, [wrong, PADDING_WORD], trap=TRAP_TYPE_ERROR))
+    # Filling a BCD number is never interrupted, so it cannot be resumed.
+    for wrong in (word(1), BCD_SLICE):
+        cases.append(Case(f"FILL of {wrong} resumed", OPCODE_FILL, [wrong, PADDING_WORD, word(0)], trap=TRAP_TYPE_ERROR,
+                          psw=in_progress))
+        cases[-1].in_progress = True
+
+    # Stopped by a missing or read-only page after 4 characters; what was filled stays.
+    directory, table, present, read_only = 0x50, 0x51, 0x8000, 0x2000
+    setup = [f"d 0x{directory << 8:X} 0x{present | table:X}", f"d pdr 0x{directory:X}"]
+    setup += [f"d 0x{(table << 8) + page:X} 0x{present | page:X}" for page in (0x01, 0x30, 0xFF)]
+    locked = setup + [f"d 0x{(table << 8) + 0x31:X} 0x{present | read_only | 0x31:X}"]
+    options = {"addresses": (0x30FE, OTHER_AREA), "psw": PSW_SUPERVISOR | PSW_FLAGS | PSW_VIRTUAL_MEMORY}
+    for commands, trap in ((setup, TRAP_PAGE_NOT_PRESENT), (locked, TRAP_READ_ONLY)):
+        for resume_at in (None, 0, 1, 3, 4, 5):
+            cases.append(move_case("FILL", b"ABCDEFG", b"", trap=trap, fault_address=0x3100, resume_at=resume_at,
+                                   stops_at=max(resume_at or 0, 4), setup=commands, **options))
+        cases.append(move_case("FILL", b"ABCD", b"", setup=commands, **options))
+    return cases
+
+
 def check_move_after_page_faults(binary, report, name):
-    """The move `name` over missing pages, with a handler that maps them; it moves a string itself first."""
+    """
+    The move `name`, or FILL, over missing pages, with a handler that maps them; it moves a
+    string itself first.
+    """
     gate_table, directory, table, present = 0x50, 0x60, 0x61, 0x8000
     gate = (gate_table << 8) + 2 * (2048 + TRAP_PAGE_NOT_PRESENT)
     handler, fault_count = 0x200, 0x280
@@ -430,15 +475,18 @@ def check_move_after_page_faults(binary, report, name):
                                        ("down over itself", source - 10, 2)):
         # MOVCLA: 7 source characters do not fit. MOVCLAP: the last 50 characters are padding.
         # MOVCRA: the 8 source characters before the text do not fit. MOVCRAP: the first 50 are padding.
-        source_length = len(text) + {"MOVC": 0, "MOVCLA": 7, "MOVCLAP": -50, "MOVCRA": 8, "MOVCRAP": -50}[name]
+        source_length = len(text) + {"MOVC": 0, "MOVCLA": 7, "MOVCLAP": -50, "MOVCRA": 8, "MOVCRAP": -50,
+                                     "FILL": -len(text)}[name]
         expected = text[:source_length]
         expected = (expected.rjust if name in RIGHT_ALIGNED else expected.ljust)(len(text), bytes([PADDING]))
         slices = [character_slice(destination, len(text)),
                   character_slice(source - (4 if name == "MOVCRA" else 0), source_length)]
+        if name == "FILL":  # only the two missing pages of the destination
+            slices, faults = slices[:1], 2
         stack = stack_image([BELOW] + slices + ([PADDING_WORD] if name in PADDED else []))
         start, final = STACK_END - len(stack), STACK_END - 5
         commands = (["reset"] + deposit_memory_image(start, stack)
-                    + deposit_syllables(PROGRAM_ADDRESS, [MOVES[name], OPCODE_HALT])
+                    + deposit_syllables(PROGRAM_ADDRESS, [OPCODES[name], OPCODE_HALT])
                     + deposit_syllables(handler, handler_code) + [f"d 0x{fault_count:X} 0"]
                     + deposit_syllables(source, text)
                     + [f"d 0x{gate:X} 0x{handler:X}", f"d 0x{gate + 1:X} 0x0200",
@@ -563,6 +611,25 @@ def check_interrupted_move(binary, report, device, name):
                  result.words(work, work + length // 2 - 1) == expected, "the string is damaged")
 
 
+def check_interrupted_fill(binary, report, device):
+    """
+    Fill a long string with one character and then another, again and again. A character
+    skipped after an interrupt keeps the other one.
+    """
+    work, length = 0x30000, 65001
+    fill = [OPCODE_FILL, 0x81]  # DLT
+    nested = push(word(0x340), word(100)) + [OPCODE_MAKE_SLICE] + push(word(0x55)) + fill
+    one_round = load_slice(0) + push(word(0x55)) + fill + load_slice(0) + push(PADDING_WORD) + fill
+    commands = interrupted_program_commands(device, [character_slice(work, length, 1)], one_round, nested)
+    last = work + length // 2
+    commands[1:1] = [f"d 0x{work:X} 0xEEEE", f"d 0x{last + 1:X} 0xEEEE"]
+    result = run_commands(binary, commands + [f"e 0x{work:X}-0x{last + 1:X}"])
+    report.check(f"FILL interrupted by the {device}", interrupts_were_seen(result), result.text[:600])
+    got = [value for value, _ in result.words(work, last + 1)]
+    expected = [0xEE00 | PADDING] + [PADDING << 8 | PADDING] * (length // 2) + [0xEEEE]
+    report.check(f"the string after FILLs interrupted by the {device}", got == expected, "the string is damaged")
+
+
 def check_retry_after_page_faults(binary, report):
     """
     CMP on strings whose later pages are missing. The page fault handler maps the page
@@ -634,6 +701,7 @@ def main():
     cases += resume_cases()
     for name in MOVES:
         cases += move_cases(name)
+    cases += fill_cases()
     for case, result in zip(cases, run_cases(binary, [case.commands for case in cases])):
         problems = case.problems(result)
         in_progress = getattr(case, "in_progress", False)
@@ -641,12 +709,13 @@ def main():
             problems.append(f"IP should be {int(in_progress)}")
         report.check(case.name, not problems, "; ".join(problems))
     check_retry_after_page_faults(binary, report)
-    for name in MOVES:
+    for name in OPCODES:
         check_move_after_page_faults(binary, report, name)
     for device in ("clock", "disk"):
         check_interrupted_compare(binary, report, device)
         for name in MOVES:
             check_interrupted_move(binary, report, device, name)
+        check_interrupted_fill(binary, report, device)
     return report.finish()
 
 

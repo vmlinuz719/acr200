@@ -236,7 +236,7 @@ A character slice points to a string of 8-bit characters in memory:
   lost.
 - [MKCS](#mkcs) makes a slice, [MOVC](#movc), [MOVCLA](#movcla),
   [MOVCLAP](#movclap), [MOVCRA](#movcra) and [MOVCRAP](#movcrap) copy a
-  string and [CMP](#cmp) compares two.
+  string, [FILL](#fill) fills one and [CMP](#cmp) compares two.
 - A slice is a pointer: copying it with CPY does not copy the string.
 
 ### Packed BCD slices
@@ -641,8 +641,9 @@ stack.
 An instruction that can run for a long time does not hold off interrupts
 until it is done, and does not start again after a page fault. These are
 [CMP](#cmp), [MOVC](#movc), [MOVCLA](#movcla), [MOVCLAP](#movclap),
-[MOVCRA](#movcra) and [MOVCRAP](#movcrap) of two strings. **PSW.IP** (in
-progress, bit 6) is set when it starts and cleared when it finishes.
+[MOVCRA](#movcra) and [MOVCRAP](#movcrap) of two strings, and [FILL](#fill)
+of a string. **PSW.IP** (in progress, bit 6) is set when it starts and
+cleared when it finishes.
 
 If a page fault happens part way through, or an interrupt arrives from any
 device that the CPU would take between instructions (EIE set and the level
@@ -682,7 +683,7 @@ above its priority):
 | 9 | 2057 | Call gate not present, or not callable by CALLF | The gate entry |
 | 10 | 2058 | Floating-point exception (unmasked) | The destination operand (the addend for FMAD); for an instruction with one operand, that operand |
 | 11 | 2059 | Integer or BCD divide by zero (DIV, RMD) | The divisor on the stack (for BCD, its slice) |
-| 12 | 2060 | Invalid decimal digit or sign | The word holding the bad nibble (for the padding of MOVCLAP and MOVCRAP, on the stack) |
+| 12 | 2060 | Invalid decimal digit or sign | The word holding the bad nibble (for the padding of MOVCLAP, MOVCRAP and FILL, on the stack) |
 | 13 | 2061 | Slice length out of range (MKCS, MKPS); source longer than the destination (MOVC) | The length operand; for MOVC the source slice on the stack |
 
 ### Double faults
@@ -776,6 +777,7 @@ instruction trap.
 | `64` | MOVCLAP | | Pop a padding character or digit, then MOVCLA and pad the rest of the destination |
 | `65` | MOVCRA | | MOVC of as much of the end of the source as fits, right-aligned |
 | `66` | MOVCRAP | | Pop a padding character or digit, then MOVCRA and pad the rest of the destination |
+| `67` | FILL | | Pop a character or digit and fill the string or BCD number the slice below points to with it |
 | `80` | CPY | | Push a copy of the top item |
 | `81` | DLT | | Delete the top item |
 | `82` | INC | | Add 1 to the top item |
@@ -1322,8 +1324,8 @@ LDCS loads one. MKCS always makes base character 0; for a string that starts
 at the second character of a word, a program builds the slice's three words
 in memory and loads them with LDCS, which ignores their tags. [MOVC](#movc),
 [MOVCLA](#movcla), [MOVCLAP](#movclap), [MOVCRA](#movcra) and
-[MOVCRAP](#movcrap) copy a string and [CMP](#cmp) compares two. Arithmetic,
-logic, conversions and TST give a type error.
+[MOVCRAP](#movcrap) copy a string, [FILL](#fill) fills one and [CMP](#cmp)
+compares two. Arithmetic, logic, conversions and TST give a type error.
 
 ### MOVC
 
@@ -1436,7 +1438,8 @@ C0 00 20                  LDCW 0020                  a space
 64                        MOVCLAP
 ```
 
-A source slice of length 0 fills the whole destination with the padding.
+A source slice of length 0 fills the whole destination with the padding;
+[FILL](#fill) does that without a source.
 
 ### MOVCRA
 
@@ -1490,6 +1493,41 @@ For example, with the source −12 (2 digits) and the destination `99999C`
 source `abc`, a destination of 5 characters and a padding of `*` (`002A`), the
 result is `**abc`.
 
+### FILL
+
+FILL (`67`) pops a word, the **padding**, and replaces every character or
+digit of the **destination** that the slice below it points to. The
+destination slice stays on the stack, unchanged. Flags are not changed.
+
+- The padding must be a word, and the item below it a
+  [character slice](#character-slices) or a [BCD slice](#packed-bcd-slices).
+  Anything else is a type error.
+- **Character slices**: every character becomes the padding's low byte (bits
+  8-15). The high byte is ignored.
+  - This is a [long instruction](#long-instructions). The restart index, on
+    top of the padding, is the number of characters already filled, from the
+    first. With PSW.IP set, FILL pops that index and fills the rest. It is a
+    type error, which leaves the stack and IP unchanged, if the index and the
+    padding are not words or the item below them is not a character slice. The
+    index is not checked: if it is past the end, nothing more is filled.
+- **BCD slices**: every digit becomes the padding's low 4 bits (bits 12-15).
+  The other bits are ignored.
+  - The sign becomes plus (`C`). The old number is not read, so it need not be
+    valid.
+  - A digit above 9 raises trap 12 with the address of the padding on the
+    stack, even if the length is 0.
+  - This is not a long instruction: the number is written all or nothing. On
+    any trap memory, the stack and IP are unchanged.
+
+For example, padding 0 sets a BCD number to zero, and padding 9 sets one of 5
+digits to `99999C`. This fills the 16 characters at `0210` with spaces:
+
+```
+C0 02 10  C0 00 10  60    LDCW 0210, LDCW 16, MKCS   destination slice
+C0 00 20                  LDCW 0020                  a space
+67                        FILL
+```
+
 ### Packed BCD instructions
 
 These work on the numbers that [BCD slices](#packed-bcd-slices) point to.
@@ -1506,6 +1544,7 @@ The stack is shown top item first:
 | MOVCLAP (`64`) | *padding*, *source*, *destination* → *destination* | The same, with the remaining digits replaced by a padding digit; see [MOVCLAP](#movclap) |
 | MOVCRA (`65`) | *source*, *destination* → *destination* | Replace the destination's last digits and sign with the source's; see [MOVCRA](#movcra) |
 | MOVCRAP (`66`) | *padding*, *source*, *destination* → *destination* | The same, with the remaining digits replaced by a padding digit; see [MOVCRAP](#movcrap) |
+| FILL (`67`) | *padding*, *destination* → *destination* | Replace every digit with the padding digit and make the sign plus; see [FILL](#fill) |
 | CMP | *source*, *destination* → (nothing) | Compare the numbers |
 | TST | *slice* → (nothing) | Compare the number with zero |
 
@@ -1514,7 +1553,8 @@ The stack is shown top item first:
   trap 13. Flags are not changed.
 - **Results** of arithmetic and CVTD that do not fit the destination's length keep their low
   digits and set V. N and Z come from the number stored; C is cleared. The
-  moves (MOVC, MOVCLA, MOVCLAP, MOVCRA, MOVCRAP) do not change the flags.
+  moves (MOVC, MOVCLA, MOVCLAP, MOVCRA, MOVCRAP) and FILL do not change the
+  flags.
 - **DIV** truncates toward zero and **RMD** takes the dividend's sign, as
   for integers. A zero divisor raises trap 11.
 - **CVTW and CVTL** keep the low 16 or 32 bits and set V if the number does
@@ -1524,14 +1564,14 @@ The stack is shown top item first:
   so the signed branches work. **TST** sets N and Z from the number. Both
   clear V and C, so the unsigned branches mean nothing here.
 - An invalid digit or sign in an operand raises **trap 12**, before the
-  check for a zero divisor. CVTD and the moves do not check the old
+  check for a zero divisor. CVTD, the moves and FILL do not check the old
   destination number.
 - The operands may overlap in memory: both are read before the result is
   written.
 - On any trap, memory, the stack and the flags are unchanged.
 - Every other arithmetic, logic or conversion instruction gives a type
   error on a BCD slice, and so does an integer or float paired with one,
-  except in CVTD and as the padding of MOVCLAP and MOVCRAP.
+  except in CVTD and as the padding of MOVCLAP, MOVCRAP and FILL.
 
 CPY, DLT, CPYP, DLTP, SWP and ST handle the slice itself like any other
 value, and LD type 6 loads one. MKPS always makes base digit 0; for another
@@ -1800,8 +1840,8 @@ unchanged.
   - loading SP, FP and SSEL directly
   - compare-and-swap
   - unsigned division (DIV and RMD are signed)
-  - working on the characters of a character slice, other than CMP and
-    the moves
+  - working on the characters of a character slice, other than CMP,
+    the moves and FILL
 - Starting secondary CPUs; inter-processor interrupts.
 - Hardware multitasking.
 - Recovering a double-faulted CPU.

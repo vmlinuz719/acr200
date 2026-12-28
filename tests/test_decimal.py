@@ -1,5 +1,5 @@
 """
-Tests for packed BCD slices: MKPS (61), MOVC (62), MOVCLA (63), MOVCLAP (64), MOVCRA (65), MOVCRAP (66), CVTD (CF), LD type 6, and CMP, TST, CVTW, CVTL,
+Tests for packed BCD slices: MKPS (61), MOVC (62), MOVCLA (63), MOVCLAP (64), MOVCRA (65), MOVCRAP (66), FILL (67), CVTD (CF), LD type 6, and CMP, TST, CVTW, CVTL,
 ADD, SUB, MUL, DIV and RMD on slices.
 
 Most cases deposit numbers in memory and slices on the stack, run one
@@ -18,6 +18,7 @@ OPCODE_MOVE_LEFT = 0x63
 OPCODE_MOVE_PAD = 0x64
 OPCODE_MOVE_RIGHT = 0x65
 OPCODE_MOVE_RIGHT_PAD = 0x66
+OPCODE_FILL = 0x67
 OPCODE_COPY = 0x80
 OPCODE_TEST = 0x86
 OPCODE_COMPARE = 0x8F
@@ -220,6 +221,34 @@ def move_right_case(destination, source, padding=None):
                 areas_after={DESTINATION: area_image(nibbles + [0xD if minus else 0xC], destination.base_digit, TAG_WORD)})
 
 
+def fill_cases():
+    """FILL: every digit becomes the padding's low 4 bits, and the sign plus, whatever was there."""
+    cases = []
+    for length in range(MAXIMUM_DIGITS + 1):
+        for base_digit in range(4):
+            for old in ([9] * length + [0xD], [0xF] * length + [0]):  # the second is not a valid number
+                for padding in (0, 5, 9, 0xFFF7):
+                    destination = Operand(None, length, base_digit, nibbles=old)
+                    slice_value = destination.slice_at(DESTINATION)
+                    image = area_image([padding & 0xF] * length + [0xC], base_digit, TAG_WORD)
+                    cases.append(Case(f"FILL {old}/{base_digit} with {padding:X}", OPCODE_FILL,
+                                      [BELOW, slice_value, word(padding)], [BELOW, slice_value],
+                                      areas={DESTINATION: destination.image()}, areas_after={DESTINATION: image},
+                                      psw=PSW_SUPERVISOR | (PSW_FLAGS if padding else 0)))
+    for padding in (0xA, 0xF, 0x123B):
+        for length in (0, 8):
+            destination = Operand(0, length)
+            cases.append(Case(f"FILL {length} digits with {padding:X}", OPCODE_FILL,
+                              [destination.slice_at(DESTINATION), word(padding)],
+                              areas={DESTINATION: destination.image()}, trap=TRAP_INVALID_DECIMAL,
+                              fault_address=STACK_END - 3))
+    decimal = bcd_slice(SOURCE, 0, 3)
+    for operands in ([decimal, decimal], [decimal, double_word(1)], [decimal, float32(1.0)], [word(1), word(1)],
+                     [double_word(1), word(1)], [float32(1.0), word(1)]):
+        cases.append(Case(f"FILL on {operands}", OPCODE_FILL, operands, trap=TRAP_TYPE_ERROR))
+    return cases
+
+
 def one_operand_cases(operand):
     number = operand.number
     before = [BELOW, operand.slice_at(SOURCE)]
@@ -398,6 +427,8 @@ def memory_cases():
         cases.append(Case(f"{opcode:X} into a read-only page", opcode,
                           [destination.slice_at(address), source.slice_at(SOURCE), word(1)], areas=areas,
                           trap=TRAP_READ_ONLY, fault_address=0x4100, psw=virtual, setup=setup))
+    cases.append(Case("FILL into a read-only page", OPCODE_FILL, [destination.slice_at(address), word(1)], areas=areas,
+                      trap=TRAP_READ_ONLY, fault_address=0x4100, psw=virtual, setup=setup))
     cases.append(Case("CVTD into a read-only page", OPCODE_CONVERT_DECIMAL,
                       [destination.slice_at(address), word(1)], areas=areas,
                       trap=TRAP_READ_ONLY, fault_address=0x4100, psw=virtual, setup=setup))
@@ -503,7 +534,7 @@ def main():
     binary = binary_from_arguments()
     report = Report("decimal")
     cases = (value_cases() + make_slice_cases() + type_error_cases() + invalid_number_cases() + memory_cases()
-             + load_cases())
+             + load_cases() + fill_cases())
     for case, result in zip(cases, run_cases(binary, [case.commands for case in cases])):
         problems = case.problems(result)
         report.check(case.name, not problems, "; ".join(problems))

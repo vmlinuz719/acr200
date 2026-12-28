@@ -28,6 +28,7 @@
  *   64     MOVCLAP pop a padding character or digit, then MOVCLA and pad the rest
  *   65     MOVCRA  MOVCLA, but right-aligned
  *   66     MOVCRAP pop a padding character or digit, then MOVCRA and pad the rest
+ *   67     FILL    pop a character or digit and fill the string or BCD number with it
  *   80     CPY     push a copy of the top stack item
  *   81     DLT     delete the top stack item
  *   82     INC     add 1 to the top item
@@ -133,6 +134,7 @@
 #define OPCODE_MOVCLAP 0x64
 #define OPCODE_MOVCRA 0x65
 #define OPCODE_MOVCRAP 0x66
+#define OPCODE_FILL  0x67
 #define OPCODE_CPY   0x80
 #define OPCODE_DLT   0x81
 #define OPCODE_INC   0x82
@@ -1347,8 +1349,8 @@ static cpu_step_result_t execute_make_bcd_slice(cpu_t *cpu, uint8_t opcode)
 
 /* ---- Long instructions ------------------------------------------------------------
  *
- * CMP and the moves (62-66) of character strings can run for a long time, so
- * they can stop part way through. IP is set while one runs. A page fault or an
+ * CMP, the moves (62-66) and FILL (67) of character strings can run for a long
+ * time, so they can stop part way through. IP is set while one runs. A page fault or an
  * interrupt saves the number of characters done, the restart index, on the
  * stack above the operands, and leaves IP set. The instruction continues from there when
  * it is executed again. `resumed` says that this is such a run: its restart
@@ -1412,10 +1414,10 @@ static cpu_step_result_t stop_for_trap(cpu_t *cpu, bool resumed, unsigned index,
 }
 
 /*
- * Read the operands of a move or comparison, which start `offset` words above
- * SP: the padding, a word, if `padding` is not NULL, then the source and the
- * destination, whose types are not checked. Returns false with *trap filled
- * in, but not taken, on any trap.
+ * Read the operands of a move, comparison or fill, which start `offset` words
+ * above SP: the padding, a word, if `padding` is not NULL, then the source, if
+ * `source` is not NULL, and the destination. The types of the last two are not
+ * checked. Returns false with *trap filled in, but not taken, on any trap.
  */
 static bool read_slices(cpu_t *cpu, unsigned offset, stack_value_t *padding, stack_value_t *source,
                         stack_value_t *destination, trap_t *trap)
@@ -1430,16 +1432,20 @@ static bool read_slices(cpu_t *cpu, unsigned offset, stack_value_t *padding, sta
         }
         offset += padding->word_count;
     }
-    return cpu_read_stack_value(cpu, offset, source->words, &source->word_count, &source->tag, trap)
-           && cpu_read_stack_value(cpu, offset + source->word_count, destination->words, &destination->word_count,
-                                   &destination->tag, trap);
+    if (source != NULL) {
+        if (!cpu_read_stack_value(cpu, offset, source->words, &source->word_count, &source->tag, trap)) {
+            return false;
+        }
+        offset += source->word_count;
+    }
+    return cpu_read_stack_value(cpu, offset, destination->words, &destination->word_count, &destination->tag, trap);
 }
 
 /*
  * Read the operands of a long instruction executed with IP set. The top of
  * the stack must be its restart index, a word, with the operands below: the
- * padding if `padding` is not NULL, and two character slices. Anything else
- * is a type error, which leaves the stack and IP as they are. Returns false
+ * padding if `padding` is not NULL, a source character slice if `source` is
+ * not NULL, and a destination character slice. Anything else is a type error, which leaves the stack and IP as they are. Returns false
  * with *trap filled in, but not taken, on any trap.
  */
 static bool read_interrupted_operands(cpu_t *cpu, stack_value_t *padding, stack_value_t *source,
@@ -1456,7 +1462,7 @@ static bool read_interrupted_operands(cpu_t *cpu, stack_value_t *padding, stack_
     if (!read_slices(cpu, 1, padding, source, destination, trap)) {
         return false;
     }
-    if (source->tag != TAG_CHARACTER_SLICE || destination->tag != TAG_CHARACTER_SLICE) {
+    if ((source != NULL && source->tag != TAG_CHARACTER_SLICE) || destination->tag != TAG_CHARACTER_SLICE) {
         *trap = type_error_trap(cpu);
         return false;
     }
@@ -1698,6 +1704,16 @@ static cpu_step_result_t decimal_move_instruction(cpu_t *cpu, const stack_value_
     return STEP_CONTINUE;
 }
 
+/* The padding, on top of the stack, does not hold a decimal digit. */
+static cpu_step_result_t raise_invalid_padding(cpu_t *cpu)
+{
+    trap_t trap;
+    trap.reason = TRAP_INVALID_DECIMAL;
+    trap.faulting_address = cpu_stack_address(cpu, 0);
+    trap.instruction_address = cpu->instruction_address;
+    return isa_take_trap(cpu, trap);
+}
+
 /*
  * MOVCLA or MOVCRA on two BCD slices: the source's first digits replace the
  * destination's first digits, as many as both have; for MOVCRA, the last. The destination's other
@@ -1725,10 +1741,7 @@ static cpu_step_result_t decimal_move_part_instruction(cpu_t *cpu, const stack_v
     trap_t trap;
     unsigned padding_digit = padding != NULL ? padding->words[0] & 0xFu : 0;
     if (padding_digit > 9) {
-        trap.reason = TRAP_INVALID_DECIMAL;
-        trap.faulting_address = cpu_stack_address(cpu, 0);
-        trap.instruction_address = cpu->instruction_address;
-        return isa_take_trap(cpu, trap);
+        return raise_invalid_padding(cpu);
     }
     if (!read_decimal(cpu, source, &number, &trap)) {
         return isa_take_trap(cpu, trap);
@@ -1793,6 +1806,63 @@ static cpu_step_result_t execute_move_characters(cpu_t *cpu, uint8_t opcode)
         return alignment == MOVE_WHOLE
                    ? decimal_move_instruction(cpu, &source, &destination)
                    : decimal_move_part_instruction(cpu, padding, &source, &destination, alignment);
+    }
+    return raise_type_error(cpu);
+}
+
+/* ---- Filling (67) ------------------------------------------------------------------------
+ *
+ * FILL pops a word, the padding, and replaces every character of the string the
+ * slice below points to with its low 8 bits, or every digit of the BCD number
+ * with its low 4 bits. The slice stays on the stack. Flags are not changed.
+ */
+
+/* FILL on a BCD slice. The number becomes plus; what it was is not read. All or nothing. */
+static cpu_step_result_t decimal_fill_instruction(cpu_t *cpu, const stack_value_t *padding,
+                                                  const stack_value_t *destination)
+{
+    unsigned digit = padding->words[0] & 0xFu;
+    if (digit > 9) {
+        return raise_invalid_padding(cpu);
+    }
+
+    decimal_t number = { { 0 }, false };
+    unsigned length = bcd_slice_from_words(destination->words).length;
+    for (unsigned index = 0; index < length; index++) {
+        number.digits[index] = (uint8_t)digit;
+    }
+
+    bool overflow; /* never set: the number fits */
+    trap_t trap;
+    if (!store_decimal(cpu, destination, &number, &overflow, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    cpu->stack_pointer = (word_t)(cpu->stack_pointer + padding->word_count);
+    return STEP_CONTINUE;
+}
+
+static cpu_step_result_t execute_fill(cpu_t *cpu, uint8_t opcode)
+{
+    (void)opcode;
+    stack_value_t padding;
+    stack_value_t destination;
+    unsigned first_index = 0;
+    trap_t trap;
+    bool resumed = cpu_psw_flag(cpu, PSW_IN_PROGRESS);
+    bool operands_read = resumed ? read_interrupted_operands(cpu, &padding, NULL, &destination, &first_index, &trap)
+                                 : read_slices(cpu, 0, &padding, NULL, &destination, &trap);
+    if (!operands_read) {
+        return isa_take_trap(cpu, trap);
+    }
+
+    if (destination.tag == TAG_CHARACTER_SLICE) {
+        /* MOVCLAP from an empty string, which takes no room on the stack. */
+        const stack_value_t no_source = { .words = { 0 }, .word_count = 0, .tag = TAG_CHARACTER_SLICE };
+        return character_move_instruction(cpu, &padding, &no_source, &destination, MOVE_LEFT_ALIGNED, resumed,
+                                          first_index);
+    }
+    if (destination.tag == TAG_BCD_SLICE) {
+        return decimal_fill_instruction(cpu, &padding, &destination);
     }
     return raise_type_error(cpu);
 }
@@ -3491,6 +3561,7 @@ void isa_initialize(void)
     opcode_table[OPCODE_MOVCLAP] = execute_move_characters;
     opcode_table[OPCODE_MOVCRA] = execute_move_characters;
     opcode_table[OPCODE_MOVCRAP] = execute_move_characters;
+    opcode_table[OPCODE_FILL] = execute_fill;
 
     opcode_table[OPCODE_CPY] = execute_copy;
     opcode_table[OPCODE_DLT] = execute_delete;
