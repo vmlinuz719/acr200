@@ -1,6 +1,7 @@
 # Build output
 /build/
 /acr200
+/hello.bin
 
 # Local design notes, not published
 /instructions_1.txt
