@@ -57,12 +57,41 @@ operands are:
 | `LDCSF`, `LDCDF`, `LDCEF` | A decimal number in quotes, correctly rounded: `LDCDF "-1.5e-3"`; or a bit pattern: `LDCSF bits 0x7fc00000` |
 | `RETDL`, `CALLF`, `ADDSD` | A number: `RETDL 0`, `CALLF 2080`, `ADDSD -4` |
 | `DW`, `DL`, `DSF`, `DDF`, `DEF` | Constants in memory, with the operands of `LDCW` to `LDCEF`; one per line, word-aligned |
+| `DCS` | A string in memory, word-aligned: `DCS "hello"`. A 0 byte follows an odd length |
+| `DPS` | A signed packed BCD number in memory, word-aligned, and its length in digits, 0-31: `DPS "-123", 5` |
+| `DCSL` | A character slice in memory, word-aligned: `DCSL &text, 5` is the address and length in characters |
+| `DPSL` | A BCD slice in memory, word-aligned: `DPSL &number, 5` is the address and length in digits |
 
 - **customasm counts in syllables**: a label's value is twice its word
   address, and offsets inside `[label+2]` or `&label+2` are syllables too,
   so those name the next word. Displacements such as `FP+4` are in words.
 - To address data relative to IX, subtract word addresses: after `LDCL &table`
   and `POPX`, `LDW IX+word(entry)-word(table)` loads the word at `entry`.
+- `LDCS` and `LDPS` load what `DCSL` and `DPSL` make: the slices, not the
+  text or number itself. For example, this fills a field with a name,
+  right-aligned after spaces:
+
+  ```
+      LDCS [field]
+      LDCS [name_slice]
+      LDCW " "
+      MOVCRAP
+      HLT
+
+  NAME = "bob"
+  #align 16
+  field:      DCSL &buffer, 20
+  name_slice: DCSL &name, $strlen(NAME)
+  name:       DCS NAME
+  buffer:     #res 20
+  ```
+
+- The slices may start in the second syllable of a word: `DCSL &text+1, 4`
+  leaves out the first character, and `DPSL &number+1, 3` the first 2
+  digits. A slice starting at base digit 1 or 3 has to be written with `DW`.
+- Strings are UTF-8, so a character outside ASCII counts as two or more in
+  `$strlen` and in slices. Write a quote as `\x22`. `$strlen("")` is 1 in
+  customasm; `string_length("")` is 0.
 - Put `#align 16` before procedures that are called and before data; a
   misaligned `&label`, `[label]` or `DW` is an error. A `[label]` further
   on in the program needs the `#align 16` even if it would happen to be
@@ -116,7 +145,7 @@ prints a summary line; `make test` fails if any case does. A single suite runs w
 | `test_index_register.py` | POPX, POPXS, PSHX, PSHXL and PSHXS: every type, faults, flags, saving and moving ISEL:IX |
 | `test_control_registers.py` | The MCR, PSW, PDR, CGTR and ISSEL:ISP instructions (`98`-`9F`, `A8`-`AF`) and FLSHPG: every type, privilege, faults, the reset state, rounding and masks, starting a user program, holding off an interrupt, turning on paging, switching page directories, what flushes the TLB |
 | `test_loader.py` | `loadb` and `loads`: byte order, odd lengths, S19/S28/S37, malformed files, memory limits |
-| `test_assembler.py` | `asm/acr200.asm`: every instruction and operand form, float constants, errors, the examples. Skipped unless customasm is on the PATH or named by `CUSTOMASM` |
+| `test_assembler.py` | `asm/acr200.asm`: every instruction and operand form, float, string, BCD and slice constants, errors, the examples. Skipped unless customasm is on the PATH or named by `CUSTOMASM` |
 | `test_interrupt_stack.py` | Traps (including divide by zero), system calls, hardware interrupts, nested traps, double faults, and every opcode that traps entering its handler cleanly |
 
 `tests/acr200.py` holds the shared helpers: typed values, program building,

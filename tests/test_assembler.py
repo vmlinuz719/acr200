@@ -4,7 +4,8 @@ Tests the customasm definition of the instruction set (asm/acr200.asm).
 The opcodes of the instructions without an addressing mode are read from
 src/isa.c, so an instruction added to the emulator but not to the assembler
 fails here. Float constants are compared with struct (float32 and float64)
-or an exact reference (float80).
+or an exact reference (float80). Strings, BCD numbers and slices are compared
+with Python's, and used by a program run in the emulator.
 
 customasm is found through the CUSTOMASM environment variable or the PATH;
 without it the suite is skipped.
@@ -181,6 +182,78 @@ def float_cases():
     return cases
 
 
+def slice_and_text_cases():
+    generator = random.Random(201)
+    cases = []
+
+    # DCS: the text, up to a whole word. The second item is what a program would write in quotes.
+    texts = [(text, text) for text in ("", "a", "ab", "hello", "a;b, c", "\u00e9", "a\u20ac", " ", "x" * 3001)]
+    texts += [("\0", "\\0"), ("\0\0", "\\0\\0"), ("\0a", "\\0a"), ("a\n", "a\\n"), ('"', "\\x22"), ("\\", "\\\\")]
+    for text, quoted in texts:
+        data = text.encode()
+        data += b"\0" * (len(data) % 2)
+        cases.append((f'DCS "{quoted}"\nNOP', data + b"\xE0"))  # nothing between the words
+        cases.append((f'TEXT = "{quoted}"\nDCSL &text, string_length(TEXT)\ntext: DCS TEXT',
+                      bytes([0, 3, 0, 0]) + len(text.encode()).to_bytes(2, "big") + data))
+
+    # DPS: digits, sign (C or D, plus for zero), 0 up to a whole word
+    numbers = [("0", 0), ("-0", 0), ("-0", 3), ("+7", 1), ("0123", 3), ("-000", 1)]
+    for length in range(1, 32):
+        number = generator.randrange(10 ** generator.randrange(1, length + 1))
+        numbers += [("9" * length, length), (f"-{number}", length), (f"+{number}", length), (str(number), length)]
+    for text, length in numbers:
+        number = int(text)
+        digits = str(abs(number)).zfill(length) if length else ""
+        packed = digits + ("D" if number < 0 else "C")
+        packed += "0" * (-len(packed) % 4)
+        cases.append((f'DPS "{text}", {length}\nNOP', bytes.fromhex(packed) + b"\xE0"))
+
+    # DCSL and DPSL: addresses are in syllables, so an odd one is in the second half of a word
+    for syllable in (0, 1, 0x1FFFE, 0x1FFFF, 0x20000, 2 * 0x12345, 2 * 0x12345 + 1, 0x1FFFFFF):
+        address, odd = divmod(syllable, 2)
+        for length in (0, 1, 31, 32, 65535):
+            words = [address & 0xFFFF, odd << 9 | address >> 16, length]
+            cases.append((f"DCSL &{syllable}, {length}", value_bytes(Value(5, words))))
+            if length <= 31:
+                words = [address & 0xFFFF, length << 10 | 2 * odd << 8 | address >> 16]
+                cases.append((f"DPSL &{syllable}, {length}", value_bytes(Value(6, words))))
+    cases.append(("DCSL &at(0x12345), 5", value_bytes(Value(5, [0x2345, 1, 5]))))
+    cases.append(("DCSL &x+1, 2\nx: NOP", value_bytes(Value(5, [3, 0x200, 2])) + [0xE0]))
+    cases.append(('LDCW "*"', [0xC0, 0, 0x2A]))
+    return cases
+
+
+# The slices made by DCSL and DPSL, used by the instructions; the data is at word address 0040.
+SLICE_PROGRAM = """
+    LDCS [field]
+    LDCS [name_slice]
+    LDCW "*"
+    MOVCRAP
+    DLT
+    LDCS [inside]
+    LDCW "-"
+    FILL
+    DLT
+    LDPS [sum]
+    LDPS [amount]
+    ADD
+    HLT
+NAME = "bob"
+#addr at(0x20)
+field:      DCSL &buffer, 6
+name_slice: DCSL &name, $strlen(NAME)
+inside:     DCSL &buffer+1, 2
+sum:        DPSL &total, 5
+amount:     DPSL &change, 3
+#addr at(0x40)
+buffer:     DCS "zzzzzz"
+name:       DCS NAME
+total:      DPS "1000", 5
+change:     DPS "-001", 3
+"""
+SLICE_PROGRAM_RESULT = b"*--bob" + b"bob\0" + bytes.fromhex("00999C00") + bytes.fromhex("001D")
+
+
 def float32_exact(value, negative):
     if value == 0:
         return float32(-0.0 if negative else 0.0)
@@ -203,6 +276,15 @@ ERROR_CASES = [
     ('LDCDF "abc"', "invalid floating-point"), ('LDCDF "1.2.3"', "invalid floating-point"),
     ('LDCDF "1e"', "invalid floating-point"), ('LDCDF "."', "invalid floating-point"),
     ('LDCDF "--1"', "invalid floating-point"), ('LDCDF "1e5x"', "invalid floating-point"),
+    ('NOP\nDCS "a"', "not word-aligned"), ('NOP\nDPS "1", 1', "not word-aligned"),
+    ("NOP\nDCSL &0, 1", "not word-aligned"), ("NOP\nDPSL &0, 1", "not word-aligned"),
+    ('DPS "1234", 3', "too many digits"), ('DPS "1", 0', "too many digits"), ('DPS "1", 32', "out of range"),
+    ('DPS "", 3', "invalid decimal number"), ('DPS "-", 3', "invalid decimal number"),
+    ('DPS "--1", 3', "invalid decimal number"), ('DPS "1.5", 3', "invalid decimal number"),
+    ('DPS "1A", 3', "invalid decimal number"), ('DPS " 1", 3', "invalid decimal number"),
+    ("DPS 49, 5", "indefinite size"), ("DCS 49", "indefinite size"),  # not in quotes
+    ("DCSL &0, 65536", "out of range"), ("DCSL &0, -1", "out of range"), ("DPSL &0, 32", "out of range"),
+    ("DCSL &0x2000000, 1", "address out of range"), ("DPSL &-1, 1", "address out of range"),
     ('LDCSF "3.4028236e38"', "too large"), ('LDCDF "1.8e308"', "too large"), ('LDCEF "1.2e4932"', "too large"),
 ]
 
@@ -228,7 +310,7 @@ def main():
     with tempfile.TemporaryDirectory() as directory:
         directory = pathlib.Path(directory)
         accepted = {}  # source -> its valid encodings
-        for source, expected in instruction_cases() + float_cases():
+        for source, expected in instruction_cases() + float_cases() + slice_and_text_cases():
             accepted.setdefault(source, []).append(bytes(expected))
         cases = list(accepted.items())
 
@@ -263,6 +345,16 @@ def main():
             result = run_commands(binary, [f"loadb {image_file}", f"go 0x{PROGRAM_ADDRESS:X}", f"e 0x{stack:X}-0xFFFF"])
             got = result.words(stack, 0xFFFF)
             report.check(f"running {name}.asm", got == expected.memory_image(), describe_image(got))
+
+        source_file = directory / "slices.asm"
+        source_file.write_text(SLICE_PROGRAM)
+        image_file = directory / "slices.bin"
+        _, output = assemble(customasm, source_file, image_file, DEFINITION)
+        last = 0x40 + len(SLICE_PROGRAM_RESULT) // 2 - 1
+        result = run_commands(binary, [f"loadb {image_file}", "go 0", f"e 0x40-0x{last:X}"])
+        got = b"".join(value.to_bytes(2, "big") for value, _ in result.words(0x40, last))
+        report.check("running a program with slices", got == SLICE_PROGRAM_RESULT and result.trap is None,
+                     f"got {got}, {output[:300]} {result.text[-300:]}")
 
         # PC-relative loads in the emulator, from either syllable, near and far, both ways
         for start in ("", "NOP\n"):

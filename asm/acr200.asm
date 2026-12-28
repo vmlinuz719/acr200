@@ -446,6 +446,32 @@
 ; Constants in memory. They must be word-aligned.
 #fn aligned(address) => address % 2 == 0
 
+; The bytes in a string: $strlen, but 0 for "", for which $strlen gives 1. The
+; concatenation is an error for a number like 49, which would otherwise pass for
+; the character "1".
+#fn string_length(s) => $strlen(0x01 @ s) - 1
+
+; The decimal digits in positions `from` up to `to` of a text as packed BCD.
+#fn bcd_digit(c) =>
+{
+    $assert(c >= 0x30 && c <= 0x39, "invalid decimal number")
+    c - 0x30
+}
+#fn bcd_digits(s, from, to) =>
+    to - from == 1 ? bcd_digit(char(s, from)) :
+    (bcd_digits(s, from, (from + to) / 2) << (4 * (to - (from + to) / 2))) | bcd_digits(s, (from + to) / 2, to)
+
+; A signed decimal number as `length` BCD digits and the sign nibble, C or D.
+; Zero is always plus.
+#fn bcd(s, length) =>
+{
+    first = skip_sign(s, 0)
+    $assert(first < string_length(s), "invalid decimal number")
+    packed = bcd_digits(s, first, $strlen(s))
+    $assert(packed < 1 << (4 * length), "decimal number has too many digits")
+    (packed << 4) | (sign_bit(s) == 1 && packed != 0 ? 0xd : 0xc)
+}
+
 #ruledef data
 {
     DW {v: word_constant} =>
@@ -472,5 +498,39 @@
     {
         $assert(aligned($), "data is not word-aligned (use #align 16)")
         v
+    }
+
+    ; A string, first character in the high byte, with a 0 byte after it if its
+    ; length is odd.
+    DCS {s} =>
+    {
+        $assert(aligned($), "data is not word-aligned (use #align 16)")
+        length = string_length(s)
+        words = (length + 1) / 2
+        (s << (8 * (2 * words - length)))`(16 * words)
+    }
+    ; A packed BCD number of `length` digits, starting at digit 0 of a word, with
+    ; 0 digits after the sign up to the end of its last word.
+    DPS {s}, {length: u5} =>
+    {
+        $assert(aligned($), "data is not word-aligned (use #align 16)")
+        words = length / 4 + 1
+        (bcd(s, length) << (4 * (4 * words - length - 1)))`(16 * words)
+    }
+
+    ; Slices, for LDCS and LDPS: the address of the first character or digit, and
+    ; the length. An address in the second syllable of a word makes base
+    ; character 1 or base digit 2.
+    DCSL &{address}, {length: u16} =>
+    {
+        $assert(aligned($), "data is not word-aligned (use #align 16)")
+        $assert(address >= 0 && address < 1 << 25, "address out of range")
+        (address / 2)[15:0] @ 0`6 @ (address % 2)`1 @ 0`1 @ (address / 2)[23:16] @ length
+    }
+    DPSL &{address}, {length: u5} =>
+    {
+        $assert(aligned($), "data is not word-aligned (use #align 16)")
+        $assert(address >= 0 && address < 1 << 25, "address out of range")
+        (address / 2)[15:0] @ 0`1 @ length @ (address % 2)`1 @ 0`1 @ (address / 2)[23:16]
     }
 }
