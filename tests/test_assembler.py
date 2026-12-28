@@ -348,8 +348,9 @@ def main():
 
         image_file = directory / "hello.bin"
         _, output = assemble(customasm, ROOT / "examples" / "hello.asm", image_file)
-        result = run_commands(binary, [f"loadb {image_file}", "run 0x100"])
-        report.check("running hello.asm", "Hello, world!\n" in result.text and result.trap is None,
+        result = run_commands(binary, [f"loadb {image_file}", "run 0x100", "e sp"])
+        report.check("running hello.asm", "Hello, world!\n" in result.text and result.trap is None
+                     and result.registers.get("sp") == 0,  # print removed its arguments
                      f"{output[:300]} {result.text[-300:]}")
 
         source_file = directory / "slices.asm"
