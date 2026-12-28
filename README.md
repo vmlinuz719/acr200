@@ -185,6 +185,8 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 - [examples/hello.asm](examples/hello.asm): prints "Hello, world!"; the comment
   at the top says how to assemble and run it.
+- [examples/hello_irq.asm](examples/hello_irq.asm): the same, sending each
+  character from the terminal's interrupt handler.
 - [examples/fib.md](examples/fib.md): a Fibonacci procedure, runnable with
   `./acr200 examples/fib.ini` (source: `examples/fib.asm`).
 - [examples/collatz.md](examples/collatz.md): counts the Collatz steps from
