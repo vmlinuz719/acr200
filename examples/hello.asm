@@ -8,7 +8,8 @@
 #include "../asm/acr200.asm"
 
 CONSOLE = 0xFF000           ; the console terminal's registers
-TRANSMIT_DATA = 3           ; offset of the one that prints what is written to it
+TRANSMIT_STATUS = 2         ; offsets: bit 0 (the sign) is READY
+TRANSMIT_DATA = 3           ; prints the character written to it, if READY
 
 TEXT = "Hello, world!\n"
 
@@ -33,15 +34,18 @@ print:
     LDW FP+7                ; the string's length, the last word of its slice
     TST
     BEQL .done              ; GETC would trap
+    PSHXL                   ; save ISEL:IX                 [saved IX]
     LDL FP+3
-    LDCW TRANSMIT_DATA
-    ADD
-    ST FP+3                 ; console = address of the output register
-    LDCS FP+5               ;                       stack: [rest of string]
-.loop:
-    GETC                    ; Z if this is the last one    [character, rest]
-    LDL FP+3
-    ST (TOS)                ; print it; Z is kept          [rest]
-    BNEQ .loop
+    POPX                    ; IX points to the terminal's registers
+    LDCS FP+5               ;                              [rest of string, saved IX]
+.wait:
+    LDW IX+TRANSMIT_STATUS
+    TST
+    BGEQ .wait              ; until the last character has been sent
+    GETC                    ; Z if this is the last one    [character, rest, saved IX]
+    ST IX+TRANSMIT_DATA     ; print it; Z is kept
+    BNEQ .wait
+    DLT                     ;                              [saved IX]
+    POPX
 .done:
     RETDL 4                 ; return, removing the 5 argument words

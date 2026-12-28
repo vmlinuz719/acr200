@@ -688,7 +688,7 @@ def check_interrupted_fill(binary, report, device):
 def check_get_loop(binary, report):
     """The loop in docs/ARCHITECTURE.md: print a string on the terminal, ending when GETC sets Z."""
     text = b"Hello, world!"
-    loop = [OPCODE_GET, 0xC1, 0xF0, 0x03, 0x00, 0x0F, OPCODE_STORE_BY_POINTER, 0x53, 0x77]
+    loop = [0xC1, 0xF0, 0x00, 0x00, 0x0F, 0xA2, 0x30, 0x02, 0x86, 0x55, 0x7B, OPCODE_GET, 0x06, 0x03, 0x53, 0x76]
     program = push(word(AREA), word(len(text))) + [OPCODE_MAKE_SLICE] + loop + [OPCODE_HALT]
     result = run_commands(binary, ["reset"] + deposit_syllables(AREA, text) + deposit_syllables(PROGRAM_ADDRESS, program)
                           + [f"d psw 0x{PSW_SUPERVISOR:X}", f"go 0x{PROGRAM_ADDRESS:X}", "e sp", "e 0xFFFD-0xFFFF"])

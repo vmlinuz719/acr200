@@ -1556,13 +1556,18 @@ of a slice of `bc`, with Z clear.
 
 LDC and ST do not change the flags, so a loop can put the character somewhere
 before it tests Z. This one prints the string on the console terminal, whose
-output register is at `FF003`. The string must not be empty:
+registers start at `FF000`. It waits until bit 0 (READY) of the status register
+at `FF002` is set before it writes each character to `FF003`. The string must
+not be empty:
 
 ```
+C1 F0 00 00 0F  A2        LDCL 000FF000, POPX        ISEL:IX = the registers
+30 02                     LDW IX+2                   the output status
+86                        TST                        READY is the sign
+55 7B                     BGEQ -5                    wait: back to LDW
 68                        GETC
-C1 F0 03 00 0F            LDCL 000FF003
-03                        ST (TOS)
-53 77                     BNEQ -9                    back to GETC
+06 03                     ST IX+3                    print it
+53 76                     BNEQ -10                   back to LDW
 ```
 
 ### Packed BCD instructions

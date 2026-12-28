@@ -144,6 +144,7 @@ prints a summary line; `make test` fails if any case does. A single suite runs w
 | `test_stack_pointer.py` | ADDS and ADDSD: amounts, wrapping, type errors, locals in a procedure |
 | `test_index_register.py` | POPX, POPXS, PSHX, PSHXL and PSHXS: every type, faults, flags, saving and moving ISEL:IX |
 | `test_control_registers.py` | The MCR, PSW, PDR, CGTR and ISSEL:ISP instructions (`98`-`9F`, `A8`-`AF`) and FLSHPG: every type, privilege, faults, the reset state, rounding and masks, starting a user program, holding off an interrupt, turning on paging, switching page directories, what flushes the TLB |
+| `test_terminal.py` | The console terminal: waiting for READY, characters lost without it, transmit interrupts, `step`, input and Ctrl-E |
 | `test_loader.py` | `loadb` and `loads`: byte order, odd lengths, S19/S28/S37, malformed files, memory limits |
 | `test_assembler.py` | `asm/acr200.asm`: every instruction and operand form, float, string, BCD and slice constants, errors, the examples. Skipped unless customasm is on the PATH or named by `CUSTOMASM` |
 | `test_interrupt_stack.py` | Traps (including divide by zero), system calls, hardware interrupts, nested traps, double faults, and every opcode that traps entering its handler cleanly |
@@ -192,11 +193,12 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Emulator notes
 
-- Each CPU and each device that needs one (TTY input, clock, disk) runs in
-  its own thread. Threads are created by `go`/`run` and joined when the
-  machine stops. Device timing uses host real time.
+- Each CPU and each device that needs one (clock, disk, and TTY input and
+  output separately) runs in its own thread. Threads are created by
+  `go`/`run` and joined when the machine stops. Device timing uses host real
+  time.
 - `go` resumes CPU 0 after a HLT; `step` runs one CPU in the console
-  thread, with devices not running.
+  thread, with devices not running, except that TTY output appears at once.
 - A string CMP, move (`62`-`66`) or FILL looks for interrupts, from any
   device, after every 64 characters. One that is interrupted and resumed
   counts as more than one instruction, and a breakpoint on it stops the CPU
