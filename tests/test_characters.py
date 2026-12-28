@@ -1,7 +1,7 @@
 """
 Tests for character slices: MKCS (60), LD type 5, CMP, MOVC (62), MOVCLA (63), MOVCLAP (64), MOVCRA (65),
-MOVCRAP (66) and FILL (67) (and resuming them, with PSW.IP set), and the instructions that handle a slice as a
-stack value or reject it. The moves and FILL of BCD slices are in test_decimal.py.
+MOVCRAP (66) and FILL (67) (and resuming them, with PSW.IP set), GETC (68), and the instructions that handle a
+slice as a stack value or reject it. The moves, FILL and GETC of BCD slices are in test_decimal.py.
 """
 
 import random
@@ -17,6 +17,7 @@ OPCODE_MOVE_PAD = 0x64
 OPCODE_MOVE_RIGHT = 0x65
 OPCODE_MOVE_RIGHT_PAD = 0x66
 OPCODE_FILL = 0x67
+OPCODE_GET = 0x68
 MOVES = {"MOVC": OPCODE_MOVE, "MOVCLA": OPCODE_MOVE_LEFT, "MOVCLAP": OPCODE_MOVE_PAD,
          "MOVCRA": OPCODE_MOVE_RIGHT, "MOVCRAP": OPCODE_MOVE_RIGHT_PAD}
 OPCODES = {**MOVES, "FILL": OPCODE_FILL}  # FILL is tested as a move of b"", without a source slice
@@ -455,6 +456,60 @@ def fill_cases():
     return cases
 
 
+def get_cases():
+    """GETC: the first character is pushed, and the slice starts at the next one. Z means it was the last."""
+    cases = []
+    text = b"\0a\xFF\x80z"
+    for address in (AREA, 0x1FFFF):  # the second: the address may carry into the selector
+        for base in (0, 1):
+            areas = {address: string_image(text, base)}
+            for first in range(len(text)):
+                for length in (len(text) - first, 1, 0xFFFF):
+                    position = base + first
+                    before = character_slice(address + position // 2, length, position % 2)
+                    before.words[1] |= 0xFD00  # reserved bits are ignored, and cleared
+                    after = character_slice(address + (position + 1) // 2, length - 1, (position + 1) % 2)
+                    for others in (0, 1):  # N, V and C are not changed
+                        cases.append(Case(f"GETC at {before}", OPCODE_GET, [BELOW, before],
+                                          [BELOW, after, word(text[first])], (others, int(length == 1), others, others),
+                                          areas=areas, psw=PSW_SUPERVISOR | (PSW_FLAGS if others else 0)))
+            cases.append(Case(f"GETC of nothing at {address:X}/{base}", OPCODE_GET,
+                              [BELOW, character_slice(address, 0, base)], areas=areas, trap=TRAP_SLICE_BOUNDS,
+                              fault_address=STACK_END - 5))
+    for wrong in (word(1), double_word(1), float32(1.0), float64(1.0), Value(7, [0, 0, 0]), Value(8, [0] * 6),
+                  Value(9, [0])):
+        cases.append(Case(f"GETC of {wrong}", OPCODE_GET, [character_slice(AREA, 1), wrong], trap=TRAP_TYPE_ERROR))
+
+    # GETC is not a long instruction: it neither uses nor changes IP.
+    cases.append(Case("GETC with IP set", OPCODE_GET, [character_slice(AREA, 2)], [character_slice(AREA, 1, 1), word(0x61)],
+                      (1, 0, 1, 1), areas={AREA: string_image(b"ab", 0)}, psw=PSW_SUPERVISOR | PSW_FLAGS | PSW_IN_PROGRESS))
+    cases[-1].in_progress = True
+
+    # Virtual page FFFF is mapped to physical page 30, so a slice can run around the end of the address space.
+    directory, table, last_table, present = 0x50, 0x51, 0x52, 0x8000
+    setup = [f"d 0x{directory << 8:X} 0x{present | table:X}", f"d 0x{(directory << 8) + 0xFF:X} 0x{present | last_table:X}",
+             f"d 0x{(last_table << 8) + 0xFF:X} 0x{present | 0x30:X}", f"d pdr 0x{directory:X}"]
+    setup += [f"d 0x{(table << 8) + page:X} 0x{present | page:X}" for page in (0x01, 0x30, 0xFF)]
+    virtual = {"psw": PSW_SUPERVISOR | PSW_FLAGS | PSW_VIRTUAL_MEMORY, "setup": setup}
+    end = {0x30FF: string_image(b"ab", 0)}
+    for before, after, character in ((character_slice(0xFFFFFF, 3, 1), character_slice(0, 2), 0x62),
+                                     (Value(6, [0xFFFF, 0x0FFF]), Value(6, [0, 0x0800]), 2)):
+        cases.append(Case(f"GETC at the last address {before}", OPCODE_GET, [before], [after, word(character)],
+                          (1, 0, 1, 1), areas=end,
+                          **virtual))
+    # Only the word with the character has to be present.
+    cases.append(Case("GETC before a missing page", OPCODE_GET, [character_slice(0x30FF, 9, 1)],
+                      [character_slice(0x3100, 8), word(0x62)], (1, 0, 1, 1), areas=end, **virtual))
+    cases.append(Case("GETC in a missing page", OPCODE_GET, [character_slice(0x3100, 8)], trap=TRAP_PAGE_NOT_PRESENT,
+                      fault_address=0x3100, **virtual))
+    # No room for the character on the stack: the slice is not changed.
+    for value in (character_slice(0x30FF, 2), Value(6, [0x30FF, 1 << 10 | 1 << 8])):
+        below = [word(number) for number in range(0x100 - len(value.words))]
+        cases.append(Case(f"GETC of {value} at the start of a page", OPCODE_GET, below + [value], areas=end,
+                          trap=TRAP_PAGE_NOT_PRESENT, fault_address=0xFEFF, **virtual))
+    return cases
+
+
 def check_move_after_page_faults(binary, report, name):
     """
     The move `name`, or FILL, over missing pages, with a handler that maps them; it moves a
@@ -630,6 +685,19 @@ def check_interrupted_fill(binary, report, device):
     report.check(f"the string after FILLs interrupted by the {device}", got == expected, "the string is damaged")
 
 
+def check_get_loop(binary, report):
+    """The loop in docs/ARCHITECTURE.md: print a string on the terminal, ending when GETC sets Z."""
+    text = b"Hello, world!"
+    loop = [OPCODE_GET, 0xC1, 0xF0, 0x03, 0x00, 0x0F, OPCODE_STORE_BY_POINTER, 0x53, 0x77]
+    program = push(word(AREA), word(len(text))) + [OPCODE_MAKE_SLICE] + loop + [OPCODE_HALT]
+    result = run_commands(binary, ["reset"] + deposit_syllables(AREA, text) + deposit_syllables(PROGRAM_ADDRESS, program)
+                          + [f"d psw 0x{PSW_SUPERVISOR:X}", f"go 0x{PROGRAM_ADDRESS:X}", "e sp", "e 0xFFFD-0xFFFF"])
+    left = character_slice(AREA + len(text) // 2, 0, len(text) % 2)
+    report.check("printing a string with GETC", text.decode() in result.text and result.trap is None
+                 and result.words(0xFFFD, 0xFFFF) == left.memory_image() and result.registers["sp"] == 0xFFFD,
+                 result.text[-600:])
+
+
 def check_retry_after_page_faults(binary, report):
     """
     CMP on strings whose later pages are missing. The page fault handler maps the page
@@ -701,13 +769,14 @@ def main():
     cases += resume_cases()
     for name in MOVES:
         cases += move_cases(name)
-    cases += fill_cases()
+    cases += fill_cases() + get_cases()
     for case, result in zip(cases, run_cases(binary, [case.commands for case in cases])):
         problems = case.problems(result)
         in_progress = getattr(case, "in_progress", False)
         if (result.registers["psw"] & PSW_IN_PROGRESS != 0) != in_progress:
             problems.append(f"IP should be {int(in_progress)}")
         report.check(case.name, not problems, "; ".join(problems))
+    check_get_loop(binary, report)
     check_retry_after_page_faults(binary, report)
     for name in OPCODES:
         check_move_after_page_faults(binary, report, name)

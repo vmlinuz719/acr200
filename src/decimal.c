@@ -48,6 +48,16 @@ static unsigned nibble_shift(unsigned nibble_index)
     return 4 * (DIGITS_PER_WORD - 1 - nibble_index % DIGITS_PER_WORD);
 }
 
+unsigned bcd_slice_take_digit(bcd_slice_t *slice, word_t base_word)
+{
+    unsigned digit = (base_word >> nibble_shift(slice->base_digit)) & 0xFu;
+    unsigned next_digit = slice->base_digit + 1;
+    slice->base_address = (slice->base_address + next_digit / DIGITS_PER_WORD) & VIRTUAL_ADDRESS_MASK;
+    slice->base_digit = next_digit % DIGITS_PER_WORD;
+    slice->length--;
+    return digit;
+}
+
 bool decimal_unpack(const bcd_slice_t *slice, const word_t *memory_words, decimal_t *number, unsigned *bad_word)
 {
     memset(number, 0, sizeof *number);

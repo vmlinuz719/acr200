@@ -346,6 +346,12 @@ def main():
             got = result.words(stack, 0xFFFF)
             report.check(f"running {name}.asm", got == expected.memory_image(), describe_image(got))
 
+        image_file = directory / "hello.bin"
+        _, output = assemble(customasm, ROOT / "examples" / "hello.asm", image_file)
+        result = run_commands(binary, [f"loadb {image_file}", "run 0x100"])
+        report.check("running hello.asm", "Hello, world!\n" in result.text and result.trap is None,
+                     f"{output[:300]} {result.text[-300:]}")
+
         source_file = directory / "slices.asm"
         source_file.write_text(SLICE_PROGRAM)
         image_file = directory / "slices.bin"

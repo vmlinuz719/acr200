@@ -236,7 +236,8 @@ A character slice points to a string of 8-bit characters in memory:
   lost.
 - [MKCS](#mkcs) makes a slice, [MOVC](#movc), [MOVCLA](#movcla),
   [MOVCLAP](#movclap), [MOVCRA](#movcra) and [MOVCRAP](#movcrap) copy a
-  string, [FILL](#fill) fills one and [CMP](#cmp) compares two.
+  string, [FILL](#fill) fills one, [CMP](#cmp) compares two and
+  [GETC](#getc) takes one character at a time.
 - A slice is a pointer: copying it with CPY does not copy the string.
 
 ### Packed BCD slices
@@ -684,7 +685,7 @@ above its priority):
 | 10 | 2058 | Floating-point exception (unmasked) | The destination operand (the addend for FMAD); for an instruction with one operand, that operand |
 | 11 | 2059 | Integer or BCD divide by zero (DIV, RMD) | The divisor on the stack (for BCD, its slice) |
 | 12 | 2060 | Invalid decimal digit or sign | The word holding the bad nibble (for the padding of MOVCLAP, MOVCRAP and FILL, on the stack) |
-| 13 | 2061 | Slice length out of range (MKCS, MKPS); source longer than the destination (MOVC) | The length operand; for MOVC the source slice on the stack |
+| 13 | 2061 | Slice length out of range (MKCS, MKPS); source longer than the destination (MOVC); empty slice (GETC) | The length operand; for MOVC the source slice on the stack; for GETC the slice on the stack |
 
 ### Double faults
 
@@ -778,6 +779,7 @@ instruction trap.
 | `65` | MOVCRA | | MOVC of as much of the end of the source as fits, right-aligned |
 | `66` | MOVCRAP | | Pop a padding character or digit, then MOVCRA and pad the rest of the destination |
 | `67` | FILL | | Pop a character or digit and fill the string or BCD number the slice below points to with it |
+| `68` | GETC | | Push the first character or digit the top slice points to, and move the slice past it; Z if it was the last |
 | `80` | CPY | | Push a copy of the top item |
 | `81` | DLT | | Delete the top item |
 | `82` | INC | | Add 1 to the top item |
@@ -1324,8 +1326,8 @@ LDCS loads one. MKCS always makes base character 0; for a string that starts
 at the second character of a word, a program builds the slice's three words
 in memory and loads them with LDCS, which ignores their tags. [MOVC](#movc),
 [MOVCLA](#movcla), [MOVCLAP](#movclap), [MOVCRA](#movcra) and
-[MOVCRAP](#movcrap) copy a string, [FILL](#fill) fills one and [CMP](#cmp)
-compares two. Arithmetic, logic, conversions and TST give a type error.
+[MOVCRAP](#movcrap) copy a string, [FILL](#fill) fills one, [CMP](#cmp)
+compares two and [GETC](#getc) takes one character at a time. Arithmetic, logic, conversions and TST give a type error.
 
 ### MOVC
 
@@ -1528,6 +1530,41 @@ C0 00 20                  LDCW 0020                  a space
 67                        FILL
 ```
 
+### GETC
+
+GETC (`68`, Get Character) takes the first character or digit from the slice
+on top of the stack, a [character slice](#character-slices) or a
+[BCD slice](#packed-bcd-slices). It pushes that character or digit as a word,
+with the unused high bits 0, and changes the slice below it to start at the
+next one, with a length 1 less. Z is set if it was the last one, so that the
+slice is now empty, and cleared if not. N, V and C, and memory, are not changed.
+
+- Any other type is a type error.
+- If the slice's length is 0, there is nothing to take, and trap 13 is raised
+  with the address of the slice on the stack.
+- The slice's reserved bits become 0.
+- **BCD slices**: digits are taken from the most significant. The slice that is
+  left is still a valid number, with the same sign. The sign is never taken and
+  not checked.
+  - A digit above 9 raises trap 12 with the address of the word that holds it.
+- Only the word holding the character or digit is read.
+- The word needs room, so GETC can overflow the stack. On any trap the stack and
+  the flags are unchanged.
+
+For example, with a slice of the string `abc` on top, GETC leaves `0061` on top
+of a slice of `bc`, with Z clear.
+
+LDC and ST do not change the flags, so a loop can put the character somewhere
+before it tests Z. This one prints the string on the console terminal, whose
+output register is at `FF003`. The string must not be empty:
+
+```
+68                        GETC
+C1 F0 03 00 0F            LDCL 000FF003
+03                        ST (TOS)
+53 77                     BNEQ -9                    back to GETC
+```
+
 ### Packed BCD instructions
 
 These work on the numbers that [BCD slices](#packed-bcd-slices) point to.
@@ -1545,6 +1582,7 @@ The stack is shown top item first:
 | MOVCRA (`65`) | *source*, *destination* → *destination* | Replace the destination's last digits and sign with the source's; see [MOVCRA](#movcra) |
 | MOVCRAP (`66`) | *padding*, *source*, *destination* → *destination* | The same, with the remaining digits replaced by a padding digit; see [MOVCRAP](#movcrap) |
 | FILL (`67`) | *padding*, *destination* → *destination* | Replace every digit with the padding digit and make the sign plus; see [FILL](#fill) |
+| GETC (`68`) | *slice* → *digit*, *slice* | Push the first digit as a word and move the slice past it; Z if it was the last; see [GETC](#getc) |
 | CMP | *source*, *destination* → (nothing) | Compare the numbers |
 | TST | *slice* → (nothing) | Compare the number with zero |
 
@@ -1841,7 +1879,7 @@ unchanged.
   - compare-and-swap
   - unsigned division (DIV and RMD are signed)
   - working on the characters of a character slice, other than CMP,
-    the moves and FILL
+    the moves, FILL and GETC
 - Starting secondary CPUs; inter-processor interrupts.
 - Hardware multitasking.
 - Recovering a double-faulted CPU.

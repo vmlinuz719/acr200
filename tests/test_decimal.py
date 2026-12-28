@@ -1,5 +1,5 @@
 """
-Tests for packed BCD slices: MKPS (61), MOVC (62), MOVCLA (63), MOVCLAP (64), MOVCRA (65), MOVCRAP (66), FILL (67), CVTD (CF), LD type 6, and CMP, TST, CVTW, CVTL,
+Tests for packed BCD slices: MKPS (61), MOVC (62), MOVCLA (63), MOVCLAP (64), MOVCRA (65), MOVCRAP (66), FILL (67), GETC (68), CVTD (CF), LD type 6, and CMP, TST, CVTW, CVTL,
 ADD, SUB, MUL, DIV and RMD on slices.
 
 Most cases deposit numbers in memory and slices on the stack, run one
@@ -19,6 +19,7 @@ OPCODE_MOVE_PAD = 0x64
 OPCODE_MOVE_RIGHT = 0x65
 OPCODE_MOVE_RIGHT_PAD = 0x66
 OPCODE_FILL = 0x67
+OPCODE_GET = 0x68
 OPCODE_COPY = 0x80
 OPCODE_TEST = 0x86
 OPCODE_COMPARE = 0x8F
@@ -246,6 +247,43 @@ def fill_cases():
     for operands in ([decimal, decimal], [decimal, double_word(1)], [decimal, float32(1.0)], [word(1), word(1)],
                      [double_word(1), word(1)], [float32(1.0), word(1)]):
         cases.append(Case(f"FILL on {operands}", OPCODE_FILL, operands, trap=TRAP_TYPE_ERROR))
+    return cases
+
+
+def get_cases():
+    """GETC: the first digit is pushed, and the slice starts at the next one. Z means it was the last."""
+    cases = []
+    digits = [9, 0, 1, 8, 2, 7, 3, 6, 4, 5] * 3 + [9]
+    for base_digit in range(4):
+        for length in (1, 2, 3, 4, 5, 8, 31):
+            for address in (SOURCE, 0x1FFFF):  # the second: the address may carry into the selector
+                operand = Operand(None, length, base_digit, nibbles=digits[:length] + [0xD])
+                for taken in range(length):
+                    def slice_from(first):
+                        position = base_digit + first
+                        return bcd_slice(address + position // 4, position % 4, length - first)
+                    before = slice_from(taken)
+                    before.words[1] |= 0x8000  # the reserved bit is ignored, and cleared
+                    for others in (0, 1):  # N, V and C are not changed
+                        cases.append(Case(f"GETC of digit {taken} of {length}/{base_digit} at {address:X}", OPCODE_GET,
+                                          [BELOW, before], [BELOW, slice_from(taken + 1), word(digits[taken])],
+                                          (others, int(taken == length - 1), others, others),
+                                          areas={address: operand.image()},
+                                          psw=PSW_SUPERVISOR | (PSW_FLAGS if others else 0)))
+    for base_digit in range(4):
+        empty = Operand(None, 0, base_digit, nibbles=[0xC])
+        cases.append(Case(f"GETC of no digits/{base_digit}", OPCODE_GET, [BELOW, empty.slice_at(SOURCE)],
+                          areas={SOURCE: empty.image()}, trap=TRAP_SLICE_BOUNDS, fault_address=STACK_END - 4))
+        for bad in range(0xA, 0x10):
+            operand = Operand(None, 2, base_digit, nibbles=[bad, 1, 0xC])
+            cases.append(Case(f"GETC of digit {bad:X}/{base_digit}", OPCODE_GET, [BELOW, operand.slice_at(SOURCE)],
+                              areas={SOURCE: operand.image()}, trap=TRAP_INVALID_DECIMAL, fault_address=SOURCE))
+            # Neither the next digit nor the sign is looked at.
+            operand = Operand(None, 2, base_digit, nibbles=[7, bad, 0])
+            cases.append(Case(f"GETC before digit {bad:X}/{base_digit}", OPCODE_GET, [operand.slice_at(SOURCE)],
+                              [bcd_slice(SOURCE + (base_digit + 1) // 4, (base_digit + 1) % 4, 1), word(7)],
+                              (1, 0, 1, 1),
+                              areas={SOURCE: operand.image()}))
     return cases
 
 
@@ -534,7 +572,7 @@ def main():
     binary = binary_from_arguments()
     report = Report("decimal")
     cases = (value_cases() + make_slice_cases() + type_error_cases() + invalid_number_cases() + memory_cases()
-             + load_cases() + fill_cases())
+             + load_cases() + fill_cases() + get_cases())
     for case, result in zip(cases, run_cases(binary, [case.commands for case in cases])):
         problems = case.problems(result)
         report.check(case.name, not problems, "; ".join(problems))

@@ -29,6 +29,7 @@
  *   65     MOVCRA  MOVCLA, but right-aligned
  *   66     MOVCRAP pop a padding character or digit, then MOVCRA and pad the rest
  *   67     FILL    pop a character or digit and fill the string or BCD number with it
+ *   68     GETC    push the first character or digit, and move the slice past it; Z if it was the last
  *   80     CPY     push a copy of the top stack item
  *   81     DLT     delete the top stack item
  *   82     INC     add 1 to the top item
@@ -135,6 +136,7 @@
 #define OPCODE_MOVCRA 0x65
 #define OPCODE_MOVCRAP 0x66
 #define OPCODE_FILL  0x67
+#define OPCODE_GETC  0x68
 #define OPCODE_CPY   0x80
 #define OPCODE_DLT   0x81
 #define OPCODE_INC   0x82
@@ -1586,12 +1588,12 @@ typedef enum {
     MOVE_RIGHT_ALIGNED, /* MOVCRA, MOVCRAP */
 } move_alignment_t;
 
-/* MOVC does not fit: blame the source slice, which is below the restart index, if there is one. */
-static cpu_step_result_t raise_move_too_long(cpu_t *cpu, bool resumed)
+/* Trap 13, blaming the slice that starts `offset` words above SP. */
+static cpu_step_result_t raise_slice_bounds(cpu_t *cpu, unsigned offset)
 {
     trap_t trap;
     trap.reason = TRAP_SLICE_BOUNDS;
-    trap.faulting_address = cpu_stack_address(cpu, resumed ? 1 : 0);
+    trap.faulting_address = cpu_stack_address(cpu, offset);
     trap.instruction_address = cpu->instruction_address;
     return isa_take_trap(cpu, trap);
 }
@@ -1635,7 +1637,7 @@ static cpu_step_result_t character_move_instruction(cpu_t *cpu, const stack_valu
     unsigned length = source_slice.length;
     if (length > destination_slice.length) {
         if (alignment == MOVE_WHOLE) {
-            return raise_move_too_long(cpu, resumed);
+            return raise_slice_bounds(cpu, resumed ? 1 : 0); /* the source is below the restart index */
         }
         length = destination_slice.length;
     }
@@ -1690,7 +1692,7 @@ static cpu_step_result_t decimal_move_instruction(cpu_t *cpu, const stack_value_
                                                   const stack_value_t *destination)
 {
     if (bcd_slice_from_words(source->words).length > bcd_slice_from_words(destination->words).length) {
-        return raise_move_too_long(cpu, false);
+        return raise_slice_bounds(cpu, 0);
     }
 
     decimal_t number;
@@ -1865,6 +1867,92 @@ static cpu_step_result_t execute_fill(cpu_t *cpu, uint8_t opcode)
         return decimal_fill_instruction(cpu, &padding, &destination);
     }
     return raise_type_error(cpu);
+}
+
+/* ---- Taking a slice apart (68) ----------------------------------------------------------
+ *
+ * GETC pushes the first character or digit the slice on top of the stack points
+ * to, as a word, and makes the slice start at the next one, with a length 1
+ * less. An empty slice raises trap 13 with the address of the slice. A digit
+ * above 9 raises trap 12; the sign is not looked at. Z is set if that was the
+ * last one, and cleared if not; the other flags are not changed. On any trap the
+ * stack and flags are unchanged.
+ */
+
+/* Take the first character of a slice that is not empty. */
+static bool take_character(cpu_t *cpu, character_slice_t *slice, word_t *character, trap_t *trap)
+{
+    word_t memory_word;
+    uint8_t byte;
+    if (!read_character(cpu, slice, 0, 0, &memory_word, &byte, trap)) {
+        return false;
+    }
+    *character = byte;
+    skip_characters(slice, 1);
+    return true;
+}
+
+/* Take the first digit of a slice that is not empty. */
+static bool take_digit(cpu_t *cpu, bcd_slice_t *slice, word_t *digit, trap_t *trap)
+{
+    virtual_address_t address = slice->base_address;
+    word_t memory_word;
+    if (!cpu_load_words(cpu, address, WRAP_AT_24_BITS, &memory_word, 1, trap)) {
+        return false;
+    }
+    *digit = (word_t)bcd_slice_take_digit(slice, memory_word);
+    if (*digit > 9) {
+        trap->reason = TRAP_INVALID_DECIMAL;
+        trap->faulting_address = address;
+        trap->instruction_address = cpu->instruction_address;
+        return false;
+    }
+    return true;
+}
+
+static cpu_step_result_t execute_get_character(cpu_t *cpu, uint8_t opcode)
+{
+    (void)opcode;
+    stack_value_t value;
+    word_t character;
+    bool was_last;
+    trap_t trap;
+    if (!cpu_read_top_value(cpu, value.words, &value.word_count, &value.tag, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+
+    if (value.tag == TAG_CHARACTER_SLICE) {
+        character_slice_t slice = character_slice_from_words(value.words);
+        if (slice.length == 0) {
+            return raise_slice_bounds(cpu, 0);
+        }
+        if (!take_character(cpu, &slice, &character, &trap)) {
+            return isa_take_trap(cpu, trap);
+        }
+        character_slice_to_words(&slice, value.words);
+        was_last = slice.length == 0;
+    } else if (value.tag == TAG_BCD_SLICE) {
+        bcd_slice_t slice = bcd_slice_from_words(value.words);
+        if (slice.length == 0) {
+            return raise_slice_bounds(cpu, 0);
+        }
+        if (!take_digit(cpu, &slice, &character, &trap)) {
+            return isa_take_trap(cpu, trap);
+        }
+        bcd_slice_to_words(&slice, value.words);
+        was_last = slice.length == 0;
+    } else {
+        return raise_type_error(cpu);
+    }
+
+    /* The new top is one word up; the slice stays where it was. */
+    if (!cpu_store_value_pair(cpu, cpu_stack_address(cpu, 0xFFFFu), WRAP_AT_16_BITS, &character, 1, TAG_WORD,
+                              value.words, value.word_count, value.tag, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    cpu->stack_pointer = (word_t)(cpu->stack_pointer - 1);
+    cpu_set_psw_flag(cpu, PSW_ZERO, was_last);
+    return STEP_CONTINUE;
 }
 
 /* Pop the source and combine it with the destination. */
@@ -3562,6 +3650,7 @@ void isa_initialize(void)
     opcode_table[OPCODE_MOVCRA] = execute_move_characters;
     opcode_table[OPCODE_MOVCRAP] = execute_move_characters;
     opcode_table[OPCODE_FILL] = execute_fill;
+    opcode_table[OPCODE_GETC] = execute_get_character;
 
     opcode_table[OPCODE_CPY] = execute_copy;
     opcode_table[OPCODE_DLT] = execute_delete;

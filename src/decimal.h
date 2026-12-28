@@ -38,6 +38,10 @@ void bcd_slice_to_words(const bcd_slice_t *slice, word_t *words);
 /* Number of memory words the slice's digits and sign touch. */
 unsigned bcd_slice_memory_words(const bcd_slice_t *slice);
 
+/* Remove the first digit from a slice that is not empty: returns the digit, from
+   the slice's base word, which is not checked. The sign stays with the rest. */
+unsigned bcd_slice_take_digit(bcd_slice_t *slice, word_t base_word);
+
 /* Room for the exact product of two 31-digit numbers. */
 #define DECIMAL_DIGITS (2 * BCD_SLICE_MAXIMUM_DIGITS)
 

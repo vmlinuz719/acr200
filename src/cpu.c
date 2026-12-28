@@ -234,7 +234,7 @@ bool cpu_write_memory(cpu_t *cpu, virtual_address_t address, tagged_word_t value
  * are kept in a write plan, so the writes go straight to them instead of
  * translating every word a second time.
  */
-#define MAXIMUM_WRITE_WORDS (2 * MAXIMUM_STACK_VALUE_WORDS) /* SWP and CPYP write two values */
+#define MAXIMUM_WRITE_WORDS (2 * MAXIMUM_STACK_VALUE_WORDS) /* cpu_store_value_pair() */
 
 typedef struct {
     unsigned word_count;
@@ -292,6 +292,16 @@ bool cpu_store_value(cpu_t *cpu, virtual_address_t address, address_wrap_t wrap,
         return false;
     }
     return write_through_plan(cpu, &plan, 0, words, word_count, type_tag, trap);
+}
+
+bool cpu_store_value_pair(cpu_t *cpu, virtual_address_t address, address_wrap_t wrap,
+                          const word_t *first_words, unsigned first_size, word_tag_t first_tag,
+                          const word_t *second_words, unsigned second_size, word_tag_t second_tag, trap_t *trap)
+{
+    write_plan_t plan;
+    return plan_write(cpu, address, wrap, first_size + second_size, &plan, trap)
+           && write_through_plan(cpu, &plan, 0, first_words, first_size, first_tag, trap)
+           && write_through_plan(cpu, &plan, first_size, second_words, second_size, second_tag, trap);
 }
 
 bool cpu_store_separate_words(cpu_t *cpu, virtual_address_t address, address_wrap_t wrap,
@@ -493,17 +503,9 @@ bool cpu_swap_top_values(cpu_t *cpu, trap_t *trap)
         return false;
     }
 
-    /* All or nothing: check the whole area both values occupy before writing either. */
-    write_plan_t plan;
-    if (!plan_write(cpu, top, WRAP_AT_16_BITS, top_size + second_size, &plan, trap)) {
-        return false;
-    }
-
     /* The old second item goes on top; the old top item goes right below it. */
-    if (!write_through_plan(cpu, &plan, 0, second_value, second_size, second_tag, trap)) {
-        return false;
-    }
-    return write_through_plan(cpu, &plan, second_size, top_value, top_size, top_tag, trap);
+    return cpu_store_value_pair(cpu, top, WRAP_AT_16_BITS, second_value, second_size, second_tag,
+                                top_value, top_size, top_tag, trap);
 }
 
 bool cpu_copy_top_pair(cpu_t *cpu, trap_t *trap)
@@ -529,15 +531,8 @@ bool cpu_copy_top_pair(cpu_t *cpu, trap_t *trap)
     word_t new_stack_pointer = (word_t)(cpu->stack_pointer - top_size - second_size);
     virtual_address_t new_top = selector_address(cpu->stack_selector, new_stack_pointer);
 
-    /* All or nothing: check the whole area before writing either copy. */
-    write_plan_t plan;
-    if (!plan_write(cpu, new_top, WRAP_AT_16_BITS, top_size + second_size, &plan, trap)) {
-        return false;
-    }
-    if (!write_through_plan(cpu, &plan, top_size, second_value, second_size, second_tag, trap)) {
-        return false;
-    }
-    if (!write_through_plan(cpu, &plan, 0, top_value, top_size, top_tag, trap)) {
+    if (!cpu_store_value_pair(cpu, new_top, WRAP_AT_16_BITS, top_value, top_size, top_tag,
+                              second_value, second_size, second_tag, trap)) {
         return false;
     }
     cpu->stack_pointer = new_stack_pointer;

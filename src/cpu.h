@@ -130,7 +130,7 @@ typedef enum {
     TRAP_FLOATING_POINT,         /* an unmasked floating-point exception */
     TRAP_DIVIDE_BY_ZERO,         /* integer or BCD DIV or RMD by zero */
     TRAP_INVALID_DECIMAL,        /* a BCD number has a bad digit or sign, or a move or FILL a bad padding digit */
-    TRAP_SLICE_BOUNDS,           /* a slice length out of range, or a MOVC source longer than its destination */
+    TRAP_SLICE_BOUNDS,           /* a slice length out of range, a MOVC source longer than its destination, or GETC on an empty slice */
 } trap_reason_t;
 
 typedef struct {
@@ -265,6 +265,12 @@ bool cpu_write_memory(cpu_t *cpu, virtual_address_t address, tagged_word_t value
  */
 bool cpu_store_value(cpu_t *cpu, virtual_address_t address, address_wrap_t wrap,
                      const word_t *words, unsigned word_count, word_tag_t type_tag, trap_t *trap);
+
+/* Store two values, the second right after the first (at a higher address).
+   All or nothing for both together, like cpu_store_value(). */
+bool cpu_store_value_pair(cpu_t *cpu, virtual_address_t address, address_wrap_t wrap,
+                          const word_t *first_words, unsigned first_size, word_tag_t first_tag,
+                          const word_t *second_words, unsigned second_size, word_tag_t second_tag, trap_t *trap);
 
 /*
  * Store `word_count` separate words at `address`, each tagged TAG_WORD. All or
