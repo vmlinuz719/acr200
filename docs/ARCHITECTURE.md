@@ -237,10 +237,9 @@ A character slice points to a string of 8-bit characters in memory:
 - [MKCS](#mkcs) makes a slice, [MOVC](#movc), [MOVCLA](#movcla),
   [MOVCLAP](#movclap), [MOVCRA](#movcra) and [MOVCRAP](#movcrap) copy a
   string, [ADD](#add) appends one to another, [FILL](#fill) fills one,
-  [CMP](#cmp) compares two, and
-  [GETC](#getc) and [PUTC](#putc) read and
-  write one character at a time. [TAKE](#take) and
-  [DROP](#drop) shorten a slice, and [SCAN](#scan) looks for a character.
+  [CMP](#cmp) compares two, and [GETC](#getc) and [PUTC](#putc) read and write
+  one character at a time. [TAKE](#take) and [DROP](#drop) shorten a slice, and
+  [SCAN](#scan) and [SEEK](#seek) look for a character.
 - A slice is a pointer: copying it with CPY does not copy the string.
 
 ### Packed BCD slices
@@ -645,9 +644,9 @@ stack.
 An instruction that can run for a long time does not hold off interrupts
 until it is done, and does not start again after a page fault. These are
 [CMP](#cmp), [ADD](#add), [MOVC](#movc), [MOVCLA](#movcla), [MOVCLAP](#movclap),
-[MOVCRA](#movcra) and [MOVCRAP](#movcrap) of two strings, and [FILL](#fill)
-and [SCAN](#scan) of one. **PSW.IP** (in progress, bit 6) is set when it starts and
-cleared when it finishes.
+[MOVCRA](#movcra) and [MOVCRAP](#movcrap) of two strings, and [FILL](#fill),
+[SCAN](#scan) and [SEEK](#seek) of one. **PSW.IP** (in progress, bit 6) is set
+when it starts and cleared when it finishes.
 
 If a page fault happens part way through, or an interrupt arrives from any
 device that the CPU would take between instructions (EIE set and the level
@@ -835,6 +834,7 @@ instruction trap.
 | `6A` | TAKE | | Pop a length and cut the slice below to that many characters or digits |
 | `6B` | DROP | | Pop a length and remove that many characters or digits from the start of the slice below |
 | `6C` | SCAN | | Pop a word or double word and move the string slice below to the first character that is one of its bytes; if there is none, Z and an empty slice |
+| `6D` | SEEK | | SCAN for the first character that is not one of the bytes |
 | `80` | CPY | | Push a copy of the top item |
 | `81` | DLT | | Delete the top item |
 | `82` | INC | | Add 1 to the top item |
@@ -1383,7 +1383,7 @@ in memory and loads them with LDCS, which ignores their tags. [MOVC](#movc),
 [MOVCLA](#movcla), [MOVCLAP](#movclap), [MOVCRA](#movcra) and
 [MOVCRAP](#movcrap) copy a string, [ADD](#add) appends one, [FILL](#fill) fills one, [CMP](#cmp)
 compares two, and [GETC](#getc) and [PUTC](#putc) read and
-write one character at a time. [SCAN](#scan) looks for a character. Other
+write one character at a time. [SCAN](#scan) and [SEEK](#seek) look for a character. Other
 arithmetic, logic, conversions and TST give a type error.
 
 ### MOVC
@@ -1738,6 +1738,23 @@ For example, with `2C20` (a comma and a space) on top of a slice of the string
 `Hello, world`, SCAN leaves a slice of `, world`, with Z clear. The length before
 less the length after is the length of the first word, `Hello`.
 
+### SEEK
+
+SEEK (`6D`, Seek Past Characters) is [SCAN](#scan) for the first character that
+does **not** equal any of the 2 or 4 bytes: it moves the slice past the characters
+that do.
+
+- If there is such a character, the slice starts at it, and Z is cleared. If the
+  first character is one, the slice starts where it did.
+- If every character equals one of the bytes, or the slice was empty already, the
+  slice becomes empty, starting at its old end, and Z is set.
+- Everything else is as for SCAN, including the other flags, type errors, and how
+  it is interrupted and resumed. The restart index is the number of characters
+  already passed over.
+
+For example, with `2C20` on top of a slice of `, world`, SEEK leaves a slice of
+`world`, with Z clear. SCAN and SEEK in turn split a string into words.
+
 ### Packed BCD instructions
 
 These work on the numbers that [BCD slices](#packed-bcd-slices) point to.
@@ -2071,7 +2088,7 @@ unchanged.
   - compare-and-swap
   - unsigned division (DIV and RMD are signed)
   - working on the characters of a character slice, other than CMP, ADD,
-    the moves, FILL, GETC, PUTC, TAKE, DROP and SCAN
+    the moves, FILL, GETC, PUTC, TAKE, DROP, SCAN and SEEK
 - Starting secondary CPUs; inter-processor interrupts.
 - Hardware multitasking.
 - Recovering a double-faulted CPU.

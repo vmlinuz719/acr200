@@ -296,9 +296,9 @@ def check_every_opcode_enters_its_handler(binary, report):
                      f"{got}, record {describe_image(record)}")
 
     # The sweep is worth little if these did not trap: ST, LD, LDA, CALLS, JMP, MKCS, MKPS, MOVC, MOVCLA, MOVCLAP,
-    # MOVCRA, MOVCRAP, FILL, GETC, PUTC, TAKE, DROP, SCAN.
+    # MOVCRA, MOVCRAP, FILL, GETC, PUTC, TAKE, DROP, SCAN, SEEK.
     type_errors = {case[1] for case, trap in trapping if trap == TRAP_TYPE_ERROR}
-    report.check("instructions that must have trapped", {0x03, 0x18, 0x4B, 0x42, 0x43, 0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6A, 0x6B, 0x6C} <= type_errors)
+    report.check("instructions that must have trapped", {0x03, 0x18, 0x4B, 0x42, 0x43, 0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6A, 0x6B, 0x6C, 0x6D} <= type_errors)
 
 
 def main():

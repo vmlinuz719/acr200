@@ -137,7 +137,7 @@ prints a summary line; `make test` fails if any case does. A single suite runs w
 | `test_loops.py` | SOBGTR and AOBLEQ: counters, displacements, flags, branching |
 | `test_conversions.py` | CVTW to CVTEF: truncation, saturation, rounding, exceptions, the floating-point trap |
 | `test_decimal.py` | Packed BCD slices: MKPS, MOVC, MOVCLA, MOVCLAP, MOVCRA, MOVCRAP, FILL, GETC, PUTC, TAKE, DROP, CVTD, LD, arithmetic, CMP, TST, CVTW and CVTL against Python integers, invalid digits, faults |
-| `test_characters.py` | Character slices: MKCS, LD, CMP, ADD, MOVC, MOVCLA, MOVCLAP, MOVCRA, MOVCRAP, FILL, GETC, PUTC, TAKE, DROP and SCAN against Python byte strings, overlapping moves, stack instructions and ST on them, type errors, faults, resuming CMP, the moves, FILL and SCAN after page faults and clock and disk interrupts |
+| `test_characters.py` | Character slices: MKCS, LD, CMP, ADD, MOVC, MOVCLA, MOVCLAP, MOVCRA, MOVCRAP, FILL, GETC, PUTC, TAKE, DROP, SCAN and SEEK against Python byte strings, overlapping moves, stack instructions and ST on them, type errors, faults, resuming CMP, the moves, FILL, SCAN and SEEK after page faults and clock and disk interrupts |
 | `test_fibonacci.py` | The example in `examples/fib.ini`, for n = 0 to 47 |
 | `test_collatz.py` | The example in `examples/collatz.ini`, for every n from 0 to 65535 |
 | `test_records.py` | SPLTR, MKR and MKIR: round trips, returning through a made record, type errors, privilege, faults |
@@ -183,10 +183,10 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Examples
 
-- [examples/hello.asm](examples/hello.asm): prints "Hello, world!"; the comment
+- [examples/hello.asm](examples/hello.asm): prints "Hello World"; the comment
   at the top says how to assemble and run it.
-- [examples/hello_irq.asm](examples/hello_irq.asm): the same, sending each
-  character from the terminal's interrupt handler.
+- [examples/hello_irq.asm](examples/hello_irq.asm): prints "Hello, world!",
+  sending each character from the terminal's interrupt handler.
 - [examples/append.asm](examples/append.asm): builds a string from parts with
   ADD, then prints it.
 - [examples/fib.md](examples/fib.md): a Fibonacci procedure, runnable with
@@ -203,8 +203,8 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
   time.
 - `go` resumes CPU 0 after a HLT; `step` runs one CPU in the console
   thread, with devices not running, except that TTY output appears at once.
-- A string CMP, ADD, move (`62`-`66`), FILL or SCAN looks for interrupts, from
-  any device, after every 64 characters. One that is interrupted and resumed
+- A string CMP, ADD, move (`62`-`66`), FILL, SCAN or SEEK looks for interrupts,
+  from any device, after every 64 characters. One that is interrupted and resumed
   counts as more than one instruction, and a breakpoint on it stops the CPU
   again when it resumes.
 - In the source, `WORD_BIT(n)` turns an architectural bit number (bit 0 =

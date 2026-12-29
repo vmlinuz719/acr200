@@ -265,6 +265,7 @@
     TAKE  => 0x6a
     DROP  => 0x6b
     SCAN  => 0x6c
+    SEEK  => 0x6d
     CPY   => 0x80
     DLT   => 0x81
     INC   => 0x82
