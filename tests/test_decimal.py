@@ -1,5 +1,5 @@
 """
-Tests for packed BCD slices: MKPS (61), MOVC (62), MOVCLA (63), MOVCLAP (64), MOVCRA (65), MOVCRAP (66), FILL (67), GETC (68), PUTC (69), CVTD (CF), LD type 6, and CMP, TST, CVTW, CVTL,
+Tests for packed BCD slices: MKPS (61), MOVC (62), MOVCLA (63), MOVCLAP (64), MOVCRA (65), MOVCRAP (66), FILL (67), GETC (68), PUTC (69), TAKE (6A), CVTD (CF), LD type 6, and CMP, TST, CVTW, CVTL,
 ADD, SUB, MUL, DIV and RMD on slices.
 
 Most cases deposit numbers in memory and slices on the stack, run one
@@ -21,6 +21,7 @@ OPCODE_MOVE_RIGHT_PAD = 0x66
 OPCODE_FILL = 0x67
 OPCODE_GET = 0x68
 OPCODE_PUT = 0x69
+OPCODE_TAKE = 0x6A
 OPCODE_COPY = 0x80
 OPCODE_TEST = 0x86
 OPCODE_COMPARE = 0x8F
@@ -331,6 +332,24 @@ def put_cases():
     return cases
 
 
+def take_cases():
+    """TAKE: only the length of the slice changes. Memory is not accessed: the address is missing."""
+    cases = []
+    for length in (0, 1, 5, 31):
+        for new_length in (0, 1, 4, 5, 6, 31, 32, 0xFFFF, 0x10000, 0x80000000):
+            for count in [word(new_length)] * (new_length <= 0xFFFF) + [double_word(new_length)]:
+                before = bcd_slice(0xABCDEF, 3, length)
+                before.words[1] |= 0x8000
+                if new_length > length:
+                    cases.append(Case(f"TAKE {count} of {length} digits", OPCODE_TAKE, [BELOW, before, count],
+                                      trap=TRAP_SLICE_BOUNDS, fault_address=STACK_END - 4 - len(count.words)))
+                    continue
+                for psw in (PSW_SUPERVISOR, PSW_SUPERVISOR | PSW_FLAGS):
+                    cases.append(Case(f"TAKE {count} of {length} digits", OPCODE_TAKE, [BELOW, before, count],
+                                      [BELOW, bcd_slice(0xABCDEF, 3, new_length)], psw=psw))
+    return cases
+
+
 def one_operand_cases(operand):
     number = operand.number
     before = [BELOW, operand.slice_at(SOURCE)]
@@ -616,7 +635,7 @@ def main():
     binary = binary_from_arguments()
     report = Report("decimal")
     cases = (value_cases() + make_slice_cases() + type_error_cases() + invalid_number_cases() + memory_cases()
-             + load_cases() + fill_cases() + get_cases() + put_cases())
+             + load_cases() + fill_cases() + get_cases() + put_cases() + take_cases())
     for case, result in zip(cases, run_cases(binary, [case.commands for case in cases])):
         problems = case.problems(result)
         report.check(case.name, not problems, "; ".join(problems))
