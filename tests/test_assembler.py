@@ -346,12 +346,12 @@ def main():
             got = result.words(stack, 0xFFFF)
             report.check(f"running {name}.asm", got == expected.memory_image(), describe_image(got))
 
-        for name in ("hello", "hello_irq"):
+        for name, text in (("hello", "Hello World\n"), ("hello_irq", "Hello, world!\n")):
             image_file = directory / f"{name}.bin"
             _, output = assemble(customasm, ROOT / "examples" / f"{name}.asm", image_file)
             # Twice: the program must not depend on what the first run left in memory.
             result = run_commands(binary, [f"loadb {image_file}", "run 0x100", "run 0x100", "e sp", "show tty0"])
-            report.check(f"running {name}.asm", result.text.count("Hello, world!\n") == 2 and result.trap is None
+            report.check(f"running {name}.asm", result.text.count(text) == 2 and result.trap is None
                          and result.registers.get("sp") == 0  # print removed its arguments
                          and "output: transmit ready yes, characters dropped 0" in result.text,
                          f"{output[:300]} {result.text[-300:]}")
