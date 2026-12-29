@@ -1,7 +1,7 @@
 """
 Tests for character slices: MKCS (60), LD type 5, CMP, ADD, MOVC (62), MOVCLA (63), MOVCLAP (64), MOVCRA (65),
-MOVCRAP (66) and FILL (67) (and resuming them, with PSW.IP set), GETC (68), PUTC (69), TAKE (6A), DROP (6B), and the instructions that handle a
-slice as a stack value or reject it. The moves, FILL, GETC, PUTC, TAKE and DROP of BCD slices are in test_decimal.py.
+MOVCRAP (66) and FILL (67) (and resuming them, with PSW.IP set), GETC (68), PUTC (69), TAKE (6A), DROP (6B), SCAN (6C),
+and the instructions that handle a slice as a stack value or reject it. The moves, FILL, GETC, PUTC, TAKE and DROP of BCD slices are in test_decimal.py.
 """
 
 import random
@@ -21,6 +21,7 @@ OPCODE_GET = 0x68
 OPCODE_PUT = 0x69
 OPCODE_TAKE = 0x6A
 OPCODE_DROP = 0x6B
+OPCODE_SCAN = 0x6C
 MOVES = {"MOVC": OPCODE_MOVE, "MOVCLA": OPCODE_MOVE_LEFT, "MOVCLAP": OPCODE_MOVE_PAD,
          "MOVCRA": OPCODE_MOVE_RIGHT, "MOVCRAP": OPCODE_MOVE_RIGHT_PAD, "ADD": 0x8A}  # ADD: MOVCLA, then advance
 OPCODES = {**MOVES, "FILL": OPCODE_FILL}  # FILL is tested as a move of b"", without a source slice
@@ -635,6 +636,111 @@ def drop_cases():
     return cases
 
 
+def scan_case(text, wanted, base=0, address=AREA, resume_at=None, stops_at=None, psw=PSW_SUPERVISOR | PSW_FLAGS, **options):
+    """`resume_at` is the restart index of a SCAN run with IP set, `stops_at` the one left by a page fault."""
+    value = character_slice(address, len(text), base)
+    value.words[1] |= 0xFD00  # reserved bits are ignored, and cleared
+    operands = [BELOW, value, wanted]
+    if stops_at is not None:
+        options.update(after=operands + [word(stops_at)])
+    else:
+        characters = b"".join(number.to_bytes(2, "big") for number in wanted.words)
+        index = next((index for index in range(resume_at or 0, len(text)) if text[index] in characters), len(text))
+        after = character_slice((address + (base + index) // 2) & 0xFFFFFF, len(text) - index, (base + index) % 2)
+        others = int(psw & PSW_FLAGS != 0)
+        options.update(after=[BELOW, after], flags=(others, int(index == len(text)), others, others))
+    if resume_at is not None:
+        operands = operands + [word(resume_at)]
+        psw |= PSW_IN_PROGRESS
+    case = Case(f"SCAN {text[:20]}/{base} for {wanted} from {resume_at}", OPCODE_SCAN, operands,
+                areas={address: string_image(text, base)}, psw=psw, **options)
+    case.in_progress = stops_at is not None
+    return case
+
+
+def scan_cases():
+    cases = []
+    searches = [word(0x6161), word(0x6162), word(0x6261), word(0x0061), word(0x7A7A), word(0xEEEE), word(0xFF80),
+                double_word(0x61626364), double_word(0x7A7A7A67), double_word(0x677A7A7A), double_word(0x7A677A7A),
+                double_word(0x7A7A677A), double_word(0)]
+    texts = [b"", b"a", b"b", b"abcdefg", b"gfedcba", b"xyxyxya", b"xxxxxxx", b"xx\0a", b"x\x80\xFF", b"aaaa"]
+    for text in texts:
+        for wanted in searches:
+            for base in (0, 1):
+                for psw in (PSW_SUPERVISOR, PSW_SUPERVISOR | PSW_FLAGS):
+                    cases.append(scan_case(text, wanted, base, psw=psw))
+    for text in (b"abcdefg", b"axxaxxa", b""):
+        for base in (0, 1):
+            for resume_at in (*range(9), 0xFFFF):  # earlier characters are not looked at
+                for wanted in (word(0x6161), double_word(0x7A7A7A67)):
+                    cases.append(scan_case(text, wanted, base, resume_at=resume_at))
+
+    # Addresses that carry into the selector, and the longest length: memory is 0 apart from what a case deposits.
+    for base in (0, 1):
+        cases.append(scan_case(b"abcdefg", word(0x6667), base, address=0x1FFFE))
+    long_slice = character_slice(0x20000, 0xFFFF, 1)  # its last character is the low byte of 27FFF
+    for value, after, flags in ((0x0061, character_slice(0x27FFF, 1, 1), (1, 0, 1, 1)),
+                                (0x0000, character_slice(0x28000, 0), (1, 1, 1, 1))):
+        cases.append(Case(f"SCAN 65535 characters, last word {value:04X}", OPCODE_SCAN,
+                          [BELOW, long_slice, word(0x6161)], [BELOW, after], flags,
+                          setup=[f"d 0x27FFF 0x{value:04X}", "d 0x28000 0x6161"]))
+
+    # Type errors, with and without IP set.
+    one = character_slice(AREA, 1)
+    for operands in ([one, float32(1.0)], [one, one], [one, BCD_SLICE], [one, Value(9, [0])], [word(1), word(1)],
+                     [BCD_SLICE, word(1)], [BCD_SLICE, double_word(1)], [Value(7, [0, 0, 0]), word(1)]):
+        cases.append(Case(f"SCAN on {operands}", OPCODE_SCAN, operands, trap=TRAP_TYPE_ERROR))
+    for operands in ([one, word(1)], [one, word(1), double_word(0)], [one, word(1), one], [one, one, word(0)],
+                     [word(1), word(1), word(0)], [BCD_SLICE, word(1), word(0)], [one, float32(1.0), word(0)]):
+        cases.append(Case(f"SCAN with IP set on {operands}", OPCODE_SCAN, operands, trap=TRAP_TYPE_ERROR,
+                          psw=PSW_SUPERVISOR | PSW_FLAGS | PSW_IN_PROGRESS))
+        cases[-1].in_progress = True
+
+    # A string that runs into a missing page faults only if SCAN gets that far.
+    directory, table, present, read_only = 0x50, 0x51, 0x8000, 0x2000
+    root = [f"d 0x{directory << 8:X} 0x{present | table:X}", f"d pdr 0x{directory:X}"]
+    psw = PSW_SUPERVISOR | PSW_FLAGS | PSW_VIRTUAL_MEMORY
+    paged = {"setup": root + [f"d 0x{(table << 8) + page:X} 0x{present | page:X}" for page in (0x01, 0x30, 0xFF)],
+             "psw": psw, "address": 0x30FE}
+    for wanted in (word(0x6666), double_word(0x7A7A7A66)):
+        for resume_at in (None, 0, 1, 3, 4, 5):
+            cases.append(scan_case(b"abcdef", wanted, resume_at=resume_at, stops_at=max(resume_at or 0, 4),
+                                   trap=TRAP_PAGE_NOT_PRESENT, fault_address=0x3100, **paged))
+    cases.append(scan_case(b"abcdef", word(0x6664), **paged))
+    cases.append(scan_case(b"abcd", word(0x6666), **paged))
+
+    # The slice cannot be stored: the index is that of the match, or the length. Then: no room for the index.
+    setup = root + [f"d 0x{(table << 8) + page:X} 0x{present | page:X}" for page in (0x01, 0x30, 0xFE)]
+    setup.append(f"d 0x{(table << 8) + 0xFF:X} 0x{present | read_only | 0xFF:X}")
+    for wanted in (word(0x6464), word(0x7A7A), double_word(0x7A7A7A64)):
+        for resume_at in (None, 0, 2, 3, 6, 9):
+            operands = [word(number) for number in range(0x100 - 3)] + [character_slice(AREA, 6), wanted]
+            index = 3 if 0x64 in (number & 0xFF for number in wanted.words) and (resume_at or 0) <= 3 else 6
+            cases.append(Case(f"SCAN for {wanted} with a read-only slice from {resume_at}", OPCODE_SCAN,
+                              operands + ([] if resume_at is None else [word(resume_at)]), operands + [word(index)],
+                              trap=TRAP_READ_ONLY, fault_address=0xFF00, areas={AREA: string_image(b"abcdef", 0)},
+                              setup=setup, psw=psw | (0 if resume_at is None else PSW_IN_PROGRESS)))
+            cases[-1].in_progress = True
+        operands = [character_slice(0x4000, 5), wanted]
+        cases.append(Case(f"SCAN for {wanted} without room for the index", OPCODE_SCAN,
+                          [word(number) for number in range(0x100 - len(stack_image(operands)))] + operands,
+                          trap=TRAP_PAGE_NOT_PRESENT, fault_address=0xFEFF, setup=paged["setup"], psw=psw))
+    return cases
+
+
+def check_interrupted_scan(binary, report, device):
+    """Look for the last of 65535 characters. SCAN must find it (Z clear), and it must be the last (GETC sets Z)."""
+    work = 0x30000
+    nested = push(word(0x340), word(200)) + [OPCODE_MAKE_SLICE] + push(word(0x5555)) + [OPCODE_SCAN, 0x81]  # DLT
+    finish = push(word(1), word(WRONG_ADDRESS)) + [OPCODE_STORE_BY_POINTER, OPCODE_HALT]
+    one_round = load_slice(0) + push(double_word(0x55AABBCC)) + [OPCODE_SCAN, 0x53, len(finish)] + finish  # BNEQ
+    one_round += [OPCODE_GET, 0x52, len(finish)] + finish + [0x81, 0x81]                                   # BEQL
+    commands = interrupted_program_commands(device, [character_slice(work, 0xFFFF)], one_round, nested)
+    commands.insert(1, f"d 0x{work + 0x7FFF:X} 0x5500")
+    result = run_commands(binary, commands)
+    report.check(f"SCAN interrupted by the {device}", interrupts_were_seen(result), result.text[-600:])
+
+
 def append_cases():
     """ADD when the new destination slice cannot be stored: all is copied, and the index says so."""
     directory, table, present, read_only = 0x50, 0x51, 0x8000, 0x2000
@@ -936,7 +1042,7 @@ def main():
     cases += resume_cases()
     for name in MOVES:
         cases += move_cases(name)
-    cases += fill_cases() + get_cases() + put_cases() + take_cases() + drop_cases() + append_cases()
+    cases += fill_cases() + get_cases() + put_cases() + take_cases() + drop_cases() + scan_cases() + append_cases()
     for case, result in zip(cases, run_cases(binary, [case.commands for case in cases])):
         problems = case.problems(result)
         in_progress = getattr(case, "in_progress", False)
@@ -953,6 +1059,7 @@ def main():
         for name in MOVES:
             check_interrupted_move(binary, report, device, name)
         check_interrupted_fill(binary, report, device)
+        check_interrupted_scan(binary, report, device)
     return report.finish()
 
 

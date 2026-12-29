@@ -240,7 +240,7 @@ A character slice points to a string of 8-bit characters in memory:
   [CMP](#cmp) compares two, and
   [GETC](#getc) and [PUTC](#putc) read and
   write one character at a time. [TAKE](#take) and
-  [DROP](#drop) shorten a slice.
+  [DROP](#drop) shorten a slice, and [SCAN](#scan) looks for a character.
 - A slice is a pointer: copying it with CPY does not copy the string.
 
 ### Packed BCD slices
@@ -646,7 +646,7 @@ An instruction that can run for a long time does not hold off interrupts
 until it is done, and does not start again after a page fault. These are
 [CMP](#cmp), [ADD](#add), [MOVC](#movc), [MOVCLA](#movcla), [MOVCLAP](#movclap),
 [MOVCRA](#movcra) and [MOVCRAP](#movcrap) of two strings, and [FILL](#fill)
-of a string. **PSW.IP** (in progress, bit 6) is set when it starts and
+and [SCAN](#scan) of one. **PSW.IP** (in progress, bit 6) is set when it starts and
 cleared when it finishes.
 
 If a page fault happens part way through, or an interrupt arrives from any
@@ -834,6 +834,7 @@ instruction trap.
 | `69` | PUTC | | Pop a character or digit, write it over the first one the slice below points to, and move the slice past it; Z if it was the last |
 | `6A` | TAKE | | Pop a length and cut the slice below to that many characters or digits |
 | `6B` | DROP | | Pop a length and remove that many characters or digits from the start of the slice below |
+| `6C` | SCAN | | Pop a word or double word and move the string slice below to the first character that is one of its bytes; if there is none, Z and an empty slice |
 | `80` | CPY | | Push a copy of the top item |
 | `81` | DLT | | Delete the top item |
 | `82` | INC | | Add 1 to the top item |
@@ -1382,8 +1383,8 @@ in memory and loads them with LDCS, which ignores their tags. [MOVC](#movc),
 [MOVCLA](#movcla), [MOVCLAP](#movclap), [MOVCRA](#movcra) and
 [MOVCRAP](#movcrap) copy a string, [ADD](#add) appends one, [FILL](#fill) fills one, [CMP](#cmp)
 compares two, and [GETC](#getc) and [PUTC](#putc) read and
-write one character at a time. Other arithmetic, logic, conversions and TST
-give a type error.
+write one character at a time. [SCAN](#scan) looks for a character. Other
+arithmetic, logic, conversions and TST give a type error.
 
 ### MOVC
 
@@ -1705,6 +1706,37 @@ changed.
 
 For example, with the word 7 on top of a slice of the string `Hello, world`, DROP
 leaves a slice of `world`. DROP and then TAKE give any part of a string.
+
+### SCAN
+
+SCAN (`6C`, Scan for Characters) pops a word or a double word, whose 2 or 4 bytes
+are the characters to look for, and searches the string of the
+[character slice](#character-slices) below it for the first character that equals
+any of them.
+
+- If there is one, the slice then starts at that character, keeping its end, and
+  Z is cleared.
+- If there is none, the slice becomes empty, starting at its old end, and Z is
+  set. This includes a slice that was empty already.
+- N, V and C are not changed. The slice's reserved bits become 0.
+- Every byte counts, also a 0: the word `0020` finds a space or a NUL. To look for
+  fewer characters, repeat one: `2020` finds only a space. The order of the bytes
+  does not matter.
+- Anything else on the stack, including a BCD slice, is a type error.
+- The string is not changed, and nothing after the word that holds the match is
+  read.
+- This is a [long instruction](#long-instructions). The restart index, on top of
+  the word or double word, is the number of characters already found not to match.
+  The slice does not change until the search is over. If storing it faults, the
+  index is that of the match, or the length if there is none.
+- With PSW.IP set, SCAN pops that index and carries on from there. It is a type
+  error, which leaves the stack and IP unchanged, if the index is not a word or
+  the operands below it are of the wrong types. The index is not checked: if it is
+  past the end, nothing is found.
+
+For example, with `2C20` (a comma and a space) on top of a slice of the string
+`Hello, world`, SCAN leaves a slice of `, world`, with Z clear. The length before
+less the length after is the length of the first word, `Hello`.
 
 ### Packed BCD instructions
 
@@ -2039,7 +2071,7 @@ unchanged.
   - compare-and-swap
   - unsigned division (DIV and RMD are signed)
   - working on the characters of a character slice, other than CMP, ADD,
-    the moves, FILL, GETC, PUTC, TAKE and DROP
+    the moves, FILL, GETC, PUTC, TAKE, DROP and SCAN
 - Starting secondary CPUs; inter-processor interrupts.
 - Hardware multitasking.
 - Recovering a double-faulted CPU.

@@ -34,6 +34,8 @@
  *                  it was the last
  *   6A     TAKE    pop a length and cut the slice below to it
  *   6B     DROP    pop a length and remove that much from the start of the slice below
+ *   6C     SCAN    pop a word or double word and move the string slice below to the first character that
+ *                  is one of its bytes, or to its end, with Z set, if there is none
  *   80     CPY     push a copy of the top stack item
  *   81     DLT     delete the top stack item
  *   82     INC     add 1 to the top item
@@ -145,6 +147,7 @@
 #define OPCODE_PUTC  0x69
 #define OPCODE_TAKE  0x6A
 #define OPCODE_DROP  0x6B
+#define OPCODE_SCAN  0x6C
 #define OPCODE_CPY   0x80
 #define OPCODE_DLT   0x81
 #define OPCODE_INC   0x82
@@ -1360,8 +1363,8 @@ static cpu_step_result_t execute_make_bcd_slice(cpu_t *cpu, uint8_t opcode)
 
 /* ---- Long instructions ------------------------------------------------------------
  *
- * CMP, ADD, the moves (62-66) and FILL (67) of character strings can run for a
- * long time, so they can stop part way through. IP is set while one runs. A page fault or an
+ * CMP, ADD, the moves (62-66), FILL (67) and SCAN (6C) of character strings can
+ * run for a long time, so they can stop part way through. IP is set while one runs. A page fault or an
  * interrupt saves the number of characters done, the restart index, on the
  * stack above the operands, and leaves IP set. The instruction continues from there when
  * it is executed again. `resumed` says that this is such a run: its restart
@@ -2113,6 +2116,85 @@ static cpu_step_result_t execute_take_or_drop(cpu_t *cpu, uint8_t opcode)
     if (!pop_and_store_result(cpu, length.word_count, &value, &trap)) {
         return isa_take_trap(cpu, trap);
     }
+    return STEP_CONTINUE;
+}
+
+/* Whether `character` is one of the bytes of a word or double word. */
+static bool is_byte_of(const stack_value_t *value, uint8_t character)
+{
+    for (unsigned index = 0; index < value->word_count; index++) {
+        if ((value->words[index] & 0xFFu) == character || value->words[index] >> 8 == character) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * SCAN (6C): pop a word or double word, and make the character slice below
+ * start at its first character that equals any of the 2 or 4 bytes. Z is
+ * cleared if there is one; if not, Z is set and the slice becomes empty, at its
+ * old end. The other flags are not changed, and nothing past the match is read.
+ *
+ * This is a long instruction. The restart index is the number of characters
+ * known not to match. The slice changes only at the end; if storing it faults,
+ * a resumed run starts at the match, or at the end, and only does that.
+ */
+static cpu_step_result_t execute_scan(cpu_t *cpu, uint8_t opcode)
+{
+    (void)opcode;
+    stack_value_t restart_index = { .words = { 0 }, .word_count = 0, .tag = TAG_WORD };
+    stack_value_t wanted;
+    stack_value_t value;
+    trap_t trap;
+    bool resumed = cpu_psw_flag(cpu, PSW_IN_PROGRESS);
+
+    if (resumed && !cpu_read_stack_value(cpu, 0, restart_index.words, &restart_index.word_count, &restart_index.tag,
+                                         &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    if (restart_index.tag != TAG_WORD) {
+        return raise_type_error(cpu);
+    }
+    if (!cpu_read_stack_value(cpu, restart_index.word_count, wanted.words, &wanted.word_count, &wanted.tag, &trap)
+        || !cpu_read_stack_value(cpu, restart_index.word_count + wanted.word_count, value.words, &value.word_count,
+                                 &value.tag, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    if (!is_integer_type(wanted.tag) || value.tag != TAG_CHARACTER_SLICE) {
+        return raise_type_error(cpu);
+    }
+
+    character_slice_t slice = character_slice_from_words(value.words);
+    unsigned length = slice.length;
+    unsigned first_index = restart_index.words[0] < length ? restart_index.words[0] : length;
+    unsigned index;
+    word_t memory_word = 0;
+    bool found = false;
+
+    cpu_set_psw_flag(cpu, PSW_IN_PROGRESS, true);
+
+    for (index = first_index; index < length; index++) {
+        if (should_stop_for_interrupt(cpu, first_index, index)) {
+            return stop_for_interrupt(cpu, resumed, index);
+        }
+        uint8_t character;
+        if (!read_character(cpu, &slice, index, first_index, &memory_word, &character, &trap)) {
+            return stop_for_trap(cpu, resumed, index, trap);
+        }
+        if (is_byte_of(&wanted, character)) {
+            found = true;
+            break;
+        }
+    }
+
+    skip_characters(&slice, index);
+    character_slice_to_words(&slice, value.words);
+    if (!pop_and_store_result(cpu, restart_index.word_count + wanted.word_count, &value, &trap)) {
+        return stop_for_trap(cpu, resumed, index, trap);
+    }
+    cpu_set_psw_flag(cpu, PSW_ZERO, !found);
+    cpu_set_psw_flag(cpu, PSW_IN_PROGRESS, false);
     return STEP_CONTINUE;
 }
 
@@ -3828,6 +3910,7 @@ void isa_initialize(void)
     opcode_table[OPCODE_PUTC] = execute_put_character;
     opcode_table[OPCODE_TAKE] = execute_take_or_drop;
     opcode_table[OPCODE_DROP] = execute_take_or_drop;
+    opcode_table[OPCODE_SCAN] = execute_scan;
 
     opcode_table[OPCODE_CPY] = execute_copy;
     opcode_table[OPCODE_DLT] = execute_delete;
