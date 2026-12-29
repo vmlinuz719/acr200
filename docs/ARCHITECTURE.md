@@ -239,7 +239,8 @@ A character slice points to a string of 8-bit characters in memory:
   string, [ADD](#add) appends one to another, [FILL](#fill) fills one,
   [CMP](#cmp) compares two, and
   [GETC](#getc) and [PUTC](#putc) read and
-  write one character at a time. [TAKE](#take) shortens a slice.
+  write one character at a time. [TAKE](#take) and
+  [DROP](#drop) shorten a slice.
 - A slice is a pointer: copying it with CPY does not copy the string.
 
 ### Packed BCD slices
@@ -687,7 +688,7 @@ above its priority):
 | 10 | 2058 | Floating-point exception (unmasked) | The destination operand (the addend for FMAD); for an instruction with one operand, that operand |
 | 11 | 2059 | Integer or BCD divide by zero (DIV, RMD) | The divisor on the stack (for BCD, its slice) |
 | 12 | 2060 | Invalid decimal digit or sign | The word holding the bad nibble (for the padding of MOVCLAP, MOVCRAP and FILL, and the digit of PUTC, on the stack) |
-| 13 | 2061 | Slice length out of range (MKCS, MKPS); source longer than the destination (MOVC); empty slice (GETC, PUTC); length greater than the slice's (TAKE) | The length operand; for MOVC the source slice on the stack; for GETC and PUTC the slice on the stack |
+| 13 | 2061 | Slice length out of range (MKCS, MKPS); source longer than the destination (MOVC); empty slice (GETC, PUTC); length greater than the slice's (TAKE, DROP) | The length operand; for MOVC the source slice on the stack; for GETC and PUTC the slice on the stack |
 
 ### Double faults
 
@@ -784,6 +785,7 @@ instruction trap.
 | `68` | GETC | | Push the first character or digit the top slice points to, and move the slice past it; Z if it was the last |
 | `69` | PUTC | | Pop a character or digit, write it over the first one the slice below points to, and move the slice past it; Z if it was the last |
 | `6A` | TAKE | | Pop a length and cut the slice below to that many characters or digits |
+| `6B` | DROP | | Pop a length and remove that many characters or digits from the start of the slice below |
 | `80` | CPY | | Push a copy of the top item |
 | `81` | DLT | | Delete the top item |
 | `82` | INC | | Add 1 to the top item |
@@ -1639,6 +1641,23 @@ first characters or digits. Flags are not changed.
 For example, with the word 5 on top of a slice of the string `Hello, world`, TAKE
 leaves a slice of `Hello`.
 
+### DROP
+
+DROP (`6B`) is the counterpart of [TAKE](#take): it pops a **length** and removes
+that many characters or digits from the start of the slice below it. The slice
+keeps its end, and its length is less by the number removed. Flags are not
+changed.
+
+- The operands, type errors, trap 13, reserved bits and what happens on a trap
+  are as for TAKE. Dropping the slice's whole length leaves it empty, and 0 leaves
+  it as it was.
+- The string or number itself is neither read nor changed.
+- **BCD slices**: what is left ends with the number's sign, so it is still a valid
+  number: its last digits, with the same sign.
+
+For example, with the word 7 on top of a slice of the string `Hello, world`, DROP
+leaves a slice of `world`. DROP and then TAKE give any part of a string.
+
 ### Packed BCD instructions
 
 These work on the numbers that [BCD slices](#packed-bcd-slices) point to.
@@ -1659,6 +1678,7 @@ The stack is shown top item first:
 | GETC (`68`) | *slice* → *digit*, *slice* | Push the first digit as a word and move the slice past it; Z if it was the last; see [GETC](#getc) |
 | PUTC (`69`) | *digit*, *slice* → *slice* | Write the digit over the first one and move the slice past it; see [PUTC](#putc) |
 | TAKE (`6A`) | *length*, *slice* → *slice* | Cut the slice to its first digits; see [TAKE](#take) |
+| DROP (`6B`) | *length*, *slice* → *slice* | Remove the slice's first digits; see [DROP](#drop) |
 | CMP | *source*, *destination* → (nothing) | Compare the numbers |
 | TST | *slice* → (nothing) | Compare the number with zero |
 
@@ -1685,7 +1705,7 @@ The stack is shown top item first:
 - On any trap, memory, the stack and the flags are unchanged.
 - Every other arithmetic, logic or conversion instruction gives a type
   error on a BCD slice, and so does an integer or float paired with one,
-  except in CVTD, PUTC and TAKE and as the padding of MOVCLAP, MOVCRAP and FILL.
+  except in CVTD, PUTC, TAKE and DROP and as the padding of MOVCLAP, MOVCRAP and FILL.
 
 CPY, DLT, CPYP, DLTP, SWP and ST handle the slice itself like any other
 value, and LD type 6 loads one. MKPS always makes base digit 0; for another
@@ -1971,7 +1991,7 @@ unchanged.
   - compare-and-swap
   - unsigned division (DIV and RMD are signed)
   - working on the characters of a character slice, other than CMP, ADD,
-    the moves, FILL, GETC, PUTC and TAKE
+    the moves, FILL, GETC, PUTC, TAKE and DROP
 - Starting secondary CPUs; inter-processor interrupts.
 - Hardware multitasking.
 - Recovering a double-faulted CPU.

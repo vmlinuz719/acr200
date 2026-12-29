@@ -1,5 +1,5 @@
 """
-Tests for packed BCD slices: MKPS (61), MOVC (62), MOVCLA (63), MOVCLAP (64), MOVCRA (65), MOVCRAP (66), FILL (67), GETC (68), PUTC (69), TAKE (6A), CVTD (CF), LD type 6, and CMP, TST, CVTW, CVTL,
+Tests for packed BCD slices: MKPS (61), MOVC (62), MOVCLA (63), MOVCLAP (64), MOVCRA (65), MOVCRAP (66), FILL (67), GETC (68), PUTC (69), TAKE (6A), DROP (6B), CVTD (CF), LD type 6, and CMP, TST, CVTW, CVTL,
 ADD, SUB, MUL, DIV and RMD on slices.
 
 Most cases deposit numbers in memory and slices on the stack, run one
@@ -22,6 +22,7 @@ OPCODE_FILL = 0x67
 OPCODE_GET = 0x68
 OPCODE_PUT = 0x69
 OPCODE_TAKE = 0x6A
+OPCODE_DROP = 0x6B
 OPCODE_COPY = 0x80
 OPCODE_TEST = 0x86
 OPCODE_COMPARE = 0x8F
@@ -350,6 +351,43 @@ def take_cases():
     return cases
 
 
+def drop_cases():
+    """DROP: the slice starts that many digits later. What is left is a number, which CVTL can read."""
+    cases = []
+    for base_digit in range(4):
+        for length in (0, 1, 5, 31):
+            for address in (0xABCDEF, 0x1FFFF, 0xFFFFFF):  # memory is not accessed; the address wraps
+                for count in range(length + 1):
+                    before, start = bcd_slice(address, base_digit, length), base_digit + count
+                    before.words[1] |= 0x8000
+                    after = bcd_slice((address + start // 4) & 0xFFFFFF, start % 4, length - count)
+                    for value in (word(count), double_word(count)):
+                        cases.append(Case(f"DROP {value} of {length}/{base_digit}", OPCODE_DROP, [BELOW, before, value],
+                                          [BELOW, after], psw=PSW_SUPERVISOR | (PSW_FLAGS if count % 2 else 0)))
+            for value in (word(length + 1), word(0xFFFF), double_word(0x10000), double_word(0x80000000)):
+                cases.append(Case(f"DROP {value} of {length}/{base_digit}", OPCODE_DROP,
+                                  [BELOW, bcd_slice(SOURCE, base_digit, length), value], trap=TRAP_SLICE_BOUNDS,
+                                  fault_address=STACK_END - 4 - len(value.words)))
+    return cases
+
+
+def check_drop_leaves_a_number(binary, report):
+    for number in (-12345, 12345):
+        for base_digit in range(4):
+            operand = Operand(number, 5, base_digit)
+            for count in range(6):
+                program = word(count).push_syllables() + [OPCODE_DROP, OPCODE_CONVERT_LONG]
+                commands = (["reset"] + deposit_memory_image(SOURCE, operand.image())
+                            + deposit_memory_image(0xFFFE, operand.slice_at(SOURCE).memory_image())
+                            + deposit_syllables(PROGRAM_ADDRESS, program)
+                            + ["d sp 0xFFFE", f"d pc 0x{PROGRAM_ADDRESS:X}", "step 3", "e 0xFFFE-0xFFFF"])
+                rest = 12345 % 10 ** (5 - count)
+                want = double_word(-rest if number < 0 else rest).memory_image()
+                got = run_commands(binary, commands).words(0xFFFE, 0xFFFF)
+                report.check(f"DROP {count} of {number}/{base_digit}", got == want,
+                             f"{describe_image(got)}, want {describe_image(want)}")
+
+
 def one_operand_cases(operand):
     number = operand.number
     before = [BELOW, operand.slice_at(SOURCE)]
@@ -635,11 +673,12 @@ def main():
     binary = binary_from_arguments()
     report = Report("decimal")
     cases = (value_cases() + make_slice_cases() + type_error_cases() + invalid_number_cases() + memory_cases()
-             + load_cases() + fill_cases() + get_cases() + put_cases() + take_cases())
+             + load_cases() + fill_cases() + get_cases() + put_cases() + take_cases() + drop_cases())
     for case, result in zip(cases, run_cases(binary, [case.commands for case in cases])):
         problems = case.problems(result)
         report.check(case.name, not problems, "; ".join(problems))
     check_built_slice(binary, report)
+    check_drop_leaves_a_number(binary, report)
     return report.finish()
 
 

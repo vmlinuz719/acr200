@@ -263,6 +263,7 @@
     GETC  => 0x68
     PUTC  => 0x69
     TAKE  => 0x6a
+    DROP  => 0x6b
     CPY   => 0x80
     DLT   => 0x81
     INC   => 0x82

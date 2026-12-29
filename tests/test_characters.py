@@ -1,7 +1,7 @@
 """
 Tests for character slices: MKCS (60), LD type 5, CMP, ADD, MOVC (62), MOVCLA (63), MOVCLAP (64), MOVCRA (65),
-MOVCRAP (66) and FILL (67) (and resuming them, with PSW.IP set), GETC (68), PUTC (69), TAKE (6A), and the instructions that handle a
-slice as a stack value or reject it. The moves, FILL, GETC, PUTC and TAKE of BCD slices are in test_decimal.py.
+MOVCRAP (66) and FILL (67) (and resuming them, with PSW.IP set), GETC (68), PUTC (69), TAKE (6A), DROP (6B), and the instructions that handle a
+slice as a stack value or reject it. The moves, FILL, GETC, PUTC, TAKE and DROP of BCD slices are in test_decimal.py.
 """
 
 import random
@@ -20,6 +20,7 @@ OPCODE_FILL = 0x67
 OPCODE_GET = 0x68
 OPCODE_PUT = 0x69
 OPCODE_TAKE = 0x6A
+OPCODE_DROP = 0x6B
 MOVES = {"MOVC": OPCODE_MOVE, "MOVCLA": OPCODE_MOVE_LEFT, "MOVCLAP": OPCODE_MOVE_PAD,
          "MOVCRA": OPCODE_MOVE_RIGHT, "MOVCRAP": OPCODE_MOVE_RIGHT_PAD, "ADD": 0x8A}  # ADD: MOVCLA, then advance
 OPCODES = {**MOVES, "FILL": OPCODE_FILL}  # FILL is tested as a move of b"", without a source slice
@@ -608,6 +609,32 @@ def take_cases():
     return cases
 
 
+def drop_cases():
+    """DROP: the slice starts that many characters later. Memory is not accessed, and the address wraps."""
+    cases = []
+    for address in (0xABCDEF, 0x1FFFF, 0xFFFFFF):
+        for base in (0, 1):
+            for length in (0, 1, 5, 0x8000, 0xFFFF):
+                for number in (0, 1, 2, 5, 6, 0x7FFF, 0x8000, 0xFFFF, 0x10000, 0x80000000, 0xFFFFFFFF):
+                    for count in [word(number)] * (number <= 0xFFFF) + [double_word(number)]:
+                        before = character_slice(address, length, base)
+                        before.words[1] |= 0xFD00
+                        if number > length:
+                            cases.append(Case(f"DROP {count} of {length}", OPCODE_DROP, [BELOW, before, count],
+                                              trap=TRAP_SLICE_BOUNDS, fault_address=STACK_END - 5 - len(count.words)))
+                            continue
+                        after = character_slice((address + (base + number) // 2) & 0xFFFFFF, length - number,
+                                                (base + number) % 2)
+                        for psw in (PSW_SUPERVISOR, PSW_SUPERVISOR | PSW_FLAGS):
+                            cases.append(Case(f"DROP {count} of {length} at {address:X}/{base}", OPCODE_DROP,
+                                              [BELOW, before, count], [BELOW, after], psw=psw))
+    one = character_slice(AREA, 1)
+    for operands in ([one, float32(1.0)], [one, one], [one, BCD_SLICE], [one, Value(9, [0])], [word(1), word(1)],
+                     [double_word(1), double_word(1)], [float32(1.0), word(1)], [Value(7, [0, 0, 0]), word(1)]):
+        cases.append(Case(f"DROP on {operands}", OPCODE_DROP, operands, trap=TRAP_TYPE_ERROR))
+    return cases
+
+
 def append_cases():
     """ADD when the new destination slice cannot be stored: all is copied, and the index says so."""
     directory, table, present, read_only = 0x50, 0x51, 0x8000, 0x2000
@@ -909,7 +936,7 @@ def main():
     cases += resume_cases()
     for name in MOVES:
         cases += move_cases(name)
-    cases += fill_cases() + get_cases() + put_cases() + take_cases() + append_cases()
+    cases += fill_cases() + get_cases() + put_cases() + take_cases() + drop_cases() + append_cases()
     for case, result in zip(cases, run_cases(binary, [case.commands for case in cases])):
         problems = case.problems(result)
         in_progress = getattr(case, "in_progress", False)

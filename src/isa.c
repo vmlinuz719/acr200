@@ -33,6 +33,7 @@
  *   69     PUTC    pop a character or digit, write it over the first, and move the slice past it; Z if
  *                  it was the last
  *   6A     TAKE    pop a length and cut the slice below to it
+ *   6B     DROP    pop a length and remove that much from the start of the slice below
  *   80     CPY     push a copy of the top stack item
  *   81     DLT     delete the top stack item
  *   82     INC     add 1 to the top item
@@ -143,6 +144,7 @@
 #define OPCODE_GETC  0x68
 #define OPCODE_PUTC  0x69
 #define OPCODE_TAKE  0x6A
+#define OPCODE_DROP  0x6B
 #define OPCODE_CPY   0x80
 #define OPCODE_DLT   0x81
 #define OPCODE_INC   0x82
@@ -2064,13 +2066,13 @@ static cpu_step_result_t execute_put_character(cpu_t *cpu, uint8_t opcode)
 
 /*
  * TAKE (6A): pop a length, an unsigned word or double word, and make it the
- * length of the slice below, which keeps its start. A length greater than the
- * slice's raises trap 13 with the address of the length on the stack. Only the
- * stack is accessed. Flags are not changed. On any trap nothing is changed.
+ * length of the slice below, which keeps its start. DROP (6B): move the start of
+ * the slice past that many characters or digits instead; it keeps its end. A
+ * length greater than the slice's raises trap 13 with the address of the length
+ * on the stack. Only the stack is accessed. Flags are not changed. On any trap nothing is changed.
  */
-static cpu_step_result_t execute_take(cpu_t *cpu, uint8_t opcode)
+static cpu_step_result_t execute_take_or_drop(cpu_t *cpu, uint8_t opcode)
 {
-    (void)opcode;
     stack_value_t length;
     stack_value_t value;
     trap_t trap;
@@ -2080,21 +2082,29 @@ static cpu_step_result_t execute_take(cpu_t *cpu, uint8_t opcode)
     if (!is_integer_type(length.tag)) {
         return raise_type_error(cpu);
     }
-    uint32_t new_length = integer_value_of(&length);
+    uint32_t count = integer_value_of(&length);
 
     if (value.tag == TAG_CHARACTER_SLICE) {
         character_slice_t slice = character_slice_from_words(value.words);
-        if (new_length > slice.length) {
+        if (count > slice.length) {
             return raise_slice_bounds(cpu, 0);
         }
-        slice.length = (word_t)new_length;
+        if (opcode == OPCODE_TAKE) {
+            slice.length = (word_t)count;
+        } else {
+            skip_characters(&slice, count);
+        }
         character_slice_to_words(&slice, value.words);
     } else if (value.tag == TAG_BCD_SLICE) {
         bcd_slice_t slice = bcd_slice_from_words(value.words);
-        if (new_length > slice.length) {
+        if (count > slice.length) {
             return raise_slice_bounds(cpu, 0);
         }
-        slice.length = new_length;
+        if (opcode == OPCODE_TAKE) {
+            slice.length = count;
+        } else {
+            bcd_slice_skip_digits(&slice, count);
+        }
         bcd_slice_to_words(&slice, value.words);
     } else {
         return raise_type_error(cpu);
@@ -3816,7 +3826,8 @@ void isa_initialize(void)
     opcode_table[OPCODE_FILL] = execute_fill;
     opcode_table[OPCODE_GETC] = execute_get_character;
     opcode_table[OPCODE_PUTC] = execute_put_character;
-    opcode_table[OPCODE_TAKE] = execute_take;
+    opcode_table[OPCODE_TAKE] = execute_take_or_drop;
+    opcode_table[OPCODE_DROP] = execute_take_or_drop;
 
     opcode_table[OPCODE_CPY] = execute_copy;
     opcode_table[OPCODE_DLT] = execute_delete;

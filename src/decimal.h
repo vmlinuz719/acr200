@@ -38,6 +38,9 @@ void bcd_slice_to_words(const bcd_slice_t *slice, word_t *words);
 /* Number of memory words the slice's digits and sign touch. */
 unsigned bcd_slice_memory_words(const bcd_slice_t *slice);
 
+/* Make a slice start `count` digits later, at most its length, with the same end. */
+void bcd_slice_skip_digits(bcd_slice_t *slice, unsigned count);
+
 /* Remove the first digit from a slice that is not empty: returns the digit, from
    the slice's base word, which is not checked. The sign stays with the rest. */
 unsigned bcd_slice_take_digit(bcd_slice_t *slice, word_t base_word);
