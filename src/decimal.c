@@ -48,14 +48,28 @@ static unsigned nibble_shift(unsigned nibble_index)
     return 4 * (DIGITS_PER_WORD - 1 - nibble_index % DIGITS_PER_WORD);
 }
 
-unsigned bcd_slice_take_digit(bcd_slice_t *slice, word_t base_word)
+/* Move the start of a slice that is not empty past its first digit. */
+static void skip_first_digit(bcd_slice_t *slice)
 {
-    unsigned digit = (base_word >> nibble_shift(slice->base_digit)) & 0xFu;
     unsigned next_digit = slice->base_digit + 1;
     slice->base_address = (slice->base_address + next_digit / DIGITS_PER_WORD) & VIRTUAL_ADDRESS_MASK;
     slice->base_digit = next_digit % DIGITS_PER_WORD;
     slice->length--;
+}
+
+unsigned bcd_slice_take_digit(bcd_slice_t *slice, word_t base_word)
+{
+    unsigned digit = (base_word >> nibble_shift(slice->base_digit)) & 0xFu;
+    skip_first_digit(slice);
     return digit;
+}
+
+void bcd_slice_put_digit(bcd_slice_t *slice, unsigned digit, word_t *base_word, word_t *mask)
+{
+    unsigned shift = nibble_shift(slice->base_digit);
+    *base_word = (word_t)(digit << shift);
+    *mask = (word_t)(0xFu << shift);
+    skip_first_digit(slice);
 }
 
 bool decimal_unpack(const bcd_slice_t *slice, const word_t *memory_words, decimal_t *number, unsigned *bad_word)

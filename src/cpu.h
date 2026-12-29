@@ -129,8 +129,8 @@ typedef enum {
     TRAP_CALL_GATE_NOT_PRESENT,  /* a gate entry not present, or (for CALLF) not callable */
     TRAP_FLOATING_POINT,         /* an unmasked floating-point exception */
     TRAP_DIVIDE_BY_ZERO,         /* integer or BCD DIV or RMD by zero */
-    TRAP_INVALID_DECIMAL,        /* a BCD number has a bad digit or sign, or a move or FILL a bad padding digit */
-    TRAP_SLICE_BOUNDS,           /* a slice length out of range, a MOVC source longer than its destination, or GETC on an empty slice */
+    TRAP_INVALID_DECIMAL,        /* a BCD number has a bad digit or sign, or a move, FILL or PUTC a bad operand digit */
+    TRAP_SLICE_BOUNDS,           /* a slice length out of range, a MOVC source longer than its destination, or GETC or PUTC on an empty slice */
 } trap_reason_t;
 
 typedef struct {

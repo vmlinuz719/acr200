@@ -30,6 +30,8 @@
  *   66     MOVCRAP pop a padding character or digit, then MOVCRA and pad the rest
  *   67     FILL    pop a character or digit and fill the string or BCD number with it
  *   68     GETC    push the first character or digit, and move the slice past it; Z if it was the last
+ *   69     PUTC    pop a character or digit, write it over the first, and move the slice past it; Z if
+ *                  it was the last
  *   80     CPY     push a copy of the top stack item
  *   81     DLT     delete the top stack item
  *   82     INC     add 1 to the top item
@@ -138,6 +140,7 @@
 #define OPCODE_MOVCRAP 0x66
 #define OPCODE_FILL  0x67
 #define OPCODE_GETC  0x68
+#define OPCODE_PUTC  0x69
 #define OPCODE_CPY   0x80
 #define OPCODE_DLT   0x81
 #define OPCODE_INC   0x82
@@ -1739,7 +1742,7 @@ static cpu_step_result_t decimal_move_instruction(cpu_t *cpu, const stack_value_
     return STEP_CONTINUE;
 }
 
-/* The padding, on top of the stack, does not hold a decimal digit. */
+/* The padding, or PUTC's digit, on top of the stack, is not a decimal digit. */
 static cpu_step_result_t raise_invalid_padding(cpu_t *cpu)
 {
     trap_t trap;
@@ -1985,6 +1988,74 @@ static cpu_step_result_t execute_get_character(cpu_t *cpu, uint8_t opcode)
         return isa_take_trap(cpu, trap);
     }
     cpu->stack_pointer = (word_t)(cpu->stack_pointer - 1);
+    cpu_set_psw_flag(cpu, PSW_ZERO, was_last);
+    return STEP_CONTINUE;
+}
+
+/* ---- Filling a slice piece by piece (69) ---------------------------------------------------
+ *
+ * PUTC is the inverse of GETC. It pops a word, writes its low 8 bits over the
+ * first character, or its low 4 bits over the first digit, the slice below
+ * points to, and makes the slice start at the next one, with a length 1 less. An
+ * empty slice raises trap 13 with the address of the slice, and a digit above 9
+ * trap 12 with the address of the word, both on the stack. The rest of the
+ * memory word, such as a sign, is neither changed nor looked at. Z is set if that
+ * was the last one, and cleared if not; the other flags are not changed. On any
+ * trap nothing is changed.
+ */
+static cpu_step_result_t execute_put_character(cpu_t *cpu, uint8_t opcode)
+{
+    (void)opcode;
+    stack_value_t character;
+    stack_value_t value;
+    trap_t trap;
+    if (!read_two_operands(cpu, &character, &value, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+    if (character.tag != TAG_WORD || (value.tag != TAG_CHARACTER_SLICE && value.tag != TAG_BCD_SLICE)) {
+        return raise_type_error(cpu);
+    }
+
+    character_slice_t characters = { 0 };
+    bcd_slice_t digits = { 0 };
+    bool is_string = value.tag == TAG_CHARACTER_SLICE;
+    if (is_string) {
+        characters = character_slice_from_words(value.words);
+    } else {
+        digits = bcd_slice_from_words(value.words);
+    }
+    if ((is_string ? characters.length : digits.length) == 0) {
+        return raise_slice_bounds(cpu, character.word_count);
+    }
+    if (!is_string && (character.words[0] & 0xFu) > 9) {
+        return raise_invalid_padding(cpu);
+    }
+
+    /* Store the slice as it is first: if it cannot be updated, that faults before memory is changed. */
+    virtual_address_t slice_address = cpu_stack_address(cpu, character.word_count);
+    if (!cpu_store_value(cpu, slice_address, WRAP_AT_16_BITS, value.words, value.word_count, value.tag, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
+
+    bool written;
+    bool was_last;
+    if (is_string) {
+        written = write_character(cpu, &characters, 0, (uint8_t)(character.words[0] & 0xFFu), &trap);
+        skip_characters(&characters, 1);
+        character_slice_to_words(&characters, value.words);
+        was_last = characters.length == 0;
+    } else {
+        virtual_address_t address = digits.base_address;
+        word_t memory_word;
+        word_t mask;
+        bcd_slice_put_digit(&digits, character.words[0] & 0xFu, &memory_word, &mask);
+        written = cpu_store_masked_words(cpu, address, WRAP_AT_24_BITS, &memory_word, &mask, 1, &trap);
+        bcd_slice_to_words(&digits, value.words);
+        was_last = digits.length == 0;
+    }
+    if (!written || !pop_and_store_result(cpu, character.word_count, &value, &trap)) {
+        return isa_take_trap(cpu, trap);
+    }
     cpu_set_psw_flag(cpu, PSW_ZERO, was_last);
     return STEP_CONTINUE;
 }
@@ -3698,6 +3769,7 @@ void isa_initialize(void)
     opcode_table[OPCODE_MOVCRAP] = execute_move_characters;
     opcode_table[OPCODE_FILL] = execute_fill;
     opcode_table[OPCODE_GETC] = execute_get_character;
+    opcode_table[OPCODE_PUTC] = execute_put_character;
 
     opcode_table[OPCODE_CPY] = execute_copy;
     opcode_table[OPCODE_DLT] = execute_delete;

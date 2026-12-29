@@ -42,6 +42,10 @@ unsigned bcd_slice_memory_words(const bcd_slice_t *slice);
    the slice's base word, which is not checked. The sign stays with the rest. */
 unsigned bcd_slice_take_digit(bcd_slice_t *slice, word_t base_word);
 
+/* Remove the first digit from a slice that is not empty, to write `digit` there: gets
+   the bits to replace in the slice's base word, as decimal_pack() does. */
+void bcd_slice_put_digit(bcd_slice_t *slice, unsigned digit, word_t *base_word, word_t *mask);
+
 /* Room for the exact product of two 31-digit numbers. */
 #define DECIMAL_DIGITS (2 * BCD_SLICE_MAXIMUM_DIGITS)
 

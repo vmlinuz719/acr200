@@ -1,5 +1,5 @@
 """
-Tests for packed BCD slices: MKPS (61), MOVC (62), MOVCLA (63), MOVCLAP (64), MOVCRA (65), MOVCRAP (66), FILL (67), GETC (68), CVTD (CF), LD type 6, and CMP, TST, CVTW, CVTL,
+Tests for packed BCD slices: MKPS (61), MOVC (62), MOVCLA (63), MOVCLAP (64), MOVCRA (65), MOVCRAP (66), FILL (67), GETC (68), PUTC (69), CVTD (CF), LD type 6, and CMP, TST, CVTW, CVTL,
 ADD, SUB, MUL, DIV and RMD on slices.
 
 Most cases deposit numbers in memory and slices on the stack, run one
@@ -20,6 +20,7 @@ OPCODE_MOVE_RIGHT = 0x65
 OPCODE_MOVE_RIGHT_PAD = 0x66
 OPCODE_FILL = 0x67
 OPCODE_GET = 0x68
+OPCODE_PUT = 0x69
 OPCODE_COPY = 0x80
 OPCODE_TEST = 0x86
 OPCODE_COMPARE = 0x8F
@@ -293,6 +294,40 @@ def get_cases():
                               [bcd_slice(SOURCE + (base_digit + 1) // 4, (base_digit + 1) % 4, 1), word(7)],
                               (1, 0, 1, 1),
                               areas={SOURCE: operand.image()}))
+    return cases
+
+
+def put_cases():
+    """PUTC: the first digit is replaced, nothing else, and the slice starts at the next one."""
+    cases = []
+    for base_digit in range(4):
+        for length in (1, 2, 3, 4, 5, 31):
+            for address in (DESTINATION, 0x1FFFF):
+                for position in range(length):
+                    for others, value in ((0, position % 10), (1, 0xFFF0 | 9 - position % 10)):
+                        def slice_from(first):
+                            digit = base_digit + first
+                            return bcd_slice(address + digit // 4, digit % 4, length - first)
+                        old = [0xF] * length + [0]  # neither the other digits nor the sign need be valid
+                        new = old[:position] + [value & 0xF] + old[position + 1:]
+                        before_image = area_image(old, base_digit)
+                        written = (base_digit + position) // 4
+                        after_image = [(number, TAG_WORD if index == written else FILLER_TAG)
+                                       for index, (number, _) in enumerate(area_image(new, base_digit))]
+                        before = slice_from(position)
+                        before.words[1] |= 0x8000
+                        cases.append(Case(f"PUTC of {value:X} at digit {position} of {length}/{base_digit}", OPCODE_PUT,
+                                          [BELOW, before, word(value)], [BELOW, slice_from(position + 1)],
+                                          (others, int(position == length - 1), others, others),
+                                          areas={address: before_image}, areas_after={address: after_image},
+                                          psw=PSW_SUPERVISOR | (PSW_FLAGS if others else 0)))
+    number = Operand(12, 2)
+    for value in range(0xA, 0x10):
+        cases.append(Case(f"PUTC of digit {value:X}", OPCODE_PUT, [BELOW, number.slice_at(DESTINATION), word(value)],
+                          areas={DESTINATION: number.image()}, trap=TRAP_INVALID_DECIMAL, fault_address=STACK_END - 5))
+    for value in (1, 0xF):  # no room is reported before a bad digit
+        cases.append(Case(f"PUTC of {value:X} to no digits", OPCODE_PUT, [BELOW, bcd_slice(DESTINATION, 1, 0), word(value)],
+                          areas={DESTINATION: number.image()}, trap=TRAP_SLICE_BOUNDS, fault_address=STACK_END - 4))
     return cases
 
 
@@ -581,7 +616,7 @@ def main():
     binary = binary_from_arguments()
     report = Report("decimal")
     cases = (value_cases() + make_slice_cases() + type_error_cases() + invalid_number_cases() + memory_cases()
-             + load_cases() + fill_cases() + get_cases())
+             + load_cases() + fill_cases() + get_cases() + put_cases())
     for case, result in zip(cases, run_cases(binary, [case.commands for case in cases])):
         problems = case.problems(result)
         report.check(case.name, not problems, "; ".join(problems))

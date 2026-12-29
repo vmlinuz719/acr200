@@ -237,8 +237,9 @@ A character slice points to a string of 8-bit characters in memory:
 - [MKCS](#mkcs) makes a slice, [MOVC](#movc), [MOVCLA](#movcla),
   [MOVCLAP](#movclap), [MOVCRA](#movcra) and [MOVCRAP](#movcrap) copy a
   string, [ADD](#add) appends one to another, [FILL](#fill) fills one,
-  [CMP](#cmp) compares two and
-  [GETC](#getc) takes one character at a time.
+  [CMP](#cmp) compares two, and
+  [GETC](#getc) and [PUTC](#putc) read and
+  write one character at a time.
 - A slice is a pointer: copying it with CPY does not copy the string.
 
 ### Packed BCD slices
@@ -685,8 +686,8 @@ above its priority):
 | 9 | 2057 | Call gate not present, or not callable by CALLF | The gate entry |
 | 10 | 2058 | Floating-point exception (unmasked) | The destination operand (the addend for FMAD); for an instruction with one operand, that operand |
 | 11 | 2059 | Integer or BCD divide by zero (DIV, RMD) | The divisor on the stack (for BCD, its slice) |
-| 12 | 2060 | Invalid decimal digit or sign | The word holding the bad nibble (for the padding of MOVCLAP, MOVCRAP and FILL, on the stack) |
-| 13 | 2061 | Slice length out of range (MKCS, MKPS); source longer than the destination (MOVC); empty slice (GETC) | The length operand; for MOVC the source slice on the stack; for GETC the slice on the stack |
+| 12 | 2060 | Invalid decimal digit or sign | The word holding the bad nibble (for the padding of MOVCLAP, MOVCRAP and FILL, and the digit of PUTC, on the stack) |
+| 13 | 2061 | Slice length out of range (MKCS, MKPS); source longer than the destination (MOVC); empty slice (GETC, PUTC) | The length operand; for MOVC the source slice on the stack; for GETC and PUTC the slice on the stack |
 
 ### Double faults
 
@@ -781,6 +782,7 @@ instruction trap.
 | `66` | MOVCRAP | | Pop a padding character or digit, then MOVCRA and pad the rest of the destination |
 | `67` | FILL | | Pop a character or digit and fill the string or BCD number the slice below points to with it |
 | `68` | GETC | | Push the first character or digit the top slice points to, and move the slice past it; Z if it was the last |
+| `69` | PUTC | | Pop a character or digit, write it over the first one the slice below points to, and move the slice past it; Z if it was the last |
 | `80` | CPY | | Push a copy of the top item |
 | `81` | DLT | | Delete the top item |
 | `82` | INC | | Add 1 to the top item |
@@ -1328,7 +1330,9 @@ at the second character of a word, a program builds the slice's three words
 in memory and loads them with LDCS, which ignores their tags. [MOVC](#movc),
 [MOVCLA](#movcla), [MOVCLAP](#movclap), [MOVCRA](#movcra) and
 [MOVCRAP](#movcrap) copy a string, [ADD](#add) appends one, [FILL](#fill) fills one, [CMP](#cmp)
-compares two and [GETC](#getc) takes one character at a time. Other arithmetic, logic, conversions and TST give a type error.
+compares two, and [GETC](#getc) and [PUTC](#putc) read and
+write one character at a time. Other arithmetic, logic, conversions and TST
+give a type error.
 
 ### MOVC
 
@@ -1580,6 +1584,34 @@ C1 F0 00 00 0F  A2        LDCL 000FF000, POPX        ISEL:IX = the registers
 53 76                     BNEQ -10                   back to LDW
 ```
 
+### PUTC
+
+PUTC (`69`, Put Character) is the inverse of [GETC](#getc). It pops a word, the
+character or digit, and writes it over the first character or digit of the
+slice below, a [character slice](#character-slices) or a
+[BCD slice](#packed-bcd-slices). It then changes that slice to start at the next
+one, with a length 1 less. Z is set if it was the last one, so that the slice is
+now empty, and cleared if not. N, V and C are not changed.
+
+- The top item must be a word, and the item below it one of those slices.
+  Anything else is a type error.
+- A character is the word's low byte (bits 8-15) and a digit its low 4 bits (bits
+  12-15). The other bits are ignored.
+- If the slice's length is 0, there is no room, and trap 13 is raised with the
+  address of the slice on the stack.
+- The slice's reserved bits become 0.
+- **BCD slices**: digits are written from the most significant. The sign is
+  neither written nor checked, so the program has to provide one, for example
+  with [FILL](#fill).
+  - A digit above 9 raises trap 12 with the address of the popped word on the
+    stack.
+- Only that character or digit changes in memory. The word it is in becomes tag 0,
+  and is updated atomically.
+- On any trap memory, the stack and the flags are unchanged.
+
+For example, with `0061` on top of a slice of the string `xyz`, PUTC changes the
+string to `ayz` and leaves a slice of `yz`, with Z clear.
+
 ### Packed BCD instructions
 
 These work on the numbers that [BCD slices](#packed-bcd-slices) point to.
@@ -1598,6 +1630,7 @@ The stack is shown top item first:
 | MOVCRAP (`66`) | *padding*, *source*, *destination* → *destination* | The same, with the remaining digits replaced by a padding digit; see [MOVCRAP](#movcrap) |
 | FILL (`67`) | *padding*, *destination* → *destination* | Replace every digit with the padding digit and make the sign plus; see [FILL](#fill) |
 | GETC (`68`) | *slice* → *digit*, *slice* | Push the first digit as a word and move the slice past it; Z if it was the last; see [GETC](#getc) |
+| PUTC (`69`) | *digit*, *slice* → *slice* | Write the digit over the first one and move the slice past it; see [PUTC](#putc) |
 | CMP | *source*, *destination* → (nothing) | Compare the numbers |
 | TST | *slice* → (nothing) | Compare the number with zero |
 
@@ -1624,7 +1657,7 @@ The stack is shown top item first:
 - On any trap, memory, the stack and the flags are unchanged.
 - Every other arithmetic, logic or conversion instruction gives a type
   error on a BCD slice, and so does an integer or float paired with one,
-  except in CVTD and as the padding of MOVCLAP, MOVCRAP and FILL.
+  except in CVTD and PUTC and as the padding of MOVCLAP, MOVCRAP and FILL.
 
 CPY, DLT, CPYP, DLTP, SWP and ST handle the slice itself like any other
 value, and LD type 6 loads one. MKPS always makes base digit 0; for another
@@ -1910,7 +1943,7 @@ unchanged.
   - compare-and-swap
   - unsigned division (DIV and RMD are signed)
   - working on the characters of a character slice, other than CMP, ADD,
-    the moves, FILL and GETC
+    the moves, FILL, GETC and PUTC
 - Starting secondary CPUs; inter-processor interrupts.
 - Hardware multitasking.
 - Recovering a double-faulted CPU.
