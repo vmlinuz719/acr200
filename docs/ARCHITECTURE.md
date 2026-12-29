@@ -743,10 +743,58 @@ multiprocessor models another CPU will be able to recover it.
   priority becomes the interrupt's level until the handler returns.
 - Interrupts are taken between instructions, and also part way through a
   [long instruction](#long-instructions).
+- Taking an interrupt **acknowledges** it: the device's request is removed, and
+  only one CPU gets it. There is no acknowledge instruction and nothing to write
+  at the end of a handler; see [below](#servicing-a-device).
 - Each CPU has its own interrupt stack (ISSEL:ISP).
 - The atomic primitive for multiprocessor synchronisation is
   **compare-and-swap** on a word and its tag; its instruction is **not yet
   defined**.
+
+### Servicing a device
+
+Taking an interrupt removes the device's request, but not the reason for it. The
+handler removes that through the device's registers:
+
+| Device | Reason for the interrupt | Removed by |
+|---|---|---|
+| Terminal input | READY in register 0 | Reading the character from register 1 |
+| Terminal output | READY in register 2 | Writing a character to register 3; READY returns, with a new request, once it is sent |
+| Clock | TICK in register 0 | Writing 1 to TICK; the same write sets RUN and INTERRUPT_ENABLE, so it must keep them |
+| Disk | DONE in register 0 | Starting another command |
+
+Clearing the device's INTERRUPT_ENABLE also stops its requests, and withdraws
+one that no CPU has taken yet. So does removing the reason.
+
+If the reason is still there when the handler returns, the interrupt is **not**
+taken again at once. A device decides whether to request one only at certain
+times:
+
+- **Terminal**: when a character arrives while input READY is clear, when output
+  READY returns, when register 1 is read, when register 0 or 2 is written, and
+  when register 3 is written while output READY is set. A character that
+  arrives while input READY is set is lost and requests nothing, so a handler
+  that does not read the character can leave input stuck.
+- **Clock**: on every tick, even if TICK is still set, and when register 0 is
+  written.
+- **Disk**: when a transfer finishes, and when register 0 is written. DONE stays
+  set after the interrupt, so writing INTERRUPT_ENABLE without a command requests
+  another one.
+
+A device has at most one request at a time. Terminal input and output share it,
+and the vector, so a handler for both reads both status registers to see which
+side is READY. With both interrupts enabled:
+
+- If both sides become READY before the interrupt is taken, there is one
+  interrupt.
+- If one becomes READY while the handler is servicing the other, there is a new
+  request. It is taken once the handler returns, unless the handler services
+  that side too, which withdraws it.
+- A handler may service only one side: the register access that does so also
+  requests an interrupt for the other side if that is READY.
+- With several CPUs, another CPU whose priority is lower than the terminal's
+  level can take the new request before the first handler returns. It may then
+  find neither side READY, and should just return.
 
 ## 10. Instruction set
 
