@@ -3,6 +3,7 @@
 /acr200
 /hello.bin
 /hello_irq.bin
+/append.bin
 
 # Local design notes, not published
 /instructions_1.txt
