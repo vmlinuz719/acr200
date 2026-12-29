@@ -1567,7 +1567,7 @@ static cpu_step_result_t character_compare_instruction(cpu_t *cpu, const stack_v
  * destination slice (the next item) points to, then pops the source slice.
  * The slices must be of the same type. A source longer than the destination
  * raises trap 13 with the address of the source slice. The source and
- * destination may overlap. Flags are not changed.
+ * destination may overlap. MOVC does not change the flags.
  *
  * MOVCLA is the same, except that a source longer than the destination does
  * not trap: only what fits is copied. The digits of BCD numbers are aligned
@@ -1580,13 +1580,25 @@ static cpu_step_result_t character_compare_instruction(cpu_t *cpu, const stack_v
  * MOVCRA is MOVCLA aligned at the right: the last characters or digits of the
  * source, as many as fit, go to the end of the destination. MOVCRAP pads what
  * is before them, with the same operands as MOVCLAP.
+ *
+ * These four set Z if what was copied, not counting padding, fills the
+ * destination, and V if part of the source was cut off; otherwise they clear
+ * them. N and C are not changed, and on a trap no flag is.
  */
 
 typedef enum {
     MOVE_WHOLE,         /* MOVC: trap if the source does not fit */
     MOVE_LEFT_ALIGNED,  /* MOVCLA, MOVCLAP */
     MOVE_RIGHT_ALIGNED, /* MOVCRA, MOVCRAP */
+    MOVE_ONLY_PADDING,  /* FILL: the source is empty, and the flags are not changed */
 } move_alignment_t;
+
+/* The flags of MOVCLA, MOVCLAP, MOVCRA and MOVCRAP, from the lengths of the slices. */
+static void set_move_flags(cpu_t *cpu, unsigned source_length, unsigned destination_length)
+{
+    cpu_set_psw_flag(cpu, PSW_ZERO, source_length >= destination_length);
+    cpu_set_psw_flag(cpu, PSW_OVERFLOW, source_length > destination_length);
+}
 
 /* Trap 13, blaming the slice that starts `offset` words above SP. */
 static cpu_step_result_t raise_slice_bounds(cpu_t *cpu, unsigned offset)
@@ -1634,7 +1646,8 @@ static cpu_step_result_t character_move_instruction(cpu_t *cpu, const stack_valu
 {
     character_slice_t source_slice = character_slice_from_words(source->words);
     character_slice_t destination_slice = character_slice_from_words(destination->words);
-    unsigned length = source_slice.length;
+    unsigned source_length = source_slice.length;
+    unsigned length = source_length;
     if (length > destination_slice.length) {
         if (alignment == MOVE_WHOLE) {
             return raise_slice_bounds(cpu, resumed ? 1 : 0); /* the source is below the restart index */
@@ -1679,6 +1692,9 @@ static cpu_step_result_t character_move_instruction(cpu_t *cpu, const stack_valu
 
     unsigned words_to_pop = (resumed ? 1 : 0) + (padding != NULL ? padding->word_count : 0) + source->word_count;
     cpu->stack_pointer = (word_t)(cpu->stack_pointer + words_to_pop);
+    if (alignment == MOVE_LEFT_ALIGNED || alignment == MOVE_RIGHT_ALIGNED) {
+        set_move_flags(cpu, source_length, whole_destination.length);
+    }
     cpu_set_psw_flag(cpu, PSW_IN_PROGRESS, false);
     return STEP_CONTINUE;
 }
@@ -1778,6 +1794,7 @@ static cpu_step_result_t decimal_move_part_instruction(cpu_t *cpu, const stack_v
     }
     unsigned words_to_pop = (padding != NULL ? padding->word_count : 0) + source->word_count;
     cpu->stack_pointer = (word_t)(cpu->stack_pointer + words_to_pop);
+    set_move_flags(cpu, source_slice.length, destination_slice.length);
     return STEP_CONTINUE;
 }
 
@@ -1860,7 +1877,7 @@ static cpu_step_result_t execute_fill(cpu_t *cpu, uint8_t opcode)
     if (destination.tag == TAG_CHARACTER_SLICE) {
         /* MOVCLAP from an empty string, which takes no room on the stack. */
         const stack_value_t no_source = { .words = { 0 }, .word_count = 0, .tag = TAG_CHARACTER_SLICE };
-        return character_move_instruction(cpu, &padding, &no_source, &destination, MOVE_LEFT_ALIGNED, resumed,
+        return character_move_instruction(cpu, &padding, &no_source, &destination, MOVE_ONLY_PADDING, resumed,
                                           first_index);
     }
     if (destination.tag == TAG_BCD_SLICE) {

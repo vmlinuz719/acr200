@@ -774,7 +774,7 @@ instruction trap.
 | `60` | MKCS | | Pop a length and a pointer and push a character slice |
 | `61` | MKPS | | Pop a length and a pointer and push a signed packed BCD slice |
 | `62` | MOVC | | Copy the string or BCD number the top slice points to over that of the slice below |
-| `63` | MOVCLA | | MOVC of as much as fits; BCD digits are left-aligned |
+| `63` | MOVCLA | | MOVC of as much as fits; BCD digits are left-aligned. This and `64`-`66` set Z if what is copied fills the destination, V if the source is cut off |
 | `64` | MOVCLAP | | Pop a padding character or digit, then MOVCLA and pad the rest of the destination |
 | `65` | MOVCRA | | MOVC of as much of the end of the source as fits, right-aligned |
 | `66` | MOVCRAP | | Pop a padding character or digit, then MOVCRA and pad the rest of the destination |
@@ -1376,12 +1376,21 @@ C0 02 00  C0 00 05  60    LDCW 0200, LDCW 5, MKCS    source slice
 
 ### MOVCLA
 
-MOVCLA (`63`, Move Characters Left-Aligned) is [MOVC](#movc) with two
+MOVCLA (`63`, Move Characters Left-Aligned) is [MOVC](#movc) with three
 differences: a source longer than the destination is cut short instead of
-raising trap 13, and BCD digits are aligned at the left. The operands, type
-errors, overlap, flags and what is left on the stack are the same. Nothing
-reports that the source was cut short: a program that needs to know compares
-the lengths.
+raising trap 13, BCD digits are aligned at the left, and it sets flags. The
+operands, type errors, overlap and what is left on the stack are the same.
+
+- **Flags**, which MOVCLAP, MOVCRA and MOVCRAP set in the same way:
+  - Z: the characters or digits copied fill the whole destination. Padding does
+    not count. So Z is clear if the source is shorter than the destination.
+  - V: some characters or digits of the source were cut off, because it is
+    longer than the destination. Z is then set too.
+  - N and C are not changed, so the signed branches mean nothing here: use
+    BEQL, BNEQ, BVS and BVC.
+  - Only the lengths matter, not the characters or digits: V is set even if all
+    the digits cut off are 0.
+  - On a trap, or while an interrupted move is not finished, no flag is changed.
 
 - **Character slices**: as many characters are copied as fit, starting with
   the first. Source characters that do not fit are not read. This is a
@@ -1449,10 +1458,10 @@ MOVCRA (`65`, Move Characters Right-Aligned) is [MOVCLA](#movcla) aligned at
 the right: the last character or digit of the source goes to the last of the
 destination, the one before it to the one before, and so on, until either
 runs out. The operands, type errors, overlap, flags and what is left on the
-stack are the same.
+stack are as for MOVCLA.
 
 - If the source is longer, its **first** characters or digits are the ones
-  left out. Nothing reports this.
+  left out, and V is set.
 - If the destination is longer, its first characters or digits are left
   alone.
 - **Character slices**: characters that do not take part are neither read nor
@@ -1596,8 +1605,8 @@ The stack is shown top item first:
   trap 13. Flags are not changed.
 - **Results** of arithmetic and CVTD that do not fit the destination's length keep their low
   digits and set V. N and Z come from the number stored; C is cleared. The
-  moves (MOVC, MOVCLA, MOVCLAP, MOVCRA, MOVCRAP) and FILL do not change the
-  flags.
+  moves MOVCLA, MOVCLAP, MOVCRA and MOVCRAP set Z and V from the lengths; see
+  [MOVCLA](#movcla). MOVC and FILL do not change the flags.
 - **DIV** truncates toward zero and **RMD** takes the dividend's sign, as
   for integers. A zero divisor raises trap 11.
 - **CVTW and CVTL** keep the low 16 or 32 bits and set V if the number does

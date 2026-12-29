@@ -269,6 +269,14 @@ def characters_written(name, source, destination_length, backward=False):
     return pairs + (padding if name in PADDED else [])
 
 
+def move_flags(name, destination_length, source_length, psw):
+    """(N, Z, V, C) after a move that started with `psw`. MOVC and FILL do not change them."""
+    negative, zero, overflow, carry = (psw >> bit & 1 for bit in (3, 2, 1, 0))
+    if name not in ("MOVC", "FILL"):
+        zero, overflow = int(source_length >= destination_length), int(source_length > destination_length)
+    return negative, zero, overflow, carry
+
+
 def move_case(name, destination, source, destination_base=0, source_base=0, addresses=(AREA, OTHER_AREA),
               resume_at=None, stops_at=None, **options):
     """The move `name` between two areas; `resume_at` and `stops_at` as in compare_case()."""
@@ -289,7 +297,11 @@ def move_case(name, destination, source, destination_base=0, source_base=0, addr
     if stops_at is not None or "trap" not in options:
         options.update(areas_after={addresses[0]: moved_image(areas[addresses[0]],
                                                               destination_base, written)})
-    psw = options.pop("psw", PSW_SUPERVISOR | PSW_FLAGS)
+    # Without a given PSW, about half the cases start with the flags clear.
+    default_flags = PSW_FLAGS if (len(destination) + destination_base + (resume_at or 0)) % 2 else 0
+    psw = options.pop("psw", PSW_SUPERVISOR | default_flags)
+    if "trap" not in options:
+        options.update(flags=move_flags(name, len(destination), len(source), psw))
     in_progress = stops_at is not None
     if resume_at is not None:
         operands.append(word(resume_at))
@@ -319,6 +331,7 @@ def overlapping_move_case(name, source_offset, destination_offset, length, resum
     return Case(f"{name} {source_length} to {length} characters, {source_offset} to {destination_offset} from {resume_at}",
                 MOVES[name],
                 [BELOW] + slices + padding + ([] if resume_at is None else [word(resume_at)]), [BELOW, slices[0]],
+                move_flags(name, length, source_length, PSW_FLAGS),
                 areas={AREA: image}, areas_after={AREA: moved_image(image, destination_offset, written)},
                 psw=PSW_SUPERVISOR | PSW_FLAGS | (0 if resume_at is None else PSW_IN_PROGRESS))
 
@@ -555,7 +568,8 @@ def check_move_after_page_faults(binary, report, name):
         result = run_commands(binary, commands)
         got = (result.trap, result.stopped_at, result.registers["sp"], result.flags(),
                result.words(fault_count, fault_count)[0][0], result.words(final, STACK_END - 1))
-        want = (None, code_location(PROGRAM_ADDRESS + 1, 0), final, (1, 1, 1, 1), faults,
+        want = (None, code_location(PROGRAM_ADDRESS + 1, 0), final,
+                move_flags(name, len(text), source_length, PSW_FLAGS), faults,
                 stack_image([BELOW, slices[0]]))
         moved = [value for value, _ in result.words(destination, destination + len(text) // 2 - 1)]
         report.check(f"{name} retried after page faults, {title}", got == want

@@ -188,6 +188,11 @@ def move_case(destination, source):
                 areas_after={DESTINATION: destination.image_after(source.number)})
 
 
+def move_part_flags(destination, source, psw):
+    """(N, Z, V, C): Z if the digits copied fill the destination, V if some were cut off; N and C are kept."""
+    return (psw >> 3 & 1, int(source.length >= destination.length), int(source.length > destination.length), psw & 1)
+
+
 def move_left_case(destination, source, padding=None):
     """
     MOVCLA: the first digits are replaced, the others kept, and the sign copied, unless the
@@ -195,6 +200,7 @@ def move_left_case(destination, source, padding=None):
     """
     slices = [operand.slice_at(address) for operand, address in ((destination, DESTINATION), (source, SOURCE))]
     count = min(source.length, destination.length)
+    psw = PSW_SUPERVISOR | (PSW_FLAGS if (source.length + destination.base_digit) % 2 else 0)
     nibbles = source.nibbles[:count] + destination.nibbles[count:-1]
     if padding is not None:
         nibbles[count:] = [padding & 0xF] * (destination.length - count)
@@ -202,7 +208,8 @@ def move_left_case(destination, source, padding=None):
     return Case(f"MOVCLA {source.nibbles} to {destination.nibbles}, padding {padding}",
                 OPCODE_MOVE_LEFT if padding is None else OPCODE_MOVE_PAD,
                 [BELOW] + slices + ([] if padding is None else [word(padding)]),
-                [BELOW, slices[0]], areas={SOURCE: source.image(), DESTINATION: destination.image()},
+                [BELOW, slices[0]], move_part_flags(destination, source, psw), psw=psw,
+                areas={SOURCE: source.image(), DESTINATION: destination.image()},
                 areas_after={DESTINATION: area_image(nibbles + [0xD if minus else 0xC], destination.base_digit, TAG_WORD)})
 
 
@@ -210,6 +217,7 @@ def move_right_case(destination, source, padding=None):
     """MOVCRA, or MOVCRAP with `padding`: as move_left_case(), but the last digits are replaced."""
     slices = [operand.slice_at(address) for operand, address in ((destination, DESTINATION), (source, SOURCE))]
     count = min(source.length, destination.length)
+    psw = PSW_SUPERVISOR | (PSW_FLAGS if (source.length + destination.base_digit) % 2 else 0)
     others = destination.nibbles[:destination.length - count]
     if padding is not None:
         others = [padding & 0xF] * len(others)
@@ -218,7 +226,8 @@ def move_right_case(destination, source, padding=None):
     return Case(f"MOVCRA {source.nibbles} to {destination.nibbles}, padding {padding}",
                 OPCODE_MOVE_RIGHT if padding is None else OPCODE_MOVE_RIGHT_PAD,
                 [BELOW] + slices + ([] if padding is None else [word(padding)]),
-                [BELOW, slices[0]], areas={SOURCE: source.image(), DESTINATION: destination.image()},
+                [BELOW, slices[0]], move_part_flags(destination, source, psw), psw=psw,
+                areas={SOURCE: source.image(), DESTINATION: destination.image()},
                 areas_after={DESTINATION: area_image(nibbles + [0xD if minus else 0xC], destination.base_digit, TAG_WORD)})
 
 
@@ -493,11 +502,11 @@ def memory_cases():
                       areas_after={SOURCE: [(0x1012, TAG_WORD), (0x3D57, TAG_WORD)] + low.image()[2:]}))
     # MOVCRA to 2 digits that start at digit 1 of the same word: 23, then the sign.
     cases.append(Case("MOVCRA to an overlapping number", OPCODE_MOVE_RIGHT, [bcd_slice(SOURCE, 1, 2), low.slice_at(SOURCE)],
-                      [bcd_slice(SOURCE, 1, 2)], areas={SOURCE: low.image()},
+                      [bcd_slice(SOURCE, 1, 2)], flags=(1, 1, 1, 1), areas={SOURCE: low.image()},
                       areas_after={SOURCE: [(0x123D, TAG_WORD)] + low.image()[1:]}))
     # The same with MOVCLA: the fourth digit, 7 of the filler, is left alone.
     cases.append(Case("MOVCLA to an overlapping number", OPCODE_MOVE_LEFT, [bcd_slice(SOURCE, 1, 4), low.slice_at(SOURCE)],
-                      [bcd_slice(SOURCE, 1, 4)], areas={SOURCE: low.image()},
+                      [bcd_slice(SOURCE, 1, 4)], flags=(1, 0, 0, 1), areas={SOURCE: low.image()},
                       areas_after={SOURCE: [(0x1123, TAG_WORD), (0x7D57, TAG_WORD)] + low.image()[2:]}))
 
     # The slice is an ordinary stack value: copy it, and store it with its tags.
