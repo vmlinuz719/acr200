@@ -236,7 +236,8 @@ A character slice points to a string of 8-bit characters in memory:
   lost.
 - [MKCS](#mkcs) makes a slice, [MOVC](#movc), [MOVCLA](#movcla),
   [MOVCLAP](#movclap), [MOVCRA](#movcra) and [MOVCRAP](#movcrap) copy a
-  string, [FILL](#fill) fills one, [CMP](#cmp) compares two and
+  string, [ADD](#add) appends one to another, [FILL](#fill) fills one,
+  [CMP](#cmp) compares two and
   [GETC](#getc) takes one character at a time.
 - A slice is a pointer: copying it with CPY does not copy the string.
 
@@ -280,7 +281,7 @@ A BCD slice points to a signed packed decimal number in memory:
   shift or rotate is not combined with the value, so it may be either
   width.
 - A character slice combines only with another character slice, and only in
-  CMP and the moves (MOVC, MOVCLA, MOVCLAP, MOVCRA and MOVCRAP).
+  CMP, ADD and the moves (MOVC, MOVCLA, MOVCLAP, MOVCRA and MOVCRAP).
 - A BCD slice combines only with another BCD slice. CVTW, CVTL and CVTD
   convert between BCD and integers.
 - Mixing integers and floats is a type error; converting between them
@@ -641,7 +642,7 @@ stack.
 
 An instruction that can run for a long time does not hold off interrupts
 until it is done, and does not start again after a page fault. These are
-[CMP](#cmp), [MOVC](#movc), [MOVCLA](#movcla), [MOVCLAP](#movclap),
+[CMP](#cmp), [ADD](#add), [MOVC](#movc), [MOVCLA](#movcla), [MOVCLAP](#movclap),
 [MOVCRA](#movcra) and [MOVCRAP](#movcrap) of two strings, and [FILL](#fill)
 of a string. **PSW.IP** (in progress, bit 6) is set when it starts and
 cleared when it finishes.
@@ -790,7 +791,7 @@ instruction trap.
 | `87` | CPYP | | Push copies of the top two items, keeping their order |
 | `88` | DLTP | | Delete the top two items |
 | `89` | SWP | | Swap the top two items (they may differ in size; SP is unchanged) |
-| `8A` | ADD | | Pop the source and add it to the next item down |
+| `8A` | ADD | | Pop the source and add it to the next item down; for strings, append it |
 | `8B` | SUB | | Pop the source and subtract it from the next item down |
 | `8C` | AND | | Pop the source and AND it into the next item down |
 | `8D` | OR | | Pop the source and OR it into the next item down |
@@ -1326,8 +1327,8 @@ LDCS loads one. MKCS always makes base character 0; for a string that starts
 at the second character of a word, a program builds the slice's three words
 in memory and loads them with LDCS, which ignores their tags. [MOVC](#movc),
 [MOVCLA](#movcla), [MOVCLAP](#movclap), [MOVCRA](#movcra) and
-[MOVCRAP](#movcrap) copy a string, [FILL](#fill) fills one, [CMP](#cmp)
-compares two and [GETC](#getc) takes one character at a time. Arithmetic, logic, conversions and TST give a type error.
+[MOVCRAP](#movcrap) copy a string, [ADD](#add) appends one, [FILL](#fill) fills one, [CMP](#cmp)
+compares two and [GETC](#getc) takes one character at a time. Other arithmetic, logic, conversions and TST give a type error.
 
 ### MOVC
 
@@ -1646,7 +1647,7 @@ C0 00 01  CF              LDCW 1, CVTD
 The popped top item is the **source**, the next item down the
 **destination**. The result replaces the destination, keeps the
 destination's type, and SP moves up past the source. On any trap, including
-a type error, the stack is unchanged.
+a type error, the stack is unchanged, except for a restart index (below).
 
 - **Integers** (word, double word), at the destination's width (16 or 32
   bits). A word source is sign-extended into a double word destination; a
@@ -1657,6 +1658,22 @@ a type error, the stack is unchanged.
 - **Floats**: see [section 8](#8-floating-point).
 - **BCD slices**: see [packed BCD instructions](#packed-bcd-instructions),
   also for SUB, MUL, DIV, RMD, CMP and TST.
+- **Character slices**: ADD appends the source's string. It copies as many
+  characters as fit to the start of the destination, as [MOVCLA](#movcla)
+  does, pops the source slice, and makes the destination slice start after the
+  last character copied, with its length less by the number copied. The slice
+  left is the room that remains, so the next ADD carries on from there.
+  - The flags are MOVCLA's: Z if the destination is now full (the slice left
+    has length 0), V if part of the source was cut off. N and C are not changed.
+  - The destination slice's reserved bits become 0.
+  - This is a [long instruction](#long-instructions). The restart index is the
+    number of characters copied, and the slices do not change until all are. If
+    storing the new destination slice faults, the index says that everything has
+    been copied.
+  - With PSW.IP set, ADD pops that index and copies the rest. It is a type
+    error, which leaves the stack and IP unchanged, if the top item is not a
+    word or the two items below it are not character slices.
+  - SUB and the other arithmetic instructions do not take character slices.
 - An integer and a float together, or any other type, is a type error.
 
 ### SUB
@@ -1892,7 +1909,7 @@ unchanged.
   - loading SP, FP and SSEL directly
   - compare-and-swap
   - unsigned division (DIV and RMD are signed)
-  - working on the characters of a character slice, other than CMP,
+  - working on the characters of a character slice, other than CMP, ADD,
     the moves, FILL and GETC
 - Starting secondary CPUs; inter-processor interrupts.
 - Hardware multitasking.

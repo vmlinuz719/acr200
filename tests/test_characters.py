@@ -1,5 +1,5 @@
 """
-Tests for character slices: MKCS (60), LD type 5, CMP, MOVC (62), MOVCLA (63), MOVCLAP (64), MOVCRA (65),
+Tests for character slices: MKCS (60), LD type 5, CMP, ADD, MOVC (62), MOVCLA (63), MOVCLAP (64), MOVCRA (65),
 MOVCRAP (66) and FILL (67) (and resuming them, with PSW.IP set), GETC (68), and the instructions that handle a
 slice as a stack value or reject it. The moves, FILL and GETC of BCD slices are in test_decimal.py.
 """
@@ -19,7 +19,7 @@ OPCODE_MOVE_RIGHT_PAD = 0x66
 OPCODE_FILL = 0x67
 OPCODE_GET = 0x68
 MOVES = {"MOVC": OPCODE_MOVE, "MOVCLA": OPCODE_MOVE_LEFT, "MOVCLAP": OPCODE_MOVE_PAD,
-         "MOVCRA": OPCODE_MOVE_RIGHT, "MOVCRAP": OPCODE_MOVE_RIGHT_PAD}
+         "MOVCRA": OPCODE_MOVE_RIGHT, "MOVCRAP": OPCODE_MOVE_RIGHT_PAD, "ADD": 0x8A}  # ADD: MOVCLA, then advance
 OPCODES = {**MOVES, "FILL": OPCODE_FILL}  # FILL is tested as a move of b"", without a source slice
 PADDED = ("MOVCLAP", "MOVCRAP", "FILL")
 RIGHT_ALIGNED = ("MOVCRA", "MOVCRAP")
@@ -41,6 +41,16 @@ BCD_SLICE = Value(6, [0, 0])
 
 def character_slice(address, length, base_character=0):
     return Value(TAG_CHARACTER_SLICE, [address & 0xFFFF, base_character << 9 | address >> 16, length])
+
+
+def slice_after(name, destination, source_length):
+    """The destination slice a move leaves: unchanged, but for ADD past what was copied, with no reserved bits."""
+    if name != "ADD":
+        return destination
+    address = destination.words[0] | (destination.words[1] & 0xFF) << 16
+    base, length = destination.words[1] >> 9 & 1, destination.words[2]
+    copied = min(length, source_length)
+    return character_slice((address + (base + copied) // 2) & 0xFFFFFF, length - copied, (base + copied) % 2)
 
 
 def make_slice_cases():
@@ -99,10 +109,10 @@ def stack_value_cases():
     # INC, DEC, COM, NEG, TST and the conversions
     for opcode in [*range(0x82, 0x87), *range(0xC8, 0xD0)]:
         cases.append(Case(f"{opcode:X} on a slice", opcode, [BELOW, value], trap=TRAP_TYPE_ERROR))
-    # Two-operand arithmetic, logic, CMP and shifts; CMP takes two slices
+    # Two-operand arithmetic, logic, CMP and shifts; CMP and ADD take two slices
     for opcode in [*range(0x8A, 0x91), *range(0x92, 0x98)]:
         pairs = [[value, value], [value, word(1)], [word(1), value], [value, Value(6, [0, 0])], [Value(6, [0, 0]), value]]
-        for operands in pairs[1:] if opcode == OPCODE_COMPARE else pairs:
+        for operands in pairs[1:] if opcode in (OPCODE_COMPARE, MOVES["ADD"]) else pairs:
             cases.append(Case(f"{opcode:X} on {operands}", opcode, operands, trap=TRAP_TYPE_ERROR))
     return cases
 
@@ -293,7 +303,7 @@ def move_case(name, destination, source, destination_base=0, source_base=0, addr
     if stops_at is not None:
         options.update(after=operands + [word(stops_at)])
     elif "trap" not in options:
-        options.update(after=[BELOW, values[0]])
+        options.update(after=[BELOW, slice_after(name, values[0], len(source))])
     if stops_at is not None or "trap" not in options:
         options.update(areas_after={addresses[0]: moved_image(areas[addresses[0]],
                                                               destination_base, written)})
@@ -330,7 +340,7 @@ def overlapping_move_case(name, source_offset, destination_offset, length, resum
               character_slice(AREA + source_offset // 2, source_length, source_offset % 2)]
     return Case(f"{name} {source_length} to {length} characters, {source_offset} to {destination_offset} from {resume_at}",
                 MOVES[name],
-                [BELOW] + slices + padding + ([] if resume_at is None else [word(resume_at)]), [BELOW, slices[0]],
+                [BELOW] + slices + padding + ([] if resume_at is None else [word(resume_at)]), [BELOW, slice_after(name, slices[0], source_length)],
                 move_flags(name, length, source_length, PSW_FLAGS),
                 areas={AREA: image}, areas_after={AREA: moved_image(image, destination_offset, written)},
                 psw=PSW_SUPERVISOR | PSW_FLAGS | (0 if resume_at is None else PSW_IN_PROGRESS))
@@ -384,7 +394,7 @@ def move_cases(name):
     one, other = character_slice(AREA, 1), character_slice(OTHER_AREA, 1)
     for wrong in (word(1), double_word(1), float32(1.0), float64(1.0), BCD_SLICE, Value(9, [0])):
         for operands in ([one, wrong], [wrong, other], [wrong, wrong]):
-            if operands != [BCD_SLICE, BCD_SLICE]:
+            if operands != [BCD_SLICE, BCD_SLICE] and not (name == "ADD" and operands == [wrong, wrong]):
                 operands += [PADDING_WORD] if name in PADDED else []
                 cases.append(Case(f"{name} on {operands}", MOVES[name], operands, trap=TRAP_TYPE_ERROR))
         if name in PADDED and wrong.tag != TAG_WORD:
@@ -411,7 +421,7 @@ def move_cases(name):
             for resume_at in (None, 0, 2, 3, 4, 5):
                 cases.append(move_case(name, b"ABCDEFG", b"ab", addresses=addresses, trap=trap, fault_address=0x3100,
                                        resume_at=resume_at, stops_at=max(resume_at or 0, 4), setup=commands, **paged))
-        if name in ("MOVCLA", "MOVCLAP"):  # the part that does not fit is not read
+        if name in ("MOVCLA", "MOVCLAP", "ADD"):  # the part that does not fit is not read
             cases.append(move_case(name, b"ABCD", b"abcdef", addresses=addresses, setup=commands, **paged))
         cases.append(move_case(name, b"ABCD", b"abcd", addresses=addresses, setup=commands, **paged))
     before_edge = 0x2FFF  # page 2F is missing
@@ -523,6 +533,47 @@ def get_cases():
     return cases
 
 
+def append_cases():
+    """ADD when the new destination slice cannot be stored: all is copied, and the index says so."""
+    directory, table, present, read_only = 0x50, 0x51, 0x8000, 0x2000
+    setup = [f"d 0x{directory << 8:X} 0x{present | table:X}", f"d pdr 0x{directory:X}"]
+    setup += [f"d 0x{(table << 8) + page:X} 0x{present | page:X}" for page in (0x01, 0x30, 0x40, 0xFE)]
+    setup.append(f"d 0x{(table << 8) + 0xFF:X} 0x{present | read_only | 0xFF:X}")
+    cases = []
+    for source in (b"", b"abc", b"abcdefgh"):
+        for resume_at in (None, 0, 1, 5):
+            copied = min(len(source), 5)
+            areas = {AREA: string_image(b"ZZZZZ", 1), OTHER_AREA: string_image(source, 0)}
+            written = {index: source[index] for index in range(resume_at or 0, copied)}
+            # The destination slice starts the read-only page FF; the source slice and the index are in page FE.
+            operands = [word(number) for number in range(0x100 - 3)]
+            operands += [character_slice(AREA, 5, 1), character_slice(OTHER_AREA, len(source))]
+            cases.append(Case(f"ADD of {source} to a read-only slice from {resume_at}", MOVES["ADD"],
+                              operands + ([] if resume_at is None else [word(resume_at)]), operands + [word(copied)],
+                              trap=TRAP_READ_ONLY, fault_address=0xFF00, areas=areas,
+                              areas_after={AREA: moved_image(areas[AREA], 1, written)}, setup=setup,
+                              psw=PSW_SUPERVISOR | PSW_FLAGS | PSW_VIRTUAL_MEMORY
+                              | (0 if resume_at is None else PSW_IN_PROGRESS)))
+            cases[-1].in_progress = True
+    return cases
+
+
+def check_appending(binary, report):
+    """Strings added one after another, until they do not fit."""
+    buffer, strings = 0x3000, [b"Hello", b"", b", ", b"world", b"!!!!"]
+    program = push(word(buffer), word(14)) + [OPCODE_MAKE_SLICE]
+    commands = ["reset"]
+    for index, text in enumerate(strings):
+        commands += deposit_syllables(OTHER_AREA + 16 * index, text)
+        program += push(word(OTHER_AREA + 16 * index), word(len(text))) + [OPCODE_MAKE_SLICE, MOVES["ADD"]]
+    result = run_commands(binary, commands + deposit_syllables(PROGRAM_ADDRESS, program + [OPCODE_HALT])
+                          + [f"go 0x{PROGRAM_ADDRESS:X}", "e sp psw", f"e 0x{buffer:X}-0x{buffer + 7:X}", "e 0xFFFD-0xFFFF"])
+    got = b"".join(value.to_bytes(2, "big") for value, _ in result.words(buffer, buffer + 7))
+    report.check("adding strings", got == b"Hello, world!!\0\0" and result.flags() == (0, 1, 1, 0)
+                 and result.words(0xFFFD, 0xFFFF) == character_slice(buffer + 7, 0).memory_image()
+                 and result.registers["sp"] == 0xFFFD and result.trap is None, result.text[-500:])
+
+
 def check_move_after_page_faults(binary, report, name):
     """
     The move `name`, or FILL, over missing pages, with a handler that maps them; it moves a
@@ -543,7 +594,7 @@ def check_move_after_page_faults(binary, report, name):
                                        ("down over itself", source - 10, 2)):
         # MOVCLA: 7 source characters do not fit. MOVCLAP: the last 50 characters are padding.
         # MOVCRA: the 8 source characters before the text do not fit. MOVCRAP: the first 50 are padding.
-        source_length = len(text) + {"MOVC": 0, "MOVCLA": 7, "MOVCLAP": -50, "MOVCRA": 8, "MOVCRAP": -50,
+        source_length = len(text) + {"MOVC": 0, "MOVCLA": 7, "MOVCLAP": -50, "MOVCRA": 8, "MOVCRAP": -50, "ADD": 7,
                                      "FILL": -len(text)}[name]
         expected = text[:source_length]
         expected = (expected.rjust if name in RIGHT_ALIGNED else expected.ljust)(len(text), bytes([PADDING]))
@@ -570,7 +621,7 @@ def check_move_after_page_faults(binary, report, name):
                result.words(fault_count, fault_count)[0][0], result.words(final, STACK_END - 1))
         want = (None, code_location(PROGRAM_ADDRESS + 1, 0), final,
                 move_flags(name, len(text), source_length, PSW_FLAGS), faults,
-                stack_image([BELOW, slices[0]]))
+                stack_image([BELOW, slice_after(name, slices[0], source_length)]))
         moved = [value for value, _ in result.words(destination, destination + len(text) // 2 - 1)]
         report.check(f"{name} retried after page faults, {title}", got == want
                      and moved == syllables_to_words(expected),
@@ -783,7 +834,7 @@ def main():
     cases += resume_cases()
     for name in MOVES:
         cases += move_cases(name)
-    cases += fill_cases() + get_cases()
+    cases += fill_cases() + get_cases() + append_cases()
     for case, result in zip(cases, run_cases(binary, [case.commands for case in cases])):
         problems = case.problems(result)
         in_progress = getattr(case, "in_progress", False)
@@ -791,6 +842,7 @@ def main():
             problems.append(f"IP should be {int(in_progress)}")
         report.check(case.name, not problems, "; ".join(problems))
     check_get_loop(binary, report)
+    check_appending(binary, report)
     check_retry_after_page_faults(binary, report)
     for name in OPCODES:
         check_move_after_page_faults(binary, report, name)

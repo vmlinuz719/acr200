@@ -137,7 +137,7 @@ prints a summary line; `make test` fails if any case does. A single suite runs w
 | `test_loops.py` | SOBGTR and AOBLEQ: counters, displacements, flags, branching |
 | `test_conversions.py` | CVTW to CVTEF: truncation, saturation, rounding, exceptions, the floating-point trap |
 | `test_decimal.py` | Packed BCD slices: MKPS, MOVC, MOVCLA, MOVCLAP, MOVCRA, MOVCRAP, FILL, GETC, CVTD, LD, arithmetic, CMP, TST, CVTW and CVTL against Python integers, invalid digits, faults |
-| `test_characters.py` | Character slices: MKCS, LD, CMP, MOVC, MOVCLA, MOVCLAP, MOVCRA, MOVCRAP, FILL and GETC against Python byte strings, overlapping moves, stack instructions and ST on them, type errors, faults, resuming CMP, the moves and FILL after page faults and clock and disk interrupts |
+| `test_characters.py` | Character slices: MKCS, LD, CMP, ADD, MOVC, MOVCLA, MOVCLAP, MOVCRA, MOVCRAP, FILL and GETC against Python byte strings, overlapping moves, stack instructions and ST on them, type errors, faults, resuming CMP, the moves and FILL after page faults and clock and disk interrupts |
 | `test_fibonacci.py` | The example in `examples/fib.ini`, for n = 0 to 47 |
 | `test_collatz.py` | The example in `examples/collatz.ini`, for every n from 0 to 65535 |
 | `test_records.py` | SPLTR, MKR and MKIR: round trips, returning through a made record, type errors, privilege, faults |
@@ -201,7 +201,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
   time.
 - `go` resumes CPU 0 after a HLT; `step` runs one CPU in the console
   thread, with devices not running, except that TTY output appears at once.
-- A string CMP, move (`62`-`66`) or FILL looks for interrupts, from any
+- A string CMP, ADD, move (`62`-`66`) or FILL looks for interrupts, from any
   device, after every 64 characters. One that is interrupted and resumed
   counts as more than one instruction, and a breakpoint on it stops the CPU
   again when it resumes.

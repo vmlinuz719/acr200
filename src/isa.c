@@ -40,7 +40,8 @@
  *   87     CPYP    push copies of the top two stack items, keeping their order
  *   88     DLTP    delete the top two stack items
  *   89     SWP     swap the two top stack items
- *   8A     ADD     pop the top item and add it to the next one down
+ *   8A     ADD     pop the top item and add it to the next one down; strings: append (MOVCLA, and move the
+ *                  destination slice past what was copied)
  *   8B     SUB     pop the top item and subtract it from the next one down
  *   8C     AND     pop the top item and AND it into the next one down
  *   8D     OR      pop the top item and OR it into the next one down
@@ -727,8 +728,9 @@ static cpu_step_result_t execute_swap(cpu_t *cpu, uint8_t opcode)
  * word source with a word destination is narrowing, so a type error. Mixing
  * integers and floats is a type error. Floats: see float_arithmetic_instruction().
  * Two BCD slices: see decimal_arithmetic_instruction(). Two character
- * slices, CMP only: see character_compare_instruction(). With IP set, CMP
- * takes nothing but an interrupted comparison of those to resume.
+ * slices: CMP, see character_compare_instruction(), and ADD, which appends
+ * the source, see character_move_instruction(). With IP set, CMP and ADD take
+ * nothing but an interrupted instruction on those to resume.
  *
  * SUB subtracts the source from the destination. For integers, C is set
  * when there is no borrow (the destination is at least the source, as
@@ -1351,8 +1353,8 @@ static cpu_step_result_t execute_make_bcd_slice(cpu_t *cpu, uint8_t opcode)
 
 /* ---- Long instructions ------------------------------------------------------------
  *
- * CMP, the moves (62-66) and FILL (67) of character strings can run for a long
- * time, so they can stop part way through. IP is set while one runs. A page fault or an
+ * CMP, ADD, the moves (62-66) and FILL (67) of character strings can run for a
+ * long time, so they can stop part way through. IP is set while one runs. A page fault or an
  * interrupt saves the number of characters done, the restart index, on the
  * stack above the operands, and leaves IP set. The instruction continues from there when
  * it is executed again. `resumed` says that this is such a run: its restart
@@ -1590,10 +1592,11 @@ typedef enum {
     MOVE_WHOLE,         /* MOVC: trap if the source does not fit */
     MOVE_LEFT_ALIGNED,  /* MOVCLA, MOVCLAP */
     MOVE_RIGHT_ALIGNED, /* MOVCRA, MOVCRAP */
+    MOVE_APPEND,        /* ADD on character slices: MOVCLA, then move the destination slice past the copy */
     MOVE_ONLY_PADDING,  /* FILL: the source is empty, and the flags are not changed */
 } move_alignment_t;
 
-/* The flags of MOVCLA, MOVCLAP, MOVCRA and MOVCRAP, from the lengths of the slices. */
+/* The flags of MOVCLA, MOVCLAP, MOVCRA, MOVCRAP and ADD, from the lengths of the slices. */
 static void set_move_flags(cpu_t *cpu, unsigned source_length, unsigned destination_length)
 {
     cpu_set_psw_flag(cpu, PSW_ZERO, source_length >= destination_length);
@@ -1638,6 +1641,9 @@ static void skip_characters(character_slice_t *slice, unsigned count)
  * (`padding` is not NULL), padded. That happens after all the copying, since they may
  * overlap the source, and the restart index counts on. The direction depends
  * only on the slices, so a resumed run goes the same way.
+ *
+ * ADD changes the destination slice only once everything is copied. If that
+ * faults, the restart index says so, and a resumed run only does that.
  */
 static cpu_step_result_t character_move_instruction(cpu_t *cpu, const stack_value_t *padding,
                                                     const stack_value_t *source,
@@ -1691,8 +1697,19 @@ static cpu_step_result_t character_move_instruction(cpu_t *cpu, const stack_valu
     }
 
     unsigned words_to_pop = (resumed ? 1 : 0) + (padding != NULL ? padding->word_count : 0) + source->word_count;
-    cpu->stack_pointer = (word_t)(cpu->stack_pointer + words_to_pop);
-    if (alignment == MOVE_LEFT_ALIGNED || alignment == MOVE_RIGHT_ALIGNED) {
+    if (alignment == MOVE_APPEND) {
+        character_slice_t rest = whole_destination;
+        skip_characters(&rest, length);
+        stack_value_t result = *destination;
+        character_slice_to_words(&rest, result.words);
+        trap_t trap;
+        if (!pop_and_store_result(cpu, words_to_pop, &result, &trap)) {
+            return stop_for_trap(cpu, resumed, length, trap);
+        }
+    } else {
+        cpu->stack_pointer = (word_t)(cpu->stack_pointer + words_to_pop);
+    }
+    if (alignment != MOVE_WHOLE && alignment != MOVE_ONLY_PADDING) {
         set_move_flags(cpu, source_length, whole_destination.length);
     }
     cpu_set_psw_flag(cpu, PSW_IN_PROGRESS, false);
@@ -2005,6 +2022,9 @@ static cpu_step_result_t two_operand_instruction(cpu_t *cpu, two_operand_operati
         && operation == OPERATION_COMPARE) {
         return character_compare_instruction(cpu, &source, &destination, false, 0);
     }
+    if (source.tag == TAG_CHARACTER_SLICE && destination.tag == TAG_CHARACTER_SLICE && operation == OPERATION_ADD) {
+        return character_move_instruction(cpu, NULL, &source, &destination, MOVE_APPEND, false, 0);
+    }
     return raise_type_error(cpu);
 }
 
@@ -2012,6 +2032,16 @@ static cpu_step_result_t two_operand_instruction(cpu_t *cpu, two_operand_operati
 static cpu_step_result_t execute_add(cpu_t *cpu, uint8_t opcode)
 {
     (void)opcode;
+    if (cpu_psw_flag(cpu, PSW_IN_PROGRESS)) {
+        stack_value_t source;
+        stack_value_t destination;
+        unsigned first_index;
+        trap_t trap;
+        if (!read_interrupted_operands(cpu, NULL, &source, &destination, &first_index, &trap)) {
+            return isa_take_trap(cpu, trap);
+        }
+        return character_move_instruction(cpu, NULL, &source, &destination, MOVE_APPEND, true, first_index);
+    }
     return two_operand_instruction(cpu, OPERATION_ADD);
 }
 
