@@ -347,7 +347,7 @@ def main():
             report.check(f"running {name}.asm", got == expected.memory_image(), describe_image(got))
 
         for name, text in (("hello", "Hello World\n"), ("hello_irq", "Hello, world!\n"),
-                           ("append", "Hello, ACR 200!\n")):
+                           ("append", "Hello, ACR 200!\n"), ("split", "The\nquick\nbrown\nfox\njumps\n")):
             image_file = directory / f"{name}.bin"
             _, output = assemble(customasm, ROOT / "examples" / f"{name}.asm", image_file)
             # Twice: the program must not depend on what the first run left in memory.

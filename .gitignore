@@ -4,6 +4,7 @@
 /hello.bin
 /hello_irq.bin
 /append.bin
+/split.bin
 
 # Local design notes, not published
 /instructions_1.txt

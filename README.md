@@ -189,6 +189,8 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
   sending each character from the terminal's interrupt handler.
 - [examples/append.asm](examples/append.asm): builds a string from parts with
   ADD, then prints it.
+- [examples/split.asm](examples/split.asm): splits a string into words with SCAN
+  and SEEK, and prints each on its own line.
 - [examples/fib.md](examples/fib.md): a Fibonacci procedure, runnable with
   `./acr200 examples/fib.ini` (source: `examples/fib.asm`).
 - [examples/collatz.md](examples/collatz.md): counts the Collatz steps from
