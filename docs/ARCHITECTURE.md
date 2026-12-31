@@ -208,7 +208,8 @@ the following words of a multi-word value are tagged 15 (invalid).
 **Pointers**
 
 - A **near pointer** is a word. It is an offset relative to ISEL, so it
-  names ISEL:pointer.
+  names ISEL:pointer. Changing ISEL, as [POPX](#index-register-popx-popxs-pshx-pshxl-pshxs)
+  does with a far pointer, changes what every near pointer names.
 - A **far pointer** is a double word holding a 24-bit address; its top 8
   bits are ignored (LDA writes them as 0). Like every double word, it is
   stored least significant word first, so on the stack the offset is on
@@ -440,6 +441,18 @@ callee:   20 04       LD word at FP+4 (a)
 
 A procedure without a result skips step 1, and one without arguments
 returns with plain RET.
+
+An argument can be a pointer, near or far. The procedure reads and writes what
+it points to with [mode 5](#addressing-modes), which leaves the caller's
+ISEL:IX alone. This one adds 1 to the second word of the structure whose
+address it is given as a far pointer:
+
+```
+28 03 01    LDW (FP+3)+1    the word after the one the pointer names
+82          INC
+05 03 01    ST (FP+3)+1
+41 01       RETDL 1         remove the pointer, 2 words
+```
 
 ### System calls
 
@@ -1217,8 +1230,10 @@ C0 00 07    LDCW 7
 - LDA then POPX adds to ISEL:IX: `4E 04 A2` (LDA IX+4, POPX) moves it on by
   4 words, carrying into ISEL.
 
-A procedure that uses the index register can keep its caller's value on the
-stack:
+To follow a pointer that is an argument or a local variable, a procedure does
+not need the index register: [mode 5](#addressing-modes) does it. One that uses
+the register, for example to step through an array, can keep its caller's value
+on the stack:
 
 ```
 A5                PSHXL            save the caller's ISEL:IX, at FP-2
