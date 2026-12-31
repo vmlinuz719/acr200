@@ -75,7 +75,7 @@ operands are:
       LDCS [field]
       LDCS [name_slice]
       LDCW " "
-      MOVCRAP
+      MOVCRP
       HLT
 
   NAME = "bob"
@@ -136,8 +136,8 @@ prints a summary line; `make test` fails if any case does. A single suite runs w
 | `test_branches.py` | BR and the conditional branches against all 16 flag combinations |
 | `test_loops.py` | SOBGTR and AOBLEQ: counters, displacements, flags, branching |
 | `test_conversions.py` | CVTW to CVTEF: truncation, saturation, rounding, exceptions, the floating-point trap |
-| `test_decimal.py` | Packed BCD slices: MKPS, MOVC, MOVCLA, MOVCLAP, MOVCRA, MOVCRAP, FILL, GETC, PUTC, TAKE, DROP, CVTD, LD, arithmetic, CMP, TST, CVTW and CVTL against Python integers, invalid digits, faults |
-| `test_characters.py` | Character slices: MKCS, LD, CMP, ADD, MOVC, MOVCLA, MOVCLAP, MOVCRA, MOVCRAP, FILL, GETC, PUTC, TAKE, DROP, SCAN and SEEK against Python byte strings, overlapping moves, stack instructions and ST on them, type errors, faults, resuming CMP, the moves, FILL, SCAN and SEEK after page faults and clock and disk interrupts |
+| `test_decimal.py` | Packed BCD slices: MKPS, MOVC, MOVCL, MOVCLP, MOVCR, MOVCRP, FILL, GETC, PUTC, TAKE, DROP, CVTD, LD, arithmetic, CMP, TST, CVTW and CVTL against Python integers, invalid digits, faults |
+| `test_characters.py` | Character slices: MKCS, LD, CMP, ADD, MOVC, MOVCL, MOVCLP, MOVCR, MOVCRP, FILL, GETC, PUTC, TAKE, DROP, SCAN and SEEK against Python byte strings, overlapping moves, stack instructions and ST on them, type errors, faults, resuming CMP, the moves, FILL, SCAN and SEEK after page faults and clock and disk interrupts |
 | `test_fibonacci.py` | The example in `examples/fib.ini`, for n = 0 to 47 |
 | `test_collatz.py` | The example in `examples/collatz.ini`, for every n from 0 to 65535 |
 | `test_records.py` | SPLTR, MKR and MKIR: round trips, returning through a made record, type errors, privilege, faults |

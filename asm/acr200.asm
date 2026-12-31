@@ -255,10 +255,10 @@
     MKCS  => 0x60
     MKPS  => 0x61
     MOVC  => 0x62
-    MOVCLA => 0x63
-    MOVCLAP => 0x64
-    MOVCRA => 0x65
-    MOVCRAP => 0x66
+    MOVCL => 0x63
+    MOVCLP => 0x64
+    MOVCR => 0x65
+    MOVCRP => 0x66
     FILL  => 0x67
     GETC  => 0x68
     PUTC  => 0x69

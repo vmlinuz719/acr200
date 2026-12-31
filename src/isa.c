@@ -24,10 +24,10 @@
  *   60     MKCS    pop a length and a pointer, push a character string slice
  *   61     MKPS    pop a length and a pointer, push a signed packed BCD slice
  *   62     MOVC    copy the string or BCD number one slice points to over another's
- *   63     MOVCLA  MOVC of as much as fits; BCD digits are left-aligned
- *   64     MOVCLAP pop a padding character or digit, then MOVCLA and pad the rest
- *   65     MOVCRA  MOVCLA, but right-aligned
- *   66     MOVCRAP pop a padding character or digit, then MOVCRA and pad the rest
+ *   63     MOVCL   MOVC of as much as fits; BCD digits are left-aligned
+ *   64     MOVCLP  pop a padding character or digit, then MOVCL and pad the rest
+ *   65     MOVCR   MOVCL, but right-aligned
+ *   66     MOVCRP  pop a padding character or digit, then MOVCR and pad the rest
  *   67     FILL    pop a character or digit and fill the string or BCD number with it
  *   68     GETC    push the first character or digit, and move the slice past it; Z if it was the last
  *   69     PUTC    pop a character or digit, write it over the first, and move the slice past it; Z if
@@ -47,7 +47,7 @@
  *   87     CPYP    push copies of the top two stack items, keeping their order
  *   88     DLTP    delete the top two stack items
  *   89     SWP     swap the two top stack items
- *   8A     ADD     pop the top item and add it to the next one down; strings: append (MOVCLA, and move the
+ *   8A     ADD     pop the top item and add it to the next one down; strings: append (MOVCL, and move the
  *                  destination slice past what was copied)
  *   8B     SUB     pop the top item and subtract it from the next one down
  *   8C     AND     pop the top item and AND it into the next one down
@@ -139,10 +139,10 @@
 #define OPCODE_MKCS  0x60
 #define OPCODE_MKPS  0x61
 #define OPCODE_MOVC  0x62
-#define OPCODE_MOVCLA 0x63
-#define OPCODE_MOVCLAP 0x64
-#define OPCODE_MOVCRA 0x65
-#define OPCODE_MOVCRAP 0x66
+#define OPCODE_MOVCL 0x63
+#define OPCODE_MOVCLP 0x64
+#define OPCODE_MOVCR 0x65
+#define OPCODE_MOVCRP 0x66
 #define OPCODE_FILL  0x67
 #define OPCODE_GETC  0x68
 #define OPCODE_PUTC  0x69
@@ -1583,17 +1583,17 @@ static cpu_step_result_t character_compare_instruction(cpu_t *cpu, const stack_v
  * raises trap 13 with the address of the source slice. The source and
  * destination may overlap. MOVC does not change the flags.
  *
- * MOVCLA is the same, except that a source longer than the destination does
+ * MOVCL is the same, except that a source longer than the destination does
  * not trap: only what fits is copied. The digits of BCD numbers are aligned
  * at the left, not the right.
  *
- * MOVCLAP is MOVCLA with a third operand, on top of the source slice, which it
+ * MOVCLP is MOVCL with a third operand, on top of the source slice, which it
  * also pops: a word with a character (low 8 bits) or a digit (low 4 bits) that
  * replaces the rest of the destination.
  *
- * MOVCRA is MOVCLA aligned at the right: the last characters or digits of the
- * source, as many as fit, go to the end of the destination. MOVCRAP pads what
- * is before them, with the same operands as MOVCLAP.
+ * MOVCR is MOVCL aligned at the right: the last characters or digits of the
+ * source, as many as fit, go to the end of the destination. MOVCRP pads what
+ * is before them, with the same operands as MOVCLP.
  *
  * These four set Z if what was copied, not counting padding, fills the
  * destination, and V if part of the source was cut off; otherwise they clear
@@ -1602,13 +1602,13 @@ static cpu_step_result_t character_compare_instruction(cpu_t *cpu, const stack_v
 
 typedef enum {
     MOVE_WHOLE,         /* MOVC: trap if the source does not fit */
-    MOVE_LEFT_ALIGNED,  /* MOVCLA, MOVCLAP */
-    MOVE_RIGHT_ALIGNED, /* MOVCRA, MOVCRAP */
-    MOVE_APPEND,        /* ADD on character slices: MOVCLA, then move the destination slice past the copy */
+    MOVE_LEFT_ALIGNED,  /* MOVCL, MOVCLP */
+    MOVE_RIGHT_ALIGNED, /* MOVCR, MOVCRP */
+    MOVE_APPEND,        /* ADD on character slices: MOVCL, then move the destination slice past the copy */
     MOVE_ONLY_PADDING,  /* FILL: the source is empty, and the flags are not changed */
 } move_alignment_t;
 
-/* The flags of MOVCLA, MOVCLAP, MOVCRA, MOVCRAP and ADD, from the lengths of the slices. */
+/* The flags of MOVCL, MOVCLP, MOVCR, MOVCRP and ADD, from the lengths of the slices. */
 static void set_move_flags(cpu_t *cpu, unsigned source_length, unsigned destination_length)
 {
     cpu_set_psw_flag(cpu, PSW_ZERO, source_length >= destination_length);
@@ -1649,7 +1649,7 @@ static void skip_characters(character_slice_t *slice, unsigned count)
 
 /*
  * The moves on two character slices: a long instruction. Destination characters
- * that the source does not reach are left alone, or, for MOVCLAP and MOVCRAP
+ * that the source does not reach are left alone, or, for MOVCLP and MOVCRP
  * (`padding` is not NULL), padded. That happens after all the copying, since they may
  * overlap the source, and the restart index counts on. The direction depends
  * only on the slices, so a resumed run goes the same way.
@@ -1762,12 +1762,12 @@ static cpu_step_result_t raise_invalid_padding(cpu_t *cpu)
 }
 
 /*
- * MOVCLA or MOVCRA on two BCD slices: the source's first digits replace the
- * destination's first digits, as many as both have; for MOVCRA, the last. The destination's other
+ * MOVCL or MOVCR on two BCD slices: the source's first digits replace the
+ * destination's first digits, as many as both have; for MOVCR, the last. The destination's other
  * digits are left alone and not checked. It gets the source's sign, but plus
  * if the number it then holds is zero. Like MOVC, this is all or nothing.
  *
- * MOVCLAP and MOVCRAP (`padding` is not NULL) replace the other digits too. A padding
+ * MOVCLP and MOVCRP (`padding` is not NULL) replace the other digits too. A padding
  * digit above 9 raises trap 12, even if it is not needed.
  */
 static cpu_step_result_t decimal_move_part_instruction(cpu_t *cpu, const stack_value_t *padding,
@@ -1827,15 +1827,15 @@ static cpu_step_result_t decimal_move_part_instruction(cpu_t *cpu, const stack_v
     return STEP_CONTINUE;
 }
 
-/* MOVC, MOVCLA, MOVCLAP, MOVCRA and MOVCRAP. */
+/* MOVC, MOVCL, MOVCLP, MOVCR and MOVCRP. */
 static cpu_step_result_t execute_move_characters(cpu_t *cpu, uint8_t opcode)
 {
-    bool right_aligned = opcode == OPCODE_MOVCRA || opcode == OPCODE_MOVCRAP;
+    bool right_aligned = opcode == OPCODE_MOVCR || opcode == OPCODE_MOVCRP;
     move_alignment_t alignment = opcode == OPCODE_MOVC ? MOVE_WHOLE
                                  : right_aligned       ? MOVE_RIGHT_ALIGNED
                                                        : MOVE_LEFT_ALIGNED;
     stack_value_t padding_value;
-    stack_value_t *padding = opcode == OPCODE_MOVCLAP || opcode == OPCODE_MOVCRAP ? &padding_value : NULL;
+    stack_value_t *padding = opcode == OPCODE_MOVCLP || opcode == OPCODE_MOVCRP ? &padding_value : NULL;
     stack_value_t source;
     stack_value_t destination;
     unsigned first_index = 0;
@@ -1904,7 +1904,7 @@ static cpu_step_result_t execute_fill(cpu_t *cpu, uint8_t opcode)
     }
 
     if (destination.tag == TAG_CHARACTER_SLICE) {
-        /* MOVCLAP from an empty string, which takes no room on the stack. */
+        /* MOVCLP from an empty string, which takes no room on the stack. */
         const stack_value_t no_source = { .words = { 0 }, .word_count = 0, .tag = TAG_CHARACTER_SLICE };
         return character_move_instruction(cpu, &padding, &no_source, &destination, MOVE_ONLY_PADDING, resumed,
                                           first_index);
@@ -3903,10 +3903,10 @@ void isa_initialize(void)
     opcode_table[OPCODE_MKCS] = execute_make_character_slice;
     opcode_table[OPCODE_MKPS] = execute_make_bcd_slice;
     opcode_table[OPCODE_MOVC] = execute_move_characters;
-    opcode_table[OPCODE_MOVCLA] = execute_move_characters;
-    opcode_table[OPCODE_MOVCLAP] = execute_move_characters;
-    opcode_table[OPCODE_MOVCRA] = execute_move_characters;
-    opcode_table[OPCODE_MOVCRAP] = execute_move_characters;
+    opcode_table[OPCODE_MOVCL] = execute_move_characters;
+    opcode_table[OPCODE_MOVCLP] = execute_move_characters;
+    opcode_table[OPCODE_MOVCR] = execute_move_characters;
+    opcode_table[OPCODE_MOVCRP] = execute_move_characters;
     opcode_table[OPCODE_FILL] = execute_fill;
     opcode_table[OPCODE_GETC] = execute_get_character;
     opcode_table[OPCODE_PUTC] = execute_put_character;

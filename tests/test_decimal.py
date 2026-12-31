@@ -1,5 +1,5 @@
 """
-Tests for packed BCD slices: MKPS (61), MOVC (62), MOVCLA (63), MOVCLAP (64), MOVCRA (65), MOVCRAP (66), FILL (67), GETC (68), PUTC (69), TAKE (6A), DROP (6B), CVTD (CF), LD type 6, and CMP, TST, CVTW, CVTL,
+Tests for packed BCD slices: MKPS (61), MOVC (62), MOVCL (63), MOVCLP (64), MOVCR (65), MOVCRP (66), FILL (67), GETC (68), PUTC (69), TAKE (6A), DROP (6B), CVTD (CF), LD type 6, and CMP, TST, CVTW, CVTL,
 ADD, SUB, MUL, DIV and RMD on slices.
 
 Most cases deposit numbers in memory and slices on the stack, run one
@@ -198,8 +198,8 @@ def move_part_flags(destination, source, psw):
 
 def move_left_case(destination, source, padding=None):
     """
-    MOVCLA: the first digits are replaced, the others kept, and the sign copied, unless the
-    result is zero. With `padding`, a word, MOVCLAP: the others become its last digit.
+    MOVCL: the first digits are replaced, the others kept, and the sign copied, unless the
+    result is zero. With `padding`, a word, MOVCLP: the others become its last digit.
     """
     slices = [operand.slice_at(address) for operand, address in ((destination, DESTINATION), (source, SOURCE))]
     count = min(source.length, destination.length)
@@ -208,7 +208,7 @@ def move_left_case(destination, source, padding=None):
     if padding is not None:
         nibbles[count:] = [padding & 0xF] * (destination.length - count)
     minus = source.nibbles[-1] in (0xB, 0xD) and any(nibbles)
-    return Case(f"MOVCLA {source.nibbles} to {destination.nibbles}, padding {padding}",
+    return Case(f"MOVCL {source.nibbles} to {destination.nibbles}, padding {padding}",
                 OPCODE_MOVE_LEFT if padding is None else OPCODE_MOVE_PAD,
                 [BELOW] + slices + ([] if padding is None else [word(padding)]),
                 [BELOW, slices[0]], move_part_flags(destination, source, psw), psw=psw,
@@ -217,7 +217,7 @@ def move_left_case(destination, source, padding=None):
 
 
 def move_right_case(destination, source, padding=None):
-    """MOVCRA, or MOVCRAP with `padding`: as move_left_case(), but the last digits are replaced."""
+    """MOVCR, or MOVCRP with `padding`: as move_left_case(), but the last digits are replaced."""
     slices = [operand.slice_at(address) for operand, address in ((destination, DESTINATION), (source, SOURCE))]
     count = min(source.length, destination.length)
     psw = PSW_SUPERVISOR | (PSW_FLAGS if (source.length + destination.base_digit) % 2 else 0)
@@ -226,7 +226,7 @@ def move_right_case(destination, source, padding=None):
         others = [padding & 0xF] * len(others)
     nibbles = others + source.nibbles[source.length - count:-1]
     minus = source.nibbles[-1] in (0xB, 0xD) and any(nibbles)
-    return Case(f"MOVCRA {source.nibbles} to {destination.nibbles}, padding {padding}",
+    return Case(f"MOVCR {source.nibbles} to {destination.nibbles}, padding {padding}",
                 OPCODE_MOVE_RIGHT if padding is None else OPCODE_MOVE_RIGHT_PAD,
                 [BELOW] + slices + ([] if padding is None else [word(padding)]),
                 [BELOW, slices[0]], move_part_flags(destination, source, psw), psw=psw,
@@ -487,9 +487,9 @@ def make_slice_cases():
 def type_error_cases():
     decimal = bcd_slice(SOURCE, 0, 3)
     cases = []
-    two_operand = {**ARITHMETIC, "CMP": OPCODE_COMPARE, "MOVC": OPCODE_MOVE, "MOVCLA": OPCODE_MOVE_LEFT,
-                   "MOVCLAP": OPCODE_MOVE_PAD, "MOVCRA": OPCODE_MOVE_RIGHT,
-                   "MOVCRAP": OPCODE_MOVE_RIGHT_PAD}
+    two_operand = {**ARITHMETIC, "CMP": OPCODE_COMPARE, "MOVC": OPCODE_MOVE, "MOVCL": OPCODE_MOVE_LEFT,
+                   "MOVCLP": OPCODE_MOVE_PAD, "MOVCR": OPCODE_MOVE_RIGHT,
+                   "MOVCRP": OPCODE_MOVE_RIGHT_PAD}
     for name, opcode in two_operand.items():
         for other in (word(1), double_word(1), float64(1.0), Value(TAG_CHARACTER_SLICE, [0])):
             cases.append(Case(f"{name} slice, tag {other.tag}", opcode, [decimal, other], trap=TRAP_TYPE_ERROR))
@@ -523,9 +523,9 @@ def invalid_number_cases():
                                   [destination.slice_at(DESTINATION), source.slice_at(SOURCE)],
                                   areas={SOURCE: source.image(), DESTINATION: destination.image()},
                                   trap=TRAP_INVALID_DECIMAL, fault_address=address + bad_word))
-        for name, opcode, padding in (("MOVC", OPCODE_MOVE, []), ("MOVCLA", OPCODE_MOVE_LEFT, []),
-                                      ("MOVCLAP", OPCODE_MOVE_PAD, [word(0)]), ("MOVCRA", OPCODE_MOVE_RIGHT, []),
-                                      ("MOVCRAP", OPCODE_MOVE_RIGHT_PAD, [word(0)])):
+        for name, opcode, padding in (("MOVC", OPCODE_MOVE, []), ("MOVCL", OPCODE_MOVE_LEFT, []),
+                                      ("MOVCLP", OPCODE_MOVE_PAD, [word(0)]), ("MOVCR", OPCODE_MOVE_RIGHT, []),
+                                      ("MOVCRP", OPCODE_MOVE_RIGHT_PAD, [word(0)])):
             cases.append(Case(f"{name} of invalid number {nibbles}", opcode,
                               [good.slice_at(DESTINATION), bad.slice_at(SOURCE)] + padding,
                               areas={SOURCE: bad.image(), DESTINATION: good.image()},
@@ -557,8 +557,8 @@ def memory_cases():
     source, destination = Operand(-5, 1), Operand(123456789, 9)
     areas = {SOURCE: source.image(), address: destination.image()}
     virtual = PSW_SUPERVISOR | PSW_FLAGS | 0x0020
-    for name, opcode in {**ARITHMETIC, "MOVC": OPCODE_MOVE, "MOVCLA": OPCODE_MOVE_LEFT,
-                         "MOVCRA": OPCODE_MOVE_RIGHT}.items():
+    for name, opcode in {**ARITHMETIC, "MOVC": OPCODE_MOVE, "MOVCL": OPCODE_MOVE_LEFT,
+                         "MOVCR": OPCODE_MOVE_RIGHT}.items():
         cases.append(Case(f"{name} into a read-only page", opcode,
                           [destination.slice_at(address), source.slice_at(SOURCE)], areas=areas,
                           trap=TRAP_READ_ONLY, fault_address=0x4100, psw=virtual, setup=setup))
@@ -592,12 +592,12 @@ def memory_cases():
     cases.append(Case("MOVC to an overlapping number", OPCODE_MOVE, [bcd_slice(SOURCE, 1, 4), low.slice_at(SOURCE)],
                       [bcd_slice(SOURCE, 1, 4)], areas={SOURCE: low.image()},
                       areas_after={SOURCE: [(0x1012, TAG_WORD), (0x3D57, TAG_WORD)] + low.image()[2:]}))
-    # MOVCRA to 2 digits that start at digit 1 of the same word: 23, then the sign.
-    cases.append(Case("MOVCRA to an overlapping number", OPCODE_MOVE_RIGHT, [bcd_slice(SOURCE, 1, 2), low.slice_at(SOURCE)],
+    # MOVCR to 2 digits that start at digit 1 of the same word: 23, then the sign.
+    cases.append(Case("MOVCR to an overlapping number", OPCODE_MOVE_RIGHT, [bcd_slice(SOURCE, 1, 2), low.slice_at(SOURCE)],
                       [bcd_slice(SOURCE, 1, 2)], flags=(1, 1, 1, 1), areas={SOURCE: low.image()},
                       areas_after={SOURCE: [(0x123D, TAG_WORD)] + low.image()[1:]}))
-    # The same with MOVCLA: the fourth digit, 7 of the filler, is left alone.
-    cases.append(Case("MOVCLA to an overlapping number", OPCODE_MOVE_LEFT, [bcd_slice(SOURCE, 1, 4), low.slice_at(SOURCE)],
+    # The same with MOVCL: the fourth digit, 7 of the filler, is left alone.
+    cases.append(Case("MOVCL to an overlapping number", OPCODE_MOVE_LEFT, [bcd_slice(SOURCE, 1, 4), low.slice_at(SOURCE)],
                       [bcd_slice(SOURCE, 1, 4)], flags=(1, 0, 0, 1), areas={SOURCE: low.image()},
                       areas_after={SOURCE: [(0x1123, TAG_WORD), (0x7D57, TAG_WORD)] + low.image()[2:]}))
 

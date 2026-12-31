@@ -1,6 +1,6 @@
 """
-Tests for character slices: MKCS (60), LD type 5, CMP, ADD, MOVC (62), MOVCLA (63), MOVCLAP (64), MOVCRA (65),
-MOVCRAP (66) and FILL (67) (and resuming them, with PSW.IP set), GETC (68), PUTC (69), TAKE (6A), DROP (6B), SCAN (6C),
+Tests for character slices: MKCS (60), LD type 5, CMP, ADD, MOVC (62), MOVCL (63), MOVCLP (64), MOVCR (65),
+MOVCRP (66) and FILL (67) (and resuming them, with PSW.IP set), GETC (68), PUTC (69), TAKE (6A), DROP (6B), SCAN (6C),
 SEEK (6D), and the instructions that handle a slice as a stack value or reject it. The moves, FILL, GETC, PUTC, TAKE and DROP of BCD slices are in test_decimal.py.
 """
 
@@ -22,11 +22,11 @@ OPCODE_PUT = 0x69
 OPCODE_TAKE = 0x6A
 OPCODE_DROP = 0x6B
 SEARCHES = {"SCAN": 0x6C, "SEEK": 0x6D}
-MOVES = {"MOVC": OPCODE_MOVE, "MOVCLA": OPCODE_MOVE_LEFT, "MOVCLAP": OPCODE_MOVE_PAD,
-         "MOVCRA": OPCODE_MOVE_RIGHT, "MOVCRAP": OPCODE_MOVE_RIGHT_PAD, "ADD": 0x8A}  # ADD: MOVCLA, then advance
+MOVES = {"MOVC": OPCODE_MOVE, "MOVCL": OPCODE_MOVE_LEFT, "MOVCLP": OPCODE_MOVE_PAD,
+         "MOVCR": OPCODE_MOVE_RIGHT, "MOVCRP": OPCODE_MOVE_RIGHT_PAD, "ADD": 0x8A}  # ADD: MOVCL, then advance
 OPCODES = {**MOVES, "FILL": OPCODE_FILL}  # FILL is tested as a move of b"", without a source slice
-PADDED = ("MOVCLAP", "MOVCRAP", "FILL")
-RIGHT_ALIGNED = ("MOVCRA", "MOVCRAP")
+PADDED = ("MOVCLP", "MOVCRP", "FILL")
+RIGHT_ALIGNED = ("MOVCR", "MOVCRP")
 PADDING = 0x2A
 PADDING_WORD = Value(TAG_WORD, [0xAB00 | PADDING])  # the high byte is ignored
 OPCODE_COMPARE = 0x8F
@@ -235,7 +235,7 @@ def resume_cases():
     for operands in ([one, one, word(0)], [one, one, double_word(0), word(0)], [one, one, BCD_SLICE, word(0)],
                      [BCD_SLICE, BCD_SLICE, word(0), word(0)], [one, BCD_SLICE, word(0), word(0)],
                      [one, one, word(0), double_word(0)]):
-        for name in ("MOVCLAP", "MOVCRAP"):
+        for name in ("MOVCLP", "MOVCRP"):
             case = Case(f"{name} with IP set on {operands}", MOVES[name], operands, trap=TRAP_TYPE_ERROR,
                         psw=PSW_SUPERVISOR | PSW_FLAGS | PSW_IN_PROGRESS)
             case.in_progress = True
@@ -421,17 +421,17 @@ def move_cases(name):
             cases.append(move_case(name, b"ABCDEFG", b"abcdef", addresses=addresses, trap=trap,
                                    fault_address=edge + (stops_at + 4 - reached) // 2,
                                    resume_at=resume_at, stops_at=stops_at, setup=commands, **paged))
-        if name == "MOVCLAP" and addresses[0] == edge:  # stopped while padding, not copying
+        if name == "MOVCLP" and addresses[0] == edge:  # stopped while padding, not copying
             for resume_at in (None, 0, 2, 3, 4, 5):
                 cases.append(move_case(name, b"ABCDEFG", b"ab", addresses=addresses, trap=trap, fault_address=0x3100,
                                        resume_at=resume_at, stops_at=max(resume_at or 0, 4), setup=commands, **paged))
-        if name in ("MOVCLA", "MOVCLAP", "ADD"):  # the part that does not fit is not read
+        if name in ("MOVCL", "MOVCLP", "ADD"):  # the part that does not fit is not read
             cases.append(move_case(name, b"ABCD", b"abcdef", addresses=addresses, setup=commands, **paged))
         cases.append(move_case(name, b"ABCD", b"abcd", addresses=addresses, setup=commands, **paged))
     before_edge = 0x2FFF  # page 2F is missing
     if name in RIGHT_ALIGNED:  # the part that does not fit is not read
         cases.append(move_case(name, b"ABCD", b"abcdef", addresses=(OTHER_AREA, before_edge), setup=setup, **paged))
-    if name == "MOVCRAP":  # stopped while padding the 5 characters before the 2 copied; the third one is present
+    if name == "MOVCRP":  # stopped while padding the 5 characters before the 2 copied; the third one is present
         for resume_at in (None, 0, 1, 2, 3):
             cases.append(move_case(name, b"ABCDEFG", b"ab", addresses=(before_edge, OTHER_AREA), trap=TRAP_PAGE_NOT_PRESENT,
                                    fault_address=before_edge, resume_at=resume_at, stops_at=max(resume_at or 0, 2),
@@ -439,7 +439,7 @@ def move_cases(name):
         for resume_at in (4, 6, 7):
             cases.append(move_case(name, b"ABCDEFG", b"ab", addresses=(before_edge, OTHER_AREA), resume_at=resume_at,
                                    setup=setup, **paged))
-    if name == "MOVCRA":  # the part left alone is not touched
+    if name == "MOVCR":  # the part left alone is not touched
         cases.append(move_case(name, b"ABCDEF", b"abcd", addresses=(before_edge, OTHER_AREA), setup=setup, **paged))
     cases.append(move_case(name, b"ABCDEFG", b"abcdef", addresses=(OTHER_AREA, edge), setup=locked, **paged))
     return cases
@@ -813,14 +813,14 @@ def check_move_after_page_faults(binary, report, name):
     source = 0x30FE  # 600 characters from here end in the third page
     for title, destination, faults in (("apart", 0x40FE, 4), ("up over itself", source + 10, 2),
                                        ("down over itself", source - 10, 2)):
-        # MOVCLA: 7 source characters do not fit. MOVCLAP: the last 50 characters are padding.
-        # MOVCRA: the 8 source characters before the text do not fit. MOVCRAP: the first 50 are padding.
-        source_length = len(text) + {"MOVC": 0, "MOVCLA": 7, "MOVCLAP": -50, "MOVCRA": 8, "MOVCRAP": -50, "ADD": 7,
+        # MOVCL: 7 source characters do not fit. MOVCLP: the last 50 characters are padding.
+        # MOVCR: the 8 source characters before the text do not fit. MOVCRP: the first 50 are padding.
+        source_length = len(text) + {"MOVC": 0, "MOVCL": 7, "MOVCLP": -50, "MOVCR": 8, "MOVCRP": -50, "ADD": 7,
                                      "FILL": -len(text)}[name]
         expected = text[:source_length]
         expected = (expected.rjust if name in RIGHT_ALIGNED else expected.ljust)(len(text), bytes([PADDING]))
         slices = [character_slice(destination, len(text)),
-                  character_slice(source - (4 if name == "MOVCRA" else 0), source_length)]
+                  character_slice(source - (4 if name == "MOVCR" else 0), source_length)]
         if name == "FILL":  # only the two missing pages of the destination
             slices, faults = slices[:1], 2
         stack = stack_image([BELOW] + slices + ([PADDING_WORD] if name in PADDED else []))
@@ -926,7 +926,7 @@ def check_interrupted_move(binary, report, device, name):
     """
     Move a long random string up by 3 characters and back down, over itself, again and again.
     A character skipped or moved twice after an interrupt damages the string for good.
-    MOVCLAP and MOVCRAP move only the first or last 30000 characters, and pad the rest.
+    MOVCLP and MOVCRP move only the first or last 30000 characters, and pad the rest.
     """
     work, length = 0x30000, 65000
     moved = 30000 if name in PADDED else length

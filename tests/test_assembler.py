@@ -228,7 +228,7 @@ SLICE_PROGRAM = """
     LDCS [field]
     LDCS [name_slice]
     LDCW "*"
-    MOVCRAP
+    MOVCRP
     DLT
     LDCS [inside]
     LDCW "-"

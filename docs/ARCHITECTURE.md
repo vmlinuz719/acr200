@@ -234,8 +234,8 @@ A character slice points to a string of 8-bit characters in memory:
 - Writing a character changes only its own byte. The word becomes tag 0, and
   is updated atomically, so another CPU's change to its other byte is not
   lost.
-- [MKCS](#mkcs) makes a slice, [MOVC](#movc), [MOVCLA](#movcla),
-  [MOVCLAP](#movclap), [MOVCRA](#movcra) and [MOVCRAP](#movcrap) copy a
+- [MKCS](#mkcs) makes a slice, [MOVC](#movc), [MOVCL](#movcl),
+  [MOVCLP](#movclp), [MOVCR](#movcr) and [MOVCRP](#movcrp) copy a
   string, [ADD](#add) appends one to another, [FILL](#fill) fills one,
   [CMP](#cmp) compares two, and [GETC](#getc) and [PUTC](#putc) read and write
   one character at a time. [TAKE](#take) and [DROP](#drop) shorten a slice, and
@@ -282,7 +282,7 @@ A BCD slice points to a signed packed decimal number in memory:
   shift or rotate is not combined with the value, so it may be either
   width.
 - A character slice combines only with another character slice, and only in
-  CMP, ADD and the moves (MOVC, MOVCLA, MOVCLAP, MOVCRA and MOVCRAP).
+  CMP, ADD and the moves (MOVC, MOVCL, MOVCLP, MOVCR and MOVCRP).
 - A BCD slice combines only with another BCD slice. CVTW, CVTL and CVTD
   convert between BCD and integers.
 - Mixing integers and floats is a type error; converting between them
@@ -643,8 +643,8 @@ stack.
 
 An instruction that can run for a long time does not hold off interrupts
 until it is done, and does not start again after a page fault. These are
-[CMP](#cmp), [ADD](#add), [MOVC](#movc), [MOVCLA](#movcla), [MOVCLAP](#movclap),
-[MOVCRA](#movcra) and [MOVCRAP](#movcrap) of two strings, and [FILL](#fill),
+[CMP](#cmp), [ADD](#add), [MOVC](#movc), [MOVCL](#movcl), [MOVCLP](#movclp),
+[MOVCR](#movcr) and [MOVCRP](#movcrp) of two strings, and [FILL](#fill),
 [SCAN](#scan) and [SEEK](#seek) of one. **PSW.IP** (in progress, bit 6) is set
 when it starts and cleared when it finishes.
 
@@ -686,7 +686,7 @@ above its priority):
 | 9 | 2057 | Call gate not present, or not callable by CALLF | The gate entry |
 | 10 | 2058 | Floating-point exception (unmasked) | The destination operand (the addend for FMAD); for an instruction with one operand, that operand |
 | 11 | 2059 | Integer or BCD divide by zero (DIV, RMD) | The divisor on the stack (for BCD, its slice) |
-| 12 | 2060 | Invalid decimal digit or sign | The word holding the bad nibble (for the padding of MOVCLAP, MOVCRAP and FILL, and the digit of PUTC, on the stack) |
+| 12 | 2060 | Invalid decimal digit or sign | The word holding the bad nibble (for the padding of MOVCLP, MOVCRP and FILL, and the digit of PUTC, on the stack) |
 | 13 | 2061 | Slice length out of range (MKCS, MKPS); source longer than the destination (MOVC); empty slice (GETC, PUTC); length greater than the slice's (TAKE, DROP) | The length operand; for MOVC the source slice on the stack; for GETC and PUTC the slice on the stack |
 
 ### Double faults
@@ -824,10 +824,10 @@ instruction trap.
 | `60` | MKCS | | Pop a length and a pointer and push a character slice |
 | `61` | MKPS | | Pop a length and a pointer and push a signed packed BCD slice |
 | `62` | MOVC | | Copy the string or BCD number the top slice points to over that of the slice below |
-| `63` | MOVCLA | | MOVC of as much as fits; BCD digits are left-aligned. This and `64`-`66` set Z if what is copied fills the destination, V if the source is cut off |
-| `64` | MOVCLAP | | Pop a padding character or digit, then MOVCLA and pad the rest of the destination |
-| `65` | MOVCRA | | MOVC of as much of the end of the source as fits, right-aligned |
-| `66` | MOVCRAP | | Pop a padding character or digit, then MOVCRA and pad the rest of the destination |
+| `63` | MOVCL | | MOVC of as much as fits; BCD digits are left-aligned. This and `64`-`66` set Z if what is copied fills the destination, V if the source is cut off |
+| `64` | MOVCLP | | Pop a padding character or digit, then MOVCL and pad the rest of the destination |
+| `65` | MOVCR | | MOVC of as much of the end of the source as fits, right-aligned |
+| `66` | MOVCRP | | Pop a padding character or digit, then MOVCR and pad the rest of the destination |
 | `67` | FILL | | Pop a character or digit and fill the string or BCD number the slice below points to with it |
 | `68` | GETC | | Push the first character or digit the top slice points to, and move the slice past it; Z if it was the last |
 | `69` | PUTC | | Pop a character or digit, write it over the first one the slice below points to, and move the slice past it; Z if it was the last |
@@ -1380,8 +1380,8 @@ CPY, DLT, CPYP, DLTP, SWP and ST handle the slice like any other value, and
 LDCS loads one. MKCS always makes base character 0; for a string that starts
 at the second character of a word, a program builds the slice's three words
 in memory and loads them with LDCS, which ignores their tags. [MOVC](#movc),
-[MOVCLA](#movcla), [MOVCLAP](#movclap), [MOVCRA](#movcra) and
-[MOVCRAP](#movcrap) copy a string, [ADD](#add) appends one, [FILL](#fill) fills one, [CMP](#cmp)
+[MOVCL](#movcl), [MOVCLP](#movclp), [MOVCR](#movcr) and
+[MOVCRP](#movcrp) copy a string, [ADD](#add) appends one, [FILL](#fill) fills one, [CMP](#cmp)
 compares two, and [GETC](#getc) and [PUTC](#putc) read and
 write one character at a time. [SCAN](#scan) and [SEEK](#seek) look for a character. Other
 arithmetic, logic, conversions and TST give a type error.
@@ -1431,14 +1431,14 @@ C0 02 00  C0 00 05  60    LDCW 0200, LDCW 5, MKCS    source slice
 62                        MOVC
 ```
 
-### MOVCLA
+### MOVCL
 
-MOVCLA (`63`, Move Characters Left-Aligned) is [MOVC](#movc) with three
+MOVCL (`63`, Move Characters Left-Aligned) is [MOVC](#movc) with three
 differences: a source longer than the destination is cut short instead of
 raising trap 13, BCD digits are aligned at the left, and it sets flags. The
 operands, type errors, overlap and what is left on the stack are the same.
 
-- **Flags**, which MOVCLAP, MOVCRA and MOVCRAP set in the same way:
+- **Flags**, which MOVCLP, MOVCR and MOVCRP set in the same way:
   - Z: the characters or digits copied fill the whole destination. Padding does
     not count. So Z is clear if the source is shorter than the destination.
   - V: some characters or digits of the source were cut off, because it is
@@ -1464,15 +1464,15 @@ operands, type errors, overlap and what is left on the stack are the same.
 
 For example, with the source −12 (2 digits, `12D`):
 
-| Destination before | MOVC | MOVCLA |
+| Destination before | MOVC | MOVCL |
 |---|---|---|
 | `99999C` (5 digits) | `00012D` | `12999D` |
 | `9C` (1 digit) | trap 13 | `1D` |
 
-### MOVCLAP
+### MOVCLP
 
-MOVCLAP (`64`, Move Characters Left-Aligned with Padding) is
-[MOVCLA](#movcla) with a third operand, the **padding**, on top of the source
+MOVCLP (`64`, Move Characters Left-Aligned with Padding) is
+[MOVCL](#movcl) with a third operand, the **padding**, on top of the source
 slice. The padding replaces the characters or digits of the destination that
 the source does not reach. The padding and the source slice are popped; the
 destination slice stays.
@@ -1491,7 +1491,7 @@ destination slice stays.
   The other bits are ignored.
   - A padding digit above 9 raises trap 12 with the address of the padding on
     the stack, even if there is nothing to pad.
-  - The sign is as for MOVCLA. All of the destination is replaced, so its old
+  - The sign is as for MOVCL. All of the destination is replaced, so its old
     contents do not matter.
 
 For example, with the source −12 and the destination `99999C` (5 digits),
@@ -1503,19 +1503,19 @@ This fills the 16 characters at `0210` with the 5 at `0200` and then spaces:
 C0 02 10  C0 00 10  60    LDCW 0210, LDCW 16, MKCS   destination slice
 C0 02 00  C0 00 05  60    LDCW 0200, LDCW 5, MKCS    source slice
 C0 00 20                  LDCW 0020                  a space
-64                        MOVCLAP
+64                        MOVCLP
 ```
 
 A source slice of length 0 fills the whole destination with the padding;
 [FILL](#fill) does that without a source.
 
-### MOVCRA
+### MOVCR
 
-MOVCRA (`65`, Move Characters Right-Aligned) is [MOVCLA](#movcla) aligned at
+MOVCR (`65`, Move Characters Right-Aligned) is [MOVCL](#movcl) aligned at
 the right: the last character or digit of the source goes to the last of the
 destination, the one before it to the one before, and so on, until either
 runs out. The operands, type errors, overlap, flags and what is left on the
-stack are as for MOVCLA.
+stack are as for MOVCL.
 
 - If the source is longer, its **first** characters or digits are the ones
   left out, and V is set.
@@ -1525,13 +1525,13 @@ stack are as for MOVCLA.
   written. This is a [long instruction](#long-instructions), exactly as for
   MOVC. Which way the characters are copied depends on whether the parts that
   take part overlap.
-- **BCD slices**: the sign, and what is checked, are as for MOVCLA. MOVCRA
+- **BCD slices**: the sign, and what is checked, are as for MOVCL. MOVCR
   differs from MOVC only in that a source with too many digits does not trap
   and that the destination's other digits are not cleared.
 
 For example, with the source −123 (3 digits, `123D`):
 
-| Destination before | MOVC | MOVCLA | MOVCRA |
+| Destination before | MOVC | MOVCL | MOVCR |
 |---|---|---|---|
 | `99999C` (5 digits) | `00123D` | `12399D` | `99123D` |
 | `99C` (2 digits) | trap 13 | `12D` | `23D` |
@@ -1539,15 +1539,15 @@ For example, with the source −123 (3 digits, `123D`):
 With the source `abc`, the destination `ZZZZZ` becomes `ZZabc`, and `ZZ`
 becomes `bc`.
 
-### MOVCRAP
+### MOVCRP
 
-MOVCRAP (`66`, Move Characters Right-Aligned with Padding) is
-[MOVCRA](#movcra) with a **padding** operand on top of the source slice. The
+MOVCRP (`66`, Move Characters Right-Aligned with Padding) is
+[MOVCR](#movcr) with a **padding** operand on top of the source slice. The
 padding replaces the characters or digits at the start of the destination that
 the source does not reach.
 
 The padding operand, its type errors, trap 12 for a padding digit above 9, and
-what is left on the stack are as for [MOVCLAP](#movclap). So is the order for
+what is left on the stack are as for [MOVCLP](#movclp). So is the order for
 character slices: everything is copied first and the padding is written after
 it, from the start of the destination. The restart index counts the characters
 copied, then those padded, and the rules for resuming with PSW.IP set are the
@@ -1767,10 +1767,10 @@ The stack is shown top item first:
 | CVTW, CVTL | *slice* → *integer* | Read the number as a signed word or double word |
 | ADD, SUB, MUL, DIV, RMD | *source*, *destination* → *destination* | Destination number = destination number *op* source number, **in memory** |
 | MOVC (`62`) | *source*, *destination* → *destination* | Destination number = source number; see [MOVC](#movc) |
-| MOVCLA (`63`) | *source*, *destination* → *destination* | Replace the destination's first digits and sign with the source's; see [MOVCLA](#movcla) |
-| MOVCLAP (`64`) | *padding*, *source*, *destination* → *destination* | The same, with the remaining digits replaced by a padding digit; see [MOVCLAP](#movclap) |
-| MOVCRA (`65`) | *source*, *destination* → *destination* | Replace the destination's last digits and sign with the source's; see [MOVCRA](#movcra) |
-| MOVCRAP (`66`) | *padding*, *source*, *destination* → *destination* | The same, with the remaining digits replaced by a padding digit; see [MOVCRAP](#movcrap) |
+| MOVCL (`63`) | *source*, *destination* → *destination* | Replace the destination's first digits and sign with the source's; see [MOVCL](#movcl) |
+| MOVCLP (`64`) | *padding*, *source*, *destination* → *destination* | The same, with the remaining digits replaced by a padding digit; see [MOVCLP](#movclp) |
+| MOVCR (`65`) | *source*, *destination* → *destination* | Replace the destination's last digits and sign with the source's; see [MOVCR](#movcr) |
+| MOVCRP (`66`) | *padding*, *source*, *destination* → *destination* | The same, with the remaining digits replaced by a padding digit; see [MOVCRP](#movcrp) |
 | FILL (`67`) | *padding*, *destination* → *destination* | Replace every digit with the padding digit and make the sign plus; see [FILL](#fill) |
 | GETC (`68`) | *slice* → *digit*, *slice* | Push the first digit as a word and move the slice past it; Z if it was the last; see [GETC](#getc) |
 | PUTC (`69`) | *digit*, *slice* → *slice* | Write the digit over the first one and move the slice past it; see [PUTC](#putc) |
@@ -1784,8 +1784,8 @@ The stack is shown top item first:
   trap 13. Flags are not changed.
 - **Results** of arithmetic and CVTD that do not fit the destination's length keep their low
   digits and set V. N and Z come from the number stored; C is cleared. The
-  moves MOVCLA, MOVCLAP, MOVCRA and MOVCRAP set Z and V from the lengths; see
-  [MOVCLA](#movcla). MOVC and FILL do not change the flags.
+  moves MOVCL, MOVCLP, MOVCR and MOVCRP set Z and V from the lengths; see
+  [MOVCL](#movcl). MOVC and FILL do not change the flags.
 - **DIV** truncates toward zero and **RMD** takes the dividend's sign, as
   for integers. A zero divisor raises trap 11.
 - **CVTW and CVTL** keep the low 16 or 32 bits and set V if the number does
@@ -1802,7 +1802,7 @@ The stack is shown top item first:
 - On any trap, memory, the stack and the flags are unchanged.
 - Every other arithmetic, logic or conversion instruction gives a type
   error on a BCD slice, and so does an integer or float paired with one,
-  except in CVTD, PUTC, TAKE and DROP and as the padding of MOVCLAP, MOVCRAP and FILL.
+  except in CVTD, PUTC, TAKE and DROP and as the padding of MOVCLP, MOVCRP and FILL.
 
 CPY, DLT, CPYP, DLTP, SWP and ST handle the slice itself like any other
 value, and LD type 6 loads one. MKPS always makes base digit 0; for another
@@ -1837,11 +1837,11 @@ a type error, the stack is unchanged, except for a restart index (below).
 - **BCD slices**: see [packed BCD instructions](#packed-bcd-instructions),
   also for SUB, MUL, DIV, RMD, CMP and TST.
 - **Character slices**: ADD appends the source's string. It copies as many
-  characters as fit to the start of the destination, as [MOVCLA](#movcla)
+  characters as fit to the start of the destination, as [MOVCL](#movcl)
   does, pops the source slice, and makes the destination slice start after the
   last character copied, with its length less by the number copied. The slice
   left is the room that remains, so the next ADD carries on from there.
-  - The flags are MOVCLA's: Z if the destination is now full (the slice left
+  - The flags are MOVCL's: Z if the destination is now full (the slice left
     has length 0), V if part of the source was cut off. N and C are not changed.
   - The destination slice's reserved bits become 0.
   - This is a [long instruction](#long-instructions). The restart index is the
