@@ -23,7 +23,7 @@ fib:                        ;                  stack (top first)
     CPYP                    ;                  [b, a, b, a]
     ADD                     ;                  [a+b, b, a]
     SWP                     ;                  [b, a+b, a]
-    ST SP+4                 ; b over a         [a+b, b]
+    ST FP-2                 ; b over a         [a+b, b]
     SOBGTR FP+3, .loop      ; n = n - 1; loop while n > 0
 .done:                      ;                  [b, a]
     DLT                     ;                  [a]

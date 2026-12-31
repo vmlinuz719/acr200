@@ -68,21 +68,16 @@ print:      LDW     FP+7            ; get length of slice
             TST
             BEQL    .done           ; exit immediately if length zero
 
-            PSHXL                   ; save index register + segment
-            LDL     FP+3            ; reload it with the console address
-            POPX
-
             LDCS    FP+5            ; get message slice pointer
 
-.wait:      LDW     IX+TX_STATUS
+.wait:      LDW     (FP+3)+TX_STATUS ; via the console pointer
             TST
             BGEQ    .wait           ; status will be negative if not RDY
 
             GETC                    ; get character and set Z on the last one
-            ST      IX+TX_DATA      ; send it
+            ST      (FP+3)+TX_DATA  ; send it
             BNEQ    .wait           ; if any characters left, keep going
 
             DLT                     ; delete exhausted slice pointer
-            POPX                    ; restore old index register + segment
 
 .done:      RETDL   4               ; return and delete arguments off stack

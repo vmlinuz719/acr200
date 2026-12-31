@@ -85,7 +85,12 @@ def instruction_cases():
             return 0x00 | mode << 3 | base if name not in ("ST", "LDA") else base + mode
         for mode, operand in ((1, mode_1), (2, "IX[TOS]"), (3, "(TOS)")):
             cases.append((f"{name} {operand}", [opcode(mode)]))
-        for mode, register in ((4, "FP"), (5, "SP"), (6, "IX")):
+        cases += [(f"{name} (FP)", [opcode(5), 0, 0]), (f"{name} (FP+3)", [opcode(5), 3, 0]),
+                  (f"{name} (FP)-2", [opcode(5), 0, 0x7E])]
+        for a in DISPLACEMENTS:
+            for b in DISPLACEMENTS:
+                cases.append((f"{name} (FP{a:+d}){b:+d}", [opcode(5)] + encode_displacement(a) + encode_displacement(b)))
+        for mode, register in ((4, "FP"), (6, "IX")) + (((0, "SP"),) if name == "LDA" else ()):
             cases.append((f"{name} {register}", [opcode(mode), 0]))
             for d in DISPLACEMENTS:
                 cases.append((f"{name} {register}{d:+d}", [opcode(mode)] + encode_displacement(d)))
@@ -268,7 +273,9 @@ def float32_exact(value, negative):
 ERROR_CASES = [
     ("LDCW 65536", "out of range"), ("LDCW -32769", "out of range"), ("LDCL 0x100000000", "out of range"),
     ("RETDL 256", "out of range"), ("CALLF 4096", "out of range"), ("LDW FP+16384", "displacement out of range"),
-    ("ST SP-16385", "displacement out of range"), ("BR x\n#res 16384\nx:", "branch target out of range"),
+    ("ST IX-16385", "displacement out of range"), ("ST (FP+16384)+1", "displacement out of range"),
+    ("LDW (FP+1)-16385", "displacement out of range"), ("LDA SP+16384", "displacement out of range"),
+    ("ST SP+4", "no match"), ("LDW SP", "no match"), ("BR x\n#res 16384\nx:", "branch target out of range"),
     ("SOBGTR FP+3, x\n#res 16384\nx:", "branch target out of range"),
     ("NOP\nx: LDCW &x", "not word-aligned"), ("NOP\nx: LDW [x]", "not word-aligned"),
     ("NOP\nDW 1", "not word-aligned"), ("LDX FP+3", "no match"), ("LD.W FP+3", "no match"), ("FOO", "no match"),

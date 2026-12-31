@@ -69,12 +69,8 @@ print:
     ST [rest]
     LDL FP+3
     ST [terminal]
-    PSHXL                   ; save ISEL:IX
-    LDL FP+3
-    POPX                    ; IX points to the terminal's registers
     LDCW INTERRUPT_ENABLE
-    ST IX+TRANSMIT_STATUS   ; it is ready, so it interrupts right away
-    POPX
+    ST (FP+3)+TRANSMIT_STATUS ; it is ready, so it interrupts right away
 .done:
     RETDL 4                 ; return, removing the 5 argument words
 

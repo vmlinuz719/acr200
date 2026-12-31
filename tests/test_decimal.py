@@ -622,7 +622,8 @@ def slice_load_cases(value, type_code):
         2: ([word(2)], [], base, SOURCE),  # the index is scaled by the slice's size
         3: ([word(at)], [], [], 0),
         4: ([], encode_displacement(2 * size), [f"d fp 0x{SOURCE:X}"], 0),
-        5: ([], encode_displacement(at - (STACK_END - 2)), [], 0),
+        5: ([], encode_displacement(1) + encode_displacement(2 * size),  # a near pointer to SOURCE at FP+1
+            deposit_memory_image(0x0F00, word(SOURCE).memory_image()) + ["d fp 0x0EFF"], 0),
         6: ([], encode_displacement(2 * size), base, SOURCE),
         7: ([], encode_displacement(at - (PROGRAM_ADDRESS + 1)), [], 0),
     }

@@ -18,7 +18,7 @@ TABLE_SEGMENT = 2
 ARGUMENT_COUNT = 0x10000
 
 OPCODE_LOAD_ZERO_WORD = 0xD0
-OPCODE_LOAD_WORD_FROM_STACK = 0x28  # LD mode 5 (SSEL:SP + disp), type word
+OPCODE_LOAD_WORD_FROM_FRAME = 0x20  # LD mode 4 (SSEL:FP + disp), type word
 OPCODE_CALL_FROM_STACK = 0x42
 OPCODE_STORE_THROUGH_INDEX = 0x01   # ST mode 1: ISEL:IX, then IX += size
 OPCODE_INCREMENT = 0x82
@@ -41,7 +41,7 @@ def driver():
     after FFFF). The count goes to ISEL:IX, which then moves on by a word.
     """
     loop = ([OPCODE_LOAD_ZERO_WORD,                 # the result slot          [slot, n]
-             OPCODE_LOAD_WORD_FROM_STACK, 1]        # n, from SP+1             [n, slot, n]
+             OPCODE_LOAD_WORD_FROM_FRAME, 0x7F]     # n, from FP-1; FP is 0    [n, slot, n]
             + word(PROCEDURE_ADDRESS).push_syllables()
             + [OPCODE_CALL_FROM_STACK,              #                          [count, n]
                OPCODE_STORE_THROUGH_INDEX,          # table[n] = count         [n]

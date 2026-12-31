@@ -682,7 +682,7 @@ above its priority):
 | 5 | 2053 | Instruction fetch from no-execute page | The address accessed |
 | 6 | 2054 | Illegal instruction | The instruction's word |
 | 7 | 2055 | Privileged instruction in user mode | The instruction's word |
-| 8 | 2056 | Type error | The top of the stack; for SOBGTR and AOBLEQ the counter, for RET and RETDL the word at FP |
+| 8 | 2056 | Type error | The top of the stack; for SOBGTR and AOBLEQ the counter, for mode 5 of ST, LD and LDA a bad pointer, for RET and RETDL the word at FP |
 | 9 | 2057 | Call gate not present, or not callable by CALLF | The gate entry |
 | 10 | 2058 | Floating-point exception (unmasked) | The destination operand (the addend for FMAD); for an instruction with one operand, that operand |
 | 11 | 2059 | Integer or BCD divide by zero (DIV, RMD) | The divisor on the stack (for BCD, its slice) |
@@ -815,6 +815,7 @@ instruction trap.
 | `41` | RETDL | imm8 | RET, then remove imm8 + 1 more words |
 | `42` | CALLS | | Pop a word or far pointer and call that procedure ([section 6](#calls)) |
 | `43` | JMP | | Pop a word or far pointer and jump there |
+| `48` | LDA | disp | Push the address SSEL:(SP + disp) as a far pointer |
 | `49`-`4F` | LDA | mode, disp | Push the address an ST-format operand names, as a far pointer |
 | `50` | BR | disp | Branch (relative, in syllables) |
 | `51` | | | Reserved |
@@ -919,7 +920,7 @@ is the low 3 bits of the opcode; in LD it is bits 2-4:
 | 2 | ISEL:IX + size × index; the index is popped first (a word, sign-extended, or a double word) | none |
 | 3 | A popped pointer: a near pointer (word) is ISEL:pointer, a far pointer (double word) its low 24 bits | none |
 | 4 | SSEL:(FP + disp) | displacement |
-| 5 | SSEL:(SP + disp), with SP as it was before anything is popped | displacement |
+| 5 | *pointer* + dispB, where the pointer is stored at SSEL:(FP + dispA) | two displacements, dispA first |
 | 6 | ISEL:IX + disp | displacement |
 | 7 | CSEL:PC + disp, where CSEL:PC is the word holding the syllable after the instruction (CB ignored) | displacement |
 
@@ -928,8 +929,18 @@ is the low 3 bits of the opcode; in LD it is bits 2-4:
   its other 7 bits and a second syllable hold a 15-bit value (−16384 to
   16383), high bits first. Examples: `05` = +5, `7F` = −1, `80 05` = +5,
   `FF FF` = −1.
-- Frame and stack addresses (modes 4 and 5) wrap at 16 bits within SSEL.
-  The others are 24-bit addresses that carry into the selector.
+- Frame addresses (mode 4, and FP + dispA in mode 5) wrap at 16 bits within
+  SSEL. The others are 24-bit addresses that carry into the selector.
+- **Mode 5** follows a pointer that is kept in the frame, such as an argument or
+  a local variable, without using IX. The assembler writes it `(FP+3)+2`.
+  - The **tag** of the word at FP + dispA gives the pointer's type: a word is a
+    near pointer, a double word a far one (its top 8 bits are ignored). Any other
+    type is a type error with the address of the pointer.
+  - The pointer is read before anything else is done, and is not popped or
+    changed. dispB counts words, whatever the value's size, and is there even if
+    it is 0.
+- There is no SP-relative mode for ST and LD: a procedure's temporaries are at
+  known distances from FP. LDA has one (`48`), which also gives SP itself.
 - **Near pointers** are relative to ISEL.
 - For modes 2 and 3 the program pushes the value first, then the index or
   pointer, which is popped first. An index or pointer that is not an
@@ -955,6 +966,7 @@ value, *i* an index, *p* a pointer, *a* a far pointer):
 | `13` | LD mode 2, float64: pop an index *i*, push the float64 at ISEL:IX + 4*i* |
 | `18` | LD mode 3, word: pop a near or far pointer, push the word it points to |
 | `21 03` | LD frame mode, double word: push the double word at SSEL:(FP + 3), the first word below the activation record |
+| `28 03 02` | LD mode 5, word: push the word 2 words past where the pointer at SSEL:(FP + 3) points |
 | `30 81 00` | LD index mode, word: push the word at ISEL:IX + 256 |
 | `3C 10` | LD PC-relative, float80: push the float80 at CSEL:PC + 16 |
 | `4B` | LDA mode 3: pop a pointer and push it as a far pointer |
@@ -1005,13 +1017,19 @@ character slice.)
 ### LDA
 
 LDA (Load Effective Address, `49`-`4F`) uses the ST format: the mode in the
-low 3 bits and a displacement for modes 4-7. It pushes the address as a far
+low 3 bits, then the displacements of modes 4-7. It pushes the address as a far
 pointer, a double word whose low 24 bits are the address and whose top 8
 bits are 0. It has no type and no side effects: mode 1 does not advance IX,
 and mode 2 adds the index unscaled. For modes 2 and 3 the index or pointer
 is popped and replaced by the far pointer, so mode 3 turns a near pointer
-into a far one. LDA reads no memory except the stack, and flags are not
-changed. `48` is not an instruction.
+into a far one, and so does mode 5 with one in the frame. LDA reads no memory
+except the stack, and flags are not changed.
+
+`48` is LDA with a mode of its own, which ST and LD do not have: SSEL:(SP +
+disp), wrapping at 16 bits within SSEL, with SP as it was before the address is
+pushed. `48 00` therefore pushes the address of the top item. After reserving a
+variable amount of stack with [ADDS](#stack-pointer-adjustment-adds-addsd),
+`48 02` (LDA SP+2) then `18` (LDW (TOS)) loads the word 2 words above SP.
 
 ### JMP
 

@@ -47,7 +47,7 @@
     }
 }
 
-; What follows FP, SP or IX: nothing, "+4" or "-4". A minus sign is part of
+; What follows FP, SP, IX or (FP+4): nothing, "+4" or "-4". A minus sign is part of
 ; the expression, so "FP-4+1" is FP-3.
 #subruledef offset
 {
@@ -346,7 +346,7 @@
     BVC   {t: target} => 0x5d @ t
 
     ; (IX)+  at IX, then IX moves past the value    FP+d  frame
-    ; IX[TOS]  IX plus a popped index               SP+d  stack
+    ; IX[TOS]  IX plus a popped index               (FP+a)+b  b words past the pointer at FP+a
     ; (TOS)  through a popped pointer               IX+d  index
     ;                                               [label]  PC-relative
     ST (IX)+ => 0x01
@@ -354,8 +354,10 @@
     ST (TOS) => 0x03
     ST FP => 0x04 @ 0x00
     ST FP{d: offset} => 0x04 @ d
-    ST SP => 0x05 @ 0x00
-    ST SP{d: offset} => 0x05 @ d
+    ST (FP) => 0x05 @ 0x00 @ 0x00
+    ST (FP{a: offset}) => 0x05 @ a @ 0x00
+    ST (FP){b: offset} => 0x05 @ 0x00 @ b
+    ST (FP{a: offset}){b: offset} => 0x05 @ a @ b
     ST IX => 0x06 @ 0x00
     ST IX{d: offset} => 0x06 @ d
     ST [{p: pc_relative}] => 0x07 @ p
@@ -365,20 +367,26 @@
     LD{t: type} (TOS) => 0b00011 @ t
     LD{t: type} FP => 0b00100 @ t @ 0x00
     LD{t: type} FP{d: offset} => 0b00100 @ t @ d
-    LD{t: type} SP => 0b00101 @ t @ 0x00
-    LD{t: type} SP{d: offset} => 0b00101 @ t @ d
+    LD{t: type} (FP) => 0b00101 @ t @ 0x00 @ 0x00
+    LD{t: type} (FP{a: offset}) => 0b00101 @ t @ a @ 0x00
+    LD{t: type} (FP){b: offset} => 0b00101 @ t @ 0x00 @ b
+    LD{t: type} (FP{a: offset}){b: offset} => 0b00101 @ t @ a @ b
     LD{t: type} IX => 0b00110 @ t @ 0x00
     LD{t: type} IX{d: offset} => 0b00110 @ t @ d
     LD{t: type} [{p: pc_relative}] => 0b00111 @ t @ p
 
-    ; LDA does not move IX, and does not scale the index.
+    ; LDA does not move IX, and does not scale the index. Only LDA has SP+d.
+    LDA SP => 0x48 @ 0x00
+    LDA SP{d: offset} => 0x48 @ d
     LDA (IX) => 0x49
     LDA IX[TOS] => 0x4a
     LDA (TOS) => 0x4b
     LDA FP => 0x4c @ 0x00
     LDA FP{d: offset} => 0x4c @ d
-    LDA SP => 0x4d @ 0x00
-    LDA SP{d: offset} => 0x4d @ d
+    LDA (FP) => 0x4d @ 0x00 @ 0x00
+    LDA (FP{a: offset}) => 0x4d @ a @ 0x00
+    LDA (FP){b: offset} => 0x4d @ 0x00 @ b
+    LDA (FP{a: offset}){b: offset} => 0x4d @ a @ b
     LDA IX => 0x4e @ 0x00
     LDA IX{d: offset} => 0x4e @ d
     LDA [{p: pc_relative}] => 0x4f @ p

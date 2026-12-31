@@ -15,8 +15,8 @@ caller's reserved result slot is at FP+4. The procedure keeps *a* and *b*
 on the stack, top first [*b*, *a*], and uses its argument *n* as the loop
 counter: SOBGTR decrements it in place and loops while it is still above
 0. The update (*a*, *b*) = (*b*, *a* + *b*) is four instructions: CPYP
-copies the pair, ADD forms *a* + *b*, SWP brings *b* back on top, and a
-stack-relative ST writes *b* over the old *a*. The procedure does not clean
+copies the pair, ADD forms *a* + *b*, SWP brings *b* back on top, and ST
+writes *b* over the old *a*, which is always at FP-2. The procedure does not clean
 up the stack: RETDL resets SP to FP first.
 
 ```
@@ -31,7 +31,7 @@ loop:
    8    87               CPYP                         [b, a, b, a]
    9    8A               ADD                          [a+b, b, a]
   10    89               SWP                          [b, a+b, a]
-  11    05 04            ST    SP+4       ; b over a  [a+b, b]
+  11    04 7E            ST    FP-2       ; b over a  [a+b, b]
   13    5E 03 78         SOBGTR FP+3, loop ; n = n - 1; loop (-8) while n > 0
 done:                                                 [b, a]
   16    81               DLT                          [a]
